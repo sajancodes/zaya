@@ -608,6 +608,7 @@ class ZayaLive:
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
+        self._input_lang_hints = True  # language hint for audio transcription
 
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
@@ -1167,7 +1168,7 @@ class ZayaLive:
         cfg: dict[str, Any] = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
-            input_audio_transcription={"language_hints": ["en-US", "en"]},
+            input_audio_transcription={"language_codes": ["en-US", "en"]} if getattr(self, "_input_lang_hints", True) else {},
             system_instruction="\n".join(parts),
             tools=[{"function_declarations": compact_tool_declarations(_all_decls)}],
             # Resume transient reconnects within this process only. A fresh
@@ -3421,6 +3422,16 @@ class ZayaLive:
                     self.ui.write_log(
                         "SYS: Proactive audio unavailable — reconnecting without it."
                     )
+                    continue
+
+                # Input audio transcription language hints rejected by server
+                if getattr(self, "_input_lang_hints", False) and (
+                    "INVALID_ARGUMENT" in err_str
+                    or "language_codes" in err_str.lower()
+                    or "input_audio_transcription" in err_str.lower()
+                ):
+                    self._input_lang_hints = False
+                    print("[Zaya] Live language hints rejected — reconnecting without them.")
                     continue
 
                 # Invalid API key — stop hammering the API, prompt re-configuration

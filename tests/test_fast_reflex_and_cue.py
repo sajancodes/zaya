@@ -256,3 +256,15 @@ def test_fast_reflex_monitor_mode():
         mock_rm.assert_called_once_with(action="start", task="Continuous screen surveillance and spatial monitoring")
 
 
+def test_live_connect_config_language_codes():
+    import main
+    from unittest.mock import MagicMock
+    ui = MagicMock()
+    agent = main.ZayaLive(ui)
+    agent._enhanced_live = False
+    agent._tuned_live = False
+    config = agent._build_config()
+    assert config is not None
+    assert config.input_audio_transcription.language_codes == ["en-US", "en"]
+
+
