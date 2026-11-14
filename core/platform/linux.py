@@ -143,9 +143,11 @@ class LinuxAdapter(PlatformAdapter):
                 pct = None
                 plugged = None
                 if os.path.exists(cap_file):
-                    pct = int(open(cap_file).read().strip())
+                    with open(cap_file, "r", encoding="utf-8") as f:
+                        pct = int(f.read().strip())
                 if os.path.exists(stat_file):
-                    plugged = open(stat_file).read().strip().lower() in {"charging", "full"}
+                    with open(stat_file, "r", encoding="utf-8") as f:
+                        plugged = f.read().strip().lower() in {"charging", "full"}
                 return PowerStatus(battery_percent=pct, power_plugged=plugged, power_plan="Linux Default")
         except Exception:
             pass

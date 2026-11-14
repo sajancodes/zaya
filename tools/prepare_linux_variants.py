@@ -58,7 +58,7 @@ def prepare(app: Path, output: Path):
     assert_clean_payload(app)
     if any(char in str(output) for char in '\n\r%'):
         raise ValueError('RPM build paths cannot contain newlines or percent signs.')
-    version = json.loads((ROOT / 'version.json').read_text())['version']
+    version = json.loads((ROOT / 'version.json').read_text(encoding="utf-8"))['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('RPM variants require a numeric canonical version.')
     output.mkdir(parents=True, exist_ok=True)
@@ -72,9 +72,12 @@ def prepare(app: Path, output: Path):
         for directory in ('usr/bin', 'usr/share/applications', 'usr/share/icons/hicolor/256x256/apps'):
             (payload / directory).mkdir(parents=True)
         launcher = payload / 'usr/bin/zaya'
-        launcher.write_text('#!/bin/sh\nexec /opt/zaya/Zaya "$@"\n')
+        launcher.write_text('#!/bin/sh\nexec /opt/zaya/Zaya "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
-        (payload / 'usr/share/applications/zaya.desktop').write_text('[Desktop Entry]\nType=Application\nName=Zaya\nExec=/usr/bin/zaya\nIcon=zaya\nTerminal=false\nCategories=Utility;\n')
+        (payload / 'usr/share/applications/zaya.desktop').write_text(
+            '[Desktop Entry]\nType=Application\nName=Zaya\nExec=/usr/bin/zaya\nIcon=zaya\nTerminal=false\nCategories=Utility;\n',
+            encoding="utf-8"
+        )
         from PIL import Image
         with Image.open(ROOT / 'assets/standby.png') as image:
             image.thumbnail((256, 256))
@@ -111,7 +114,7 @@ cp -a {shlex.quote(str(payload))}/. "%{{buildroot}}/"
 /usr/bin/zaya
 /usr/share/applications/zaya.desktop
 /usr/share/icons/hicolor/256x256/apps/zaya.png
-''')
+''', encoding="utf-8")
         subprocess.run(['rpmbuild', '-bb', '--define', f'_topdir {base / "rpmbuild"}',
                         '--define', '_buildhost zaya-builder', str(spec)], check=True, timeout=300)
         built = list((base / 'rpmbuild/RPMS/x86_64').glob('*.rpm'))
@@ -134,7 +137,7 @@ cp -a {shlex.quote(str(payload))}/. "%{{buildroot}}/"
         with artifact.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         manifest['artifacts'].append({'filename': artifact.name, 'sha256': digest, 'size': artifact.stat().st_size})
-    (output / 'linux-variants.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (output / 'linux-variants.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding="utf-8")
     return manifest
 
 

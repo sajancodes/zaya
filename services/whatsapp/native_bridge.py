@@ -124,7 +124,7 @@ class NativeBridge:
             # Never change or stop the user's independently running gateway.
             try:
                 import psutil
-                pid_data = (home / 'gateway.pid').read_text().strip()
+                pid_data = (home / 'gateway.pid').read_text(encoding="utf-8").strip()
                 pid = int(json.loads(pid_data).get('pid')) if pid_data.startswith('{') else int(pid_data)
                 if psutil.pid_exists(pid):
                     raise RuntimeError('Hermes gateway is running; Zaya will use observation hooks without opening a second session.')

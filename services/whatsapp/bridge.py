@@ -75,7 +75,7 @@ class HookReceiver:
             thread.join(timeout=3)
         if self.descriptor.exists():
             try:
-                if json.loads(self.descriptor.read_text())['token'] == self.secret:
+                if json.loads(self.descriptor.read_text(encoding="utf-8"))['token'] == self.secret:
                     self.descriptor.unlink()
             except (ValueError, KeyError):
                 pass
