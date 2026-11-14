@@ -450,8 +450,8 @@ class MobileApi:
                     stat = entry.stat()
                     files.append({'name': entry.name, 'size': stat.st_size,
                                   'modified': stat.st_mtime})
-            except Exception:
-                pass
+            except Exception as error:
+                log.warning("Failed to list uploads folder for mobile: %s", error)
             return JSONResponse({'files': files, 'folder': 'Zaya uploads'})
 
         @app.get('/api/mobile/download')
@@ -676,14 +676,14 @@ class MobileApi:
                 session.alive = False
                 try:
                     await session.ws.close(code=4001, reason="Device revoked")
-                except Exception:
-                    pass
+                except Exception as error:
+                    log.debug("Failed closing revoked session socket: %s", error)
         for dev_id, ws in list(self.output_sockets):
             if dev_id == target:
                 try:
                     await ws.close(code=4001, reason="Device revoked")
-                except Exception:
-                    pass
+                except Exception as error:
+                    log.debug("Failed closing revoked output socket: %s", error)
         active = self.calls.active()
         if active is not None and active.device_id == target:
             self.calls.end(active.call_id, outcome='disconnected')
@@ -697,13 +697,13 @@ class MobileApi:
             session.alive = False
             try:
                 await session.ws.close(code=4001, reason="All devices revoked")
-            except Exception:
-                pass
+            except Exception as error:
+                log.debug("Failed closing session socket on revoke_all: %s", error)
         for _, ws in list(self.output_sockets):
             try:
                 await ws.close(code=4001, reason="All devices revoked")
-            except Exception:
-                pass
+            except Exception as error:
+                log.debug("Failed closing output socket on revoke_all: %s", error)
         self.output_sockets.clear()
         active = self.calls.active()
         if active is not None:

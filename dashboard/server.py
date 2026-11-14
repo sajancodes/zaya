@@ -11,6 +11,7 @@ Install deps:  pip install fastapi "uvicorn[standard]" cryptography
 import asyncio
 import base64
 import hashlib
+import logging
 import re
 import secrets
 import socket
@@ -18,6 +19,8 @@ import string
 import time
 from pathlib import Path
 from typing import Callable
+
+logger = logging.getLogger("dashboard.server")
 
 _DEPS_OK = False
 try:
@@ -234,8 +237,8 @@ def _ensure_network_access(port: int) -> None:
                 r = subprocess.run(prefix + cmd, capture_output=True, timeout=30)
                 if r.returncode == 0:
                     return True
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("Linux firewall command failed: %s", error)
         return False
 
     try:  # ufw
@@ -482,8 +485,8 @@ class DashboardServer:
         if self._connect_callback:
             try:
                 self._connect_callback()
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("Remote connection callback failed: %s", error)
         asyncio.create_task(self.broadcast({"type": "sys", "text": text}))
 
     # ── one-time key management ───────────────────────────────────────────
@@ -792,8 +795,8 @@ class DashboardServer:
             self._aes_cache.clear()
             try:
                 count += self.device_registry().revoke_all()
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("Device registry revoke_all failed: %s", error)
             if self._mobile:
                 await self._mobile.revoke_all()
             return JSONResponse({"ok": True, "revoked": count})
@@ -930,8 +933,8 @@ class DashboardServer:
                     reverse=True,
                 ):
                     files.append({"name": f.name, "size": f.stat().st_size})
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("Failed to list uploads directory: %s", error)
             return JSONResponse({"files": files})
 
         @app.get("/uploads/{filename}")

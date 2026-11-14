@@ -125,8 +125,8 @@ class LocalConversationPipeline:
         if self.callbacks.on_readiness:
             try:
                 self.callbacks.on_readiness(dict(self._readiness))
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_readiness callback failed: %s", error)
 
     async def warmup(self) -> dict[str, Any]:
         self._set_readiness(LLM_READY=False, STT_READY=False, TTS_READY=False)
@@ -220,8 +220,8 @@ class LocalConversationPipeline:
                     if self.callbacks.on_barge_in:
                         try:
                             self.callbacks.on_barge_in()
-                        except Exception:
-                            pass
+                        except Exception as error:
+                            logger.debug("on_barge_in callback failed: %s", error)
                 self._turn_task = asyncio.create_task(self._handle_utterance(utterance))
         finally:
             self._running = False
@@ -246,12 +246,12 @@ class LocalConversationPipeline:
         await self.speech.stop()
         try:
             self.stt.close()
-        except Exception:
-            pass
+        except Exception as error:
+            logger.debug("stt.close() failed: %s", error)
         try:
             self.tts.close()
-        except Exception:
-            pass
+        except Exception as error:
+            logger.debug("tts.close() failed: %s", error)
         try:
             self._utterances.put_nowait(None)
         except asyncio.QueueFull:
@@ -426,8 +426,8 @@ class LocalConversationPipeline:
         if self.callbacks.on_user_text:
             try:
                 self.callbacks.on_user_text(text, language, utterance.source)
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_user_text callback failed: %s", error)
         if self.callbacks.on_display_final:
             # The owner's words are not model display text; the UI uses the
             # dedicated callback above. No-op keeps callbacks simple.
@@ -486,8 +486,8 @@ class LocalConversationPipeline:
                     if self.callbacks.on_tool_result:
                         try:
                             self.callbacks.on_tool_result(call.name, result)
-                        except Exception:
-                            pass
+                        except Exception as error:
+                            logger.debug("on_tool_result callback failed: %s", error)
                     payload = json.dumps(result.to_dict(), ensure_ascii=False, default=str)
                     messages.append(LLMMessage.tool_result(
                         call.id or f"call_{round_index}_{index}", payload, name=call.name))
@@ -499,8 +499,8 @@ class LocalConversationPipeline:
                             and not assistant_text[-1].isspace()):
                         try:
                             self.callbacks.on_display_delta(" ")
-                        except Exception:
-                            pass
+                        except Exception as error:
+                            logger.debug("on_display_delta space separator callback failed: %s", error)
                     assistant_text = ""
             if not assistant_text.strip():
                 assistant_text = "I finished the request, but I do not have a verified result to report."
@@ -539,8 +539,8 @@ class LocalConversationPipeline:
         if full_display and self.callbacks.on_display_final:
             try:
                 self.callbacks.on_display_final(full_display)
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_display_final callback failed: %s", error)
         self._set_state("LISTENING")
 
     async def _stream_llm(self, messages: list[LLMMessage], tools: list[ToolDefinition] | None,
@@ -611,8 +611,8 @@ class LocalConversationPipeline:
                         if self.callbacks.on_display_delta:
                             try:
                                 self.callbacks.on_display_delta(filtered.display)
-                            except Exception:
-                                pass
+                            except Exception as error:
+                                logger.debug("on_display_delta callback failed: %s", error)
                     if filtered.speech:
                         for sentence in chunker.feed(speakable_text(filtered.speech)):
                             await self._queue_sentence(sentence)
@@ -622,8 +622,8 @@ class LocalConversationPipeline:
                 if self.callbacks.on_display_delta:
                     try:
                         self.callbacks.on_display_delta(tail.display)
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        logger.debug("on_display_delta flush callback failed: %s", error)
             for sentence in chunker.feed(speakable_text(tail.speech)):
                 await self._queue_sentence(sentence)
             for sentence in chunker.flush():
@@ -666,23 +666,23 @@ class LocalConversationPipeline:
         if self.callbacks.on_state:
             try:
                 self.callbacks.on_state(state)
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_state callback failed: %s", error)
 
     def _error(self, message: str) -> None:
         if self.callbacks.on_error:
             try:
                 self.callbacks.on_error(message)
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_error callback failed: %s", error)
 
     def _timing(self, values: dict[str, Any]) -> None:
         self._last_timing.update(values)
         if self.settings.timings and self.callbacks.on_timing:
             try:
                 self.callbacks.on_timing(dict(self._last_timing))
-            except Exception:
-                pass
+            except Exception as error:
+                logger.debug("on_timing callback failed: %s", error)
 
     def _on_tts_error(self, message: str) -> None:
         text = str(message or "unknown synthesis error")

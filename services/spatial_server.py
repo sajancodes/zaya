@@ -138,8 +138,9 @@ def stop():
             try:
                 from core.spatial.spatial_session import session
                 session.save()
-            except Exception:
-                pass
+            except Exception as e:
+                import logging
+                logging.getLogger("services.spatial_server").warning("Failed to save spatial session on stop: %s", e)
             _server.should_exit = True
         if _thread is not None:
             _thread.join(3)

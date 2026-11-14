@@ -3105,8 +3105,9 @@ class ZayaLive:
                 if pipeline is not None:
                     try:
                         await pipeline.stop()
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        import logging
+                        logging.getLogger("zaya.main").debug("Error stopping modular pipeline: %s", error)
                 self.session = None
 
     # ── main loop ───────────────────────────────────────────────────────────
@@ -3542,8 +3543,9 @@ def main():
             from core.update.desktop_updater import desktop_updater
             if _sys.platform == 'win32':
                 desktop_updater.start_background_poller()
-        except Exception:
-            pass
+        except Exception as error:
+            import logging
+            logging.getLogger("zaya.main").warning("Telemetry/updater start failed: %s", error)
 
         stopping = threading.Event()
 
