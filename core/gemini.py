@@ -59,7 +59,7 @@ THE LADDER, MEASURED
     having a bad day.
 
     Where the answer depends only on stable input, cache it and neither pool is
-    touched twice: `plugins/_whatsapp_core.py` is the worked example — one
+    touched twice: `services/whatsapp/service.py` is the worked example — one
     request per WhatsApp language for the lifetime of the install.
 """
 from __future__ import annotations

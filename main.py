@@ -814,7 +814,8 @@ class ZayaLive:
     async def _watch_reconnect(self):
         """Session-scoped task: when a voluntary reconnect is requested, raise a
         signal that unwinds the TaskGroup so the run loop rebuilds the session."""
-        assert self._reconnect_event is not None
+        if self._reconnect_event is None:
+            return
         await self._reconnect_event.wait()
         self._reconnect_event.clear()
         keep   = self._reconnect_keep

@@ -250,14 +250,19 @@ def _check_landmarks(verts: np.ndarray) -> None:
     for left, right in (("eye_l", "eye_r"), ("brow_l", "brow_r")):
         cl = verts[LANDMARKS[left]].mean(0)
         cr = verts[LANDMARKS[right]].mean(0)
-        assert cl[0] < 0 < cr[0], f"{left}/{right} are not on opposite sides"
-        assert abs(cl[1] - cr[1]) < 0.5, f"{left}/{right} are at different heights"
+        if not (cl[0] < 0 < cr[0]):
+            raise ValueError(f"{left}/{right} are not on opposite sides")
+        if abs(cl[1] - cr[1]) >= 0.5:
+            raise ValueError(f"{left}/{right} are at different heights")
     eye_y = verts[LANDMARKS["eye_l"]].mean(0)[1]
     brow_y = verts[LANDMARKS["brow_l"]].mean(0)[1]
     lips = verts[LANDMARKS["lips_out"]].mean(0)
-    assert brow_y > eye_y, "brow is not above the eye"
-    assert lips[1] < eye_y, "lips are not below the eyes"
-    assert abs(lips[0]) < 0.5, "lips are not centred"
+    if brow_y <= eye_y:
+        raise ValueError("brow is not above the eye")
+    if lips[1] >= eye_y:
+        raise ValueError("lips are not below the eyes")
+    if abs(lips[0]) >= 0.5:
+        raise ValueError("lips are not centred")
 
 
 def build_head() -> dict:

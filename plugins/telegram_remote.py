@@ -53,7 +53,7 @@ NO KEYWORD, IN ANY LANGUAGE, DECIDES ANYTHING HERE
 IT ONLY LISTENS WHEN YOU SAY SO
     Plugins have no startup hook, and a remote-control channel is the last thing
     that should open because a file was in a folder. "Start the Telegram remote"
-    starts it, the same way water_reminder and whatsapp_guard start their loops.
+    starts it, the same way water_reminder and whatsapp_service start their loops.
 
     There is a switch that changes this — START LISTENING WHEN Zaya LAUNCHES —
     and it is OFF until somebody at the computer turns it on. That distinction
