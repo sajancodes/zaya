@@ -79,13 +79,16 @@ def install_and_download(logger: Callable[[str], None] = print,
         if not is_installed():
             logger("Wake word: installing openwakeword (one-time)…")
             _tell("Wake word: installing openwakeword (one-time)…")
-            r = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "openwakeword"],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
-                return False, f"pip install failed: {tail[0][:160]}"
+            try:
+                r = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "openwakeword"],
+                    capture_output=True, text=True, timeout=300,
+                )
+                if r.returncode != 0:
+                    tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
+                    return False, f"pip install failed: {tail[0][:160]}"
+            except subprocess.TimeoutExpired:
+                return False, "pip install timed out after 300s"
         # Download the pretrained melspectrogram/embedding + wake models.
         logger("Wake word: downloading models…")
         _tell("Wake word: downloading models…")

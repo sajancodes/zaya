@@ -698,7 +698,7 @@ def _steam_pids() -> set[int]:
             out = subprocess.run(
                 ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, encoding="utf-8",
-                errors="replace", **_CNW).stdout
+                errors="replace", timeout=10, **_CNW).stdout
             for line in out.splitlines():
                 if line.startswith('"'):
                     try:
@@ -740,14 +740,14 @@ def _client_running() -> bool:
         try:
             out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq steam.exe"],
                                  capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", **_CNW).stdout
+                                 errors="replace", timeout=10, **_CNW).stdout
             return "steam.exe" in out.lower()
         except Exception:
             return False
     proc = "steam_osx" if is_mac() else "steam"
     try:
         return bool(subprocess.run(["pgrep", "-x", proc], capture_output=True,
-                                   text=True, errors="replace").stdout.strip())
+                                   text=True, errors="replace", timeout=5).stdout.strip())
     except Exception:
         return False
 
@@ -2010,11 +2010,11 @@ def _list_games(steam_path: Path | None) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 def _system_shutdown() -> None:
     if is_windows():
-        subprocess.run(["shutdown", "/s", "/t", "10"], **_CNW)
+        subprocess.run(["shutdown", "/s", "/t", "10"], timeout=10, **_CNW)
     elif is_mac():
-        subprocess.run(["osascript", "-e", 'tell app "System Events" to shut down'])
+        subprocess.run(["osascript", "-e", 'tell app "System Events" to shut down'], timeout=10)
     else:
-        subprocess.run(["systemctl", "poweroff"])
+        subprocess.run(["systemctl", "poweroff"], timeout=10)
 
 
 def _watch_and_shutdown(steam_path: Path, speak=None,
@@ -2136,12 +2136,12 @@ def _is_epic_running() -> bool:
         if is_windows():
             out = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq EpicGamesLauncher.exe"],
-                capture_output=True, text=True, **_CNW
+                capture_output=True, text=True, timeout=10, **_CNW
             ).stdout
             return "epicgameslauncher.exe" in out.lower()
         proc = "EpicGamesLauncher" if is_mac() else "heroic"
         return bool(subprocess.run(["pgrep", "-x", proc],
-                                   capture_output=True, text=True).stdout.strip())
+                                   capture_output=True, text=True, timeout=5).stdout.strip())
     except Exception:
         return False
 
@@ -2204,14 +2204,14 @@ def _schedule_windows(hour: int, minute: int) -> str:
     task_name = "Zaya_GameUpdater"
     script_path = Path(__file__).resolve()
     subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"],
-                   capture_output=True, **_CNW)
+                   capture_output=True, timeout=10, **_CNW)
     result = None
     for extra in (["/RL", "HIGHEST", "/RU", "SYSTEM"], []):
         cmd = ["schtasks", "/Create", "/TN", task_name,
                "/TR", f'"{sys.executable}" "{script_path}" --scheduled',
                "/SC", "DAILY", "/ST", f"{hour:02d}:{minute:02d}", "/F", *extra]
         result = subprocess.run(cmd, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", **_CNW)
+                                encoding="utf-8", errors="replace", timeout=15, **_CNW)
         if result.returncode == 0:
             return f"Daily game update scheduled for {hour:02d}:{minute:02d}."
     return f"Scheduling failed: {(result.stderr if result else '').strip()}"
@@ -2242,10 +2242,10 @@ def _schedule_mac(hour: int, minute: int) -> str:
 </dict></plist>"""
     try:
         plist_path.write_text(plist, encoding="utf-8")
-        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, timeout=10)
         result = subprocess.run(["launchctl", "load", str(plist_path)],
                                 capture_output=True, text=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace", timeout=10)
         if result.returncode == 0:
             return f"Daily game update scheduled for {hour:02d}:{minute:02d}."
         return f"Scheduling failed: {result.stderr.strip()}"
@@ -2259,13 +2259,13 @@ def _schedule_linux(hour: int, minute: int) -> str:
     entry = f"{minute} {hour} * * * {sys.executable} {script_path} --scheduled  {marker}"
     try:
         existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace")
+                                  encoding="utf-8", errors="replace", timeout=10)
         lines = [l for l in existing.stdout.splitlines()
                  if marker not in l and str(script_path) not in l]
         lines.append(entry)
         proc = subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n",
                               text=True, encoding="utf-8", errors="replace",
-                              capture_output=True)
+                              capture_output=True, timeout=10)
         if proc.returncode == 0:
             return f"Daily game update scheduled for {hour:02d}:{minute:02d}."
         return f"Scheduling failed: {proc.stderr.strip()}"
@@ -2277,23 +2277,23 @@ def _cancel_scheduled_update() -> str:
     if is_windows():
         result = subprocess.run(["schtasks", "/Delete", "/TN", "Zaya_GameUpdater", "/F"],
                                 capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", **_CNW)
+                                errors="replace", timeout=10, **_CNW)
         return ("The scheduled update is cancelled."
                 if result.returncode == 0 else "There was no scheduled update.")
     if is_mac():
         plist_path = (Path.home() / "Library" / "LaunchAgents"
                       / "com.zaya.gameupdater.plist")
         if plist_path.exists():
-            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True, timeout=10)
             plist_path.unlink()
             return "The scheduled update is cancelled."
         return "There was no scheduled update."
     try:
         existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace")
+                                  encoding="utf-8", errors="replace", timeout=10)
         lines = [l for l in existing.stdout.splitlines() if "Zaya_GameUpdater" not in l]
         subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n",
-                       text=True, encoding="utf-8", errors="replace")
+                       text=True, encoding="utf-8", errors="replace", timeout=10)
         return "The scheduled update is cancelled."
     except Exception as e:
         return f"Cancel failed: {e}"
@@ -2327,7 +2327,7 @@ def _schedule_status() -> str:
     if is_windows():
         result = subprocess.run(
             ["schtasks", "/Query", "/TN", "Zaya_GameUpdater", "/FO", "LIST"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", **_CNW)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **_CNW)
         if result.returncode != 0:
             return "No game update is scheduled."
         when = _next_run_windows()
@@ -2340,7 +2340,7 @@ def _schedule_status() -> str:
                 if plist_path.exists() else "No game update is scheduled.")
     try:
         result = subprocess.run(["crontab", "-l"], capture_output=True, text=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace", timeout=10)
         for line in result.stdout.splitlines():
             if "Zaya_GameUpdater" in line:
                 return f"A game update is scheduled: {line.split('#')[0].strip()}"

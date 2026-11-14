@@ -15,7 +15,7 @@ from pathlib import Path
 
 def _run_signing(command):
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, timeout=300)
     except subprocess.CalledProcessError as error:
         # CalledProcessError includes argv, which can contain the PFX password.
         raise RuntimeError(f'Code signing failed (exit {error.returncode}); signing credentials withheld.') from None
@@ -95,13 +95,13 @@ def prepare_windows_release(
                 cmd.extend(["/p", cert_password])
             cmd.append(str(zaya_exe))
             _run_signing(cmd)
-            subprocess.run([signtool, 'verify', '/pa', '/all', str(zaya_exe)], check=True)
+            subprocess.run([signtool, 'verify', '/pa', '/all', str(zaya_exe)], check=True, timeout=300)
 
             if worker_exe.is_file():
                 print(f"Signing {worker_exe.name}...")
                 cmd_w = list(cmd[:-1]) + [str(worker_exe)]
                 _run_signing(cmd_w)
-                subprocess.run([signtool, 'verify', '/pa', '/all', str(worker_exe)], check=True)
+                subprocess.run([signtool, 'verify', '/pa', '/all', str(worker_exe)], check=True, timeout=300)
 
     # Locate ISCC compiler
     compiler = Path(iscc_path) if iscc_path else find_iscc()
@@ -123,7 +123,7 @@ def prepare_windows_release(
     ]
     if unsigned_beta:
         iscc_cmd.insert(1, '/DUnsignedBeta=1')
-    subprocess.run(iscc_cmd, check=True)
+    subprocess.run(iscc_cmd, check=True, timeout=300)
 
     if unsigned_beta:
         installer = output_dir / 'ZayaBetaSetup.exe'
@@ -158,7 +158,7 @@ def prepare_windows_release(
                 cmd_inst.extend(["/p", cert_password])
             cmd_inst.append(str(installer))
             _run_signing(cmd_inst)
-            subprocess.run([signtool, 'verify', '/pa', '/all', str(installer)], check=True)
+            subprocess.run([signtool, 'verify', '/pa', '/all', str(installer)], check=True, timeout=300)
 
     # 2. Mirror the signed installer to the backward-compatible alias Zaya-Setup.exe
     shutil.copyfile(installer, output_dir / "Zaya-Setup.exe")

@@ -55,7 +55,7 @@ def test_switch_power_scheme_mocked():
         res_perf = switch_power_scheme("performance")
         assert res_perf["status"] == "success"
         assert res_perf["name"] == "ultimate"
-        mock_call.assert_called_with(["powercfg", "/setactive", "ec75dd6d-7bec-44db-8aae-93355063212a"], stdout=-3, stderr=-3)
+        mock_call.assert_called_with(["powercfg", "/setactive", "ec75dd6d-7bec-44db-8aae-93355063212a"], stdout=-3, stderr=-3, timeout=10)
 
         # Balanced request
         res_bal = switch_power_scheme("balanced")

@@ -30,12 +30,15 @@ HAND_MODEL_URL = (
 )
 
 
-def _run(label: str, args: List[str], cwd: Path | None = None) -> bool:
+def _run(label: str, args: List[str], cwd: Path | None = None, timeout: int = 600) -> bool:
     """Run a subprocess command with clear user-facing feedback."""
     print(f"\n▶ {label}")
     try:
-        subprocess.run(args, check=True, cwd=str(cwd or HERE))
+        subprocess.run(args, check=True, cwd=str(cwd or HERE), timeout=timeout)
         return True
+    except subprocess.TimeoutExpired:
+        print(f"⚠️  Command timed out after {timeout}s: {' '.join(args)}")
+        return False
     except subprocess.CalledProcessError as e:
         print(f"⚠️  Command returned non-zero exit code {e.returncode}: {' '.join(args)}")
         return False

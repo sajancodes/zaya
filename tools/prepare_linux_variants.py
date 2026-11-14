@@ -113,7 +113,7 @@ cp -a {shlex.quote(str(payload))}/. "%{{buildroot}}/"
 /usr/share/icons/hicolor/256x256/apps/zaya.png
 ''')
         subprocess.run(['rpmbuild', '-bb', '--define', f'_topdir {base / "rpmbuild"}',
-                        '--define', '_buildhost zaya-builder', str(spec)], check=True)
+                        '--define', '_buildhost zaya-builder', str(spec)], check=True, timeout=300)
         built = list((base / 'rpmbuild/RPMS/x86_64').glob('*.rpm'))
         if len(built) != 1:
             raise RuntimeError('Expected one native RPM artifact.')

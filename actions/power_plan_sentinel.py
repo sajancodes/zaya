@@ -29,7 +29,7 @@ def list_power_schemes() -> List[Dict[str, Any]]:
 
     schemes: List[Dict[str, Any]] = []
     try:
-        out = subprocess.check_output(["powercfg", "/list"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["powercfg", "/list"], text=True, stderr=subprocess.DEVNULL, timeout=10)
         for line in out.splitlines():
             m = re.search(r"Power Scheme GUID:\s+([a-f0-9-]+)\s+\(([^)]+)\)(\s+\*)?", line, re.IGNORECASE)
             if m:
@@ -121,7 +121,7 @@ def switch_power_scheme(target: str) -> Dict[str, Any]:
             # Try duplicate Ultimate Performance scheme
             dup_out = subprocess.check_output(
                 ["powercfg", "-duplicatescheme", GUID_ULTIMATE_PERFORMANCE],
-                text=True, stderr=subprocess.DEVNULL
+                text=True, stderr=subprocess.DEVNULL, timeout=10
             )
             m_dup = re.search(r"([a-f0-9-]{36})", dup_out)
             if m_dup:
@@ -139,7 +139,7 @@ def switch_power_scheme(target: str) -> Dict[str, Any]:
     try:
         subprocess.check_call(
             ["powercfg", "/setactive", matched_scheme["guid"]],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
         )
         return {
             "status": "success",

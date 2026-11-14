@@ -39,7 +39,7 @@ def prepare(app: Path, output: Path):
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Invalid canonical Linux version')
     deb_version = version.replace('-', '~', 1)
-    architecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True).strip()
+    architecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True, timeout=300).strip()
     if architecture != 'amd64':
         raise ValueError('Only the Linux amd64 candidate has a configured build path')
     output.mkdir(parents=True, exist_ok=True)
@@ -63,7 +63,7 @@ def prepare(app: Path, output: Path):
         with Image.open(ROOT / 'assets' / 'standby.png') as image:
             image.thumbnail((256, 256))
             image.save(icon, format='PNG')
-        subprocess.run(['dpkg-deb', '-Zxz', '-z3', '--root-owner-group', '--build', str(stage), str(artifact)], check=True)
+        subprocess.run(['dpkg-deb', '-Zxz', '-z3', '--root-owner-group', '--build', str(stage), str(artifact)], check=True, timeout=300)
     with artifact.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {'platform':'linux', 'version':version, 'build':build, 'channel':data['channel'],

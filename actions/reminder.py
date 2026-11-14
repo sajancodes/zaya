@@ -150,10 +150,16 @@ def _schedule_mac(target_dt: datetime, task_name: str,
     plist_path.write_text(plist_content, encoding="utf-8")
     plist_path.chmod(0o644)
 
-    result = subprocess.run(
-        ["launchctl", "load", str(plist_path)],
-        capture_output=True, text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["launchctl", "load", str(plist_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        plist_path.unlink(missing_ok=True)
+        script_path.unlink(missing_ok=True)
+        print("[Reminder] ❌ launchctl timed out after 10s")
+        return ""
 
     if result.returncode != 0:
         plist_path.unlink(missing_ok=True)
@@ -169,33 +175,40 @@ def _schedule_linux(target_dt: datetime, task_name: str,
 
     if shutil.which("systemd-run"):
         on_calendar = target_dt.strftime("%Y-%m-%d %H:%M:%S")
-        result = subprocess.run(
-            [
-                "systemd-run",
-                "--user",
-                f"--on-calendar={on_calendar}",
-                f"--unit={task_name}",
-                "--",
-                sys.executable, str(script_path),
-            ],
-            capture_output=True, text=True,
-        )
-        if result.returncode == 0:
-            return task_name
-        print(f"[Reminder] ⚠️ systemd-run failed: {result.stderr.strip()}, trying 'at'")
+        try:
+            result = subprocess.run(
+                [
+                    "systemd-run",
+                    "--user",
+                    f"--on-calendar={on_calendar}",
+                    f"--unit={task_name}",
+                    "--",
+                    sys.executable, str(script_path),
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode == 0:
+                return task_name
+            print(f"[Reminder] ⚠️ systemd-run failed: {result.stderr.strip()}, trying 'at'")
+        except subprocess.TimeoutExpired:
+            print("[Reminder] ⚠️ systemd-run timed out after 10s, trying 'at'")
 
     if shutil.which("at"):
         at_time = target_dt.strftime("%H:%M %Y-%m-%d")
         import shlex
         cmd_str = shlex.join([sys.executable, str(script_path)]) + "\n"
-        result  = subprocess.run(
-            ["at", at_time],
-            input=cmd_str, capture_output=True, text=True,
-        )
-        if result.returncode == 0:
-            return task_name
-        print(f"[Reminder] ❌ at: {result.stderr.strip()}")
-        return ""
+        try:
+            result  = subprocess.run(
+                ["at", at_time],
+                input=cmd_str, capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode == 0:
+                return task_name
+            print(f"[Reminder] ❌ at: {result.stderr.strip()}")
+            return ""
+        except subprocess.TimeoutExpired:
+            print("[Reminder] ❌ at timed out after 10s")
+            return ""
 
     print("[Reminder] ❌ Neither systemd-run nor at found on this Linux system.")
     return ""
