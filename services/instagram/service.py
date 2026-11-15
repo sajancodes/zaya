@@ -289,14 +289,15 @@ class InstagramService:
 
     def send(self, recipient_id: str, text: str) -> Dict[str, Any]:
         """Send an outgoing DM manually as Sajan / Zaya."""
-        res = self.client.send_message(recipient_id, text)
+        target_id = self.store.resolve_contact(recipient_id) or recipient_id
+        res = self.client.send_message(target_id, text)
         if res.get("success"):
             import uuid
             msg = InstagramMessage(
                 message_id=res.get("message_id") or f"out_{uuid.uuid4().hex[:12]}",
-                chat_id=recipient_id,
+                chat_id=target_id,
                 sender_id="me",
-                recipient_id=recipient_id,
+                recipient_id=target_id,
                 text=text,
                 timestamp=time.time(),
                 direction="outgoing",
@@ -304,7 +305,7 @@ class InstagramService:
                 handled=True,
             )
             self.store.save_message(msg)
-            bus.publish("instagram.message.sent", chat_id=recipient_id, text=text)
+            bus.publish("instagram.message.sent", chat_id=target_id, text=text)
         return res
 
     def status(self) -> Dict[str, Any]:
@@ -334,7 +335,8 @@ class InstagramService:
         return self.store.list_chats(limit=limit)
 
     def get_conversation(self, chat_id: str, limit: int = 30) -> List[Dict[str, Any]]:
-        return self.store.get_conversation(chat_id, limit=limit)
+        target_id = self.store.resolve_contact(chat_id) or chat_id
+        return self.store.get_conversation(target_id, limit=limit)
 
     def set_mode(self, chat_id: str, mode: str) -> None:
         resolved = self.store.resolve_contact(chat_id)
