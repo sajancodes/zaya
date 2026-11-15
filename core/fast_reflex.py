@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -1522,8 +1523,78 @@ class FastReflexRouter:
 
         return FastReflexResult(matched=True, intent=intent_name, ack=intent_data.get("ack", "Done, sir."))
 
+    def _match_and_execute_whatsapp_call(self, text: str) -> Optional[FastReflexResult]:
+        """Detect direct WhatsApp calling commands and dispatch in milliseconds."""
+        raw = text.strip()
+        if not raw or raw.endswith("?") or "?" in raw:
+            return None
+
+        clean = re.sub(r"^(?:(?:hey\s+)?zaya\s+|please\s+|hey\s+)+", "", raw, flags=re.IGNORECASE).strip()
+        if _QUESTION_HYPOTHETICAL_RE.search(clean):
+            return None
+
+        patterns = [
+            r"^(?:make\s+a\s+|place\s+a\s+)?(video\s+call|call|voice\s+call|ring)\s+(?:to\s+)?(?P<target>[a-zA-Z0-9_\+\s]{1,30}?)\s+on\s+whatsapp$",
+            r"^(?:whatsapp\s+)(video\s+call|call|voice\s+call)\s+(?:to\s+)?(?P<target>[a-zA-Z0-9_\+\s]{1,30})$",
+            r"^call\s+(?P<target>[a-zA-Z0-9_\+\s]{1,30}?)\s+on\s+wa$",
+            r"^video\s+call\s+(?P<target>[a-zA-Z0-9_\+\s]{1,30}?)\s+on\s+wa$",
+        ]
+
+        matched_m = None
+        for pat in patterns:
+            m = re.match(pat, clean, re.IGNORECASE)
+            if m:
+                matched_m = m
+                break
+
+        if not matched_m:
+            return None
+
+        verb = matched_m.group(1).lower() if matched_m.lastindex and matched_m.lastindex >= 1 else "call"
+        is_video = "video" in verb or "video" in clean.lower()
+        call_type = "video" if is_video else "audio"
+        target = matched_m.group("target").strip()
+        if not target:
+            return None
+
+        # Resolve contact via WhatsApp service if available
+        phone_number = target
+        try:
+            from services.whatsapp.service import get_service
+            svc = get_service()
+            chat_id = svc.resolve_chat(target)
+            phone_number = chat_id.split("@")[0]
+        except Exception:
+            pass
+
+        # Dispatch call concurrently without blocking UI or voice acknowledgement
+        def _dispatch():
+            try:
+                from services.whatsapp.web_caller import get_web_caller
+                caller = get_web_caller()
+                caller.call(phone_number=phone_number, contact_name=target, call_type=call_type)
+            except Exception as e:
+                print(f"[FastReflex] WhatsApp Web call dispatch error: {e}")
+
+        threading.Thread(target=_dispatch, daemon=True, name="FastReflexWhatsAppWebCall").start()
+
+        ack_verb = "video calling" if is_video else "calling"
+        return FastReflexResult(
+            matched=True,
+            intent="WHATSAPP_CALL",
+            ack=f"{ack_verb.capitalize()} {target.title()} on WhatsApp, sir.",
+            tool_name="whatsapp",
+            arguments={"action": "call", "chat": target, "call_type": call_type},
+            data={"target": target, "phone": phone_number, "call_type": call_type},
+        )
+
     def handle(self, text: str) -> Optional[FastReflexResult]:
         """Convenience method: matches and executes if confidence is sufficient."""
+        # 0. Check dynamic WhatsApp call reflex (zero-latency execution in < 3ms)
+        wa_call = self._match_and_execute_whatsapp_call(text)
+        if wa_call is not None:
+            return wa_call
+
         intent_name, score = self.match(text)
         if intent_name and score >= 0.88:
             return self.execute_intent(intent_name)

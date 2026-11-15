@@ -90,7 +90,7 @@ _CATEGORY_WORDS: dict[str, set[str]] = {
     "network": {"network", "ping", "latency", "dns", "wifi", "ethernet", "ip", "bandwidth", "speedtest", "port", "ports", "listening", "ssid", "wlan", "bssid", "rssi"},
     "clipboard": {"clipboard", "paste", "copy", "copied", "snippet", "vault"},
     "mission": {"mission", "plan", "steps", "background", "supervise", "multi", "task"},
-    "whatsapp": {"whatsapp", "auto", "reply", "monitor", "contact", "unseen", "seen", "unreplied", "unread", "simulate", "simulation", "didi", "dada", "mote", "profile"},
+    "whatsapp": {"whatsapp", "auto", "reply", "monitor", "contact", "unseen", "seen", "unreplied", "unread", "simulate", "simulation", "didi", "dada", "mote", "profile", "call", "voice", "video"},
     "home": {"lights", "light", "tuya", "smart", "home", "mqtt", "printer"},
     "focus": {"focus", "disturb", "dnd", "quiet", "pomodoro", "notification", "notifications"},
     "power": {"battery", "power", "charger", "charging", "cycles", "health", "mwh", "wear", "drain", "energy"},
