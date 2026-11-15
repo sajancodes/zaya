@@ -11,27 +11,35 @@ import tempfile
 ANCHOR = "  sock.ev.on('messages.update', async (updates) => {"
 POLL_ANCHOR = 'const msgs = messageQueue.splice(0, messageQueue.length);'
 LISTENERS = """
-  // Zaya observes account read state; this does not send read receipts.
+  // Zaya observes account and message read state; this does not send read receipts.
   const zayaReadState = (chats, history = false) => {
     for (const chat of chats || []) {
-      // Baileys emits null for a read action during initial state sync.
       const count = chat.unreadCount === null ? 0 : chat.unreadCount;
-      if (typeof chat.id !== 'string' || count !== 0) continue;
-      const rawTime = chat.conversationTimestamp;
-      const snapshotTime = typeof rawTime?.toNumber === 'function' ? rawTime.toNumber() : Number(rawTime);
-      const timestamp = history ? snapshotTime : Date.now() / 1000;
-      if (!Number.isFinite(timestamp) || timestamp <= 0) continue;
-      const previous = zayaReadStates.get(chat.id);
-      if (!previous || timestamp > previous.timestamp) {
-        zayaReadStates.set(chat.id, {event: 'chat.read_state', chatId: chat.id,
-          unreadCount: 0, timestamp});
+      if (typeof chat.id !== 'string') continue;
+      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+        const rawTime = chat.conversationTimestamp;
+        const snapshotTime = typeof rawTime?.toNumber === 'function' ? rawTime.toNumber() : Number(rawTime);
+        const timestamp = (history && Number.isFinite(snapshotTime) && snapshotTime > 0) ? snapshotTime : Date.now() / 1000;
+        zayaReadStates.set(chat.id, {event: 'chat.read_state', chatId: chat.id, unreadCount: count, timestamp});
+        if (zayaReadStates.size > 4096) zayaReadStates.delete(zayaReadStates.keys().next().value);
       }
-      // Read metadata must never evict a real incoming message.
-      if (zayaReadStates.size > 4096) zayaReadStates.delete(zayaReadStates.keys().next().value);
     }
   };
   sock.ev.on('chats.update', zayaReadState);
   sock.ev.on('messaging-history.set', ({chats}) => zayaReadState(chats, true));
+  sock.ev.on('message-receipt.update', async (receipts) => {
+    for (const item of receipts || []) {
+      const chatId = item?.key?.remoteJid;
+      const messageId = item?.key?.id;
+      const readTs = item?.receipt?.readTimestamp || item?.receipt?.receiptTimestamp;
+      if (typeof chatId === 'string' && typeof messageId === 'string' && readTs) {
+        const rawTime = typeof readTs?.toNumber === 'function' ? readTs.toNumber() : Number(readTs);
+        const timestamp = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : Date.now() / 1000;
+        zayaReadStates.set(`msg:${messageId}`, {event: 'message.read_state', chatId, messageId, messageIds: [messageId], status: 'read', timestamp});
+        if (zayaReadStates.size > 4096) zayaReadStates.delete(zayaReadStates.keys().next().value);
+      }
+    }
+  });
 """
 
 
@@ -48,7 +56,10 @@ def instrument(source: str) -> str:
 
 
 def prepare_bridge(bridge: Path) -> Path:
-    source = instrument(bridge.read_text(encoding='utf-8'))
+    source_text = bridge.read_text(encoding='utf-8')
+    if 'zayaReadStates' in source_text or 'handleChatReadState' in source_text:
+        return bridge
+    source = instrument(source_text)
     target = bridge.with_name('zaya-read-state-bridge.js')
     if target.exists() and target.read_text(encoding='utf-8') == source:
         return target

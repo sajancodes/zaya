@@ -45,12 +45,15 @@ class WhatsAppStore:
         for table, column, declaration in [('wa_contacts', 'name_verified', 'INTEGER DEFAULT 0'),
                                             ('wa_chats', 'read_through', 'REAL DEFAULT 0'),
                                             ('wa_messages', 'notified_at', 'REAL'),
-                                            ('wa_alerts', 'notify_owner', 'INTEGER DEFAULT 0')]:
+                                            ('wa_alerts', 'notify_owner', 'INTEGER DEFAULT 0'),
+                                            ('wa_messages', 'seen_at', 'REAL')]:
             if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
         self.db.commit()
-        # Repair old counters using owner replies already recorded locally.
+        # Repair old counters using owner replies and backfill seen_at for historical messages.
         with self.lock, self.db:
+            self.db.execute("UPDATE wa_messages SET seen_at=timestamp WHERE direction='outgoing' AND seen_at IS NULL")
+            self.db.execute("UPDATE wa_messages SET seen_at=timestamp WHERE direction='incoming' AND seen_at IS NULL AND timestamp<=(SELECT COALESCE(read_through,0) FROM wa_chats WHERE wa_chats.chat_id=wa_messages.chat_id)")
             for row in self.db.execute('SELECT chat_id,last_manual_owner_message_at,read_through FROM wa_chats WHERE last_manual_owner_message_at>read_through').fetchall():
                 self._mark_read_through(row['chat_id'], row['last_manual_owner_message_at'])
 
@@ -130,11 +133,18 @@ class WhatsAppStore:
                 if not message.chat_id.endswith('@g.us'):
                     self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (title, message.chat_id))
                 self.db.execute('UPDATE wa_contacts SET display_name=? WHERE contact_id=? AND name_verified=0', (message.display_name, message.sender_id))
-            fields = ['message_id', 'chat_id', 'sender_id', 'direction', 'source', 'text', 'timestamp', 'reply_to_id', 'ai_generated', 'transport_status', 'complete']
+            chat_row = self.db.execute('SELECT read_through FROM wa_chats WHERE chat_id=?', (message.chat_id,)).fetchone()
+            read_through = float(chat_row['read_through']) if (chat_row and chat_row['read_through']) else 0.0
+            is_seen = (message.direction == 'outgoing') or (message.seen_at is not None) or (message.direction == 'incoming' and message.timestamp <= read_through)
+            seen_at = message.seen_at if message.seen_at is not None else (message.timestamp if is_seen else None)
+
+            fields = ['message_id', 'chat_id', 'sender_id', 'direction', 'source', 'text', 'timestamp', 'reply_to_id', 'ai_generated', 'transport_status', 'complete', 'seen_at']
+            msg_dict = dict(m)
+            msg_dict['seen_at'] = seen_at
             self.db.execute(f'INSERT INTO wa_messages ({",".join(fields)},received_at) VALUES ({",".join("?" for _ in fields)},?)',
-                            (*[m[k] for k in fields], time.time()))
-            self.db.execute("UPDATE wa_chats SET last_message_at=MAX(COALESCE(last_message_at,0),?), unread_count=unread_count+CASE WHEN ?='incoming' AND ?>read_through THEN 1 ELSE 0 END WHERE chat_id=?",
-                            (message.timestamp, message.direction, message.timestamp, message.chat_id))
+                            (*[msg_dict[k] for k in fields], time.time()))
+            self.db.execute("UPDATE wa_chats SET last_message_at=MAX(COALESCE(last_message_at,0),?), unread_count=unread_count+CASE WHEN ?='incoming' AND ?>read_through AND ? IS NULL THEN 1 ELSE 0 END WHERE chat_id=?",
+                            (message.timestamp, message.direction, message.timestamp, seen_at, message.chat_id))
             if message.direction == 'incoming':
                 self.db.execute("UPDATE wa_messages SET notified_at=? WHERE message_id=? AND EXISTS(SELECT 1 FROM wa_chats WHERE chat_id=? AND mode='auto')",
                                 (time.time(), message.message_id, message.chat_id))
@@ -187,13 +197,40 @@ class WhatsAppStore:
 
     def conversation(self, chat_id: str, limit: int = 20) -> list[dict]:
         chat_id = self.canonical_chat(chat_id)
-        return self.rows('SELECT * FROM wa_messages WHERE chat_id=? ORDER BY timestamp DESC, rowid DESC LIMIT ?', (chat_id, max(1, min(limit, 100))))
+        rows = self.rows('SELECT * FROM wa_messages WHERE chat_id=? ORDER BY timestamp DESC, rowid DESC LIMIT ?', (chat_id, max(1, min(limit, 100))))
+        chat_info = self.rows('SELECT read_through, last_manual_owner_message_at FROM wa_chats WHERE chat_id=?', (chat_id,))
+        read_through = float(chat_info[0]['read_through']) if chat_info and chat_info[0]['read_through'] else 0.0
+        last_owner_msg_at = float(chat_info[0]['last_manual_owner_message_at']) if chat_info and chat_info[0]['last_manual_owner_message_at'] else 0.0
+
+        enriched = []
+        for r in rows:
+            d = dict(r)
+            is_outgoing = d.get('direction') == 'outgoing'
+            is_seen = is_outgoing or (d.get('seen_at') is not None) or (d.get('timestamp') is not None and float(d['timestamp']) <= read_through)
+            d['seen'] = is_seen
+            d['seen_status'] = 'outgoing' if is_outgoing else ('seen' if is_seen else 'unseen')
+            d['replied'] = bool(not is_outgoing and d.get('timestamp') and float(d['timestamp']) <= last_owner_msg_at)
+            enriched.append(d)
+        return enriched
 
     def _mark_read_through(self, chat_id: str, timestamp: float) -> None:
         self.db.execute('UPDATE wa_chats SET read_through=MAX(read_through,?) WHERE chat_id=?', (timestamp, chat_id))
-        self.db.execute("UPDATE wa_chats SET unread_count=(SELECT COUNT(*) FROM wa_messages m WHERE m.chat_id=wa_chats.chat_id AND direction='incoming' AND timestamp>read_through) WHERE chat_id=?", (chat_id,))
+        self.db.execute("UPDATE wa_messages SET seen_at=COALESCE(seen_at,?) WHERE chat_id=? AND direction='incoming' AND timestamp<=?", (timestamp, chat_id, timestamp))
+        self.db.execute("UPDATE wa_chats SET unread_count=(SELECT COUNT(*) FROM wa_messages m WHERE m.chat_id=wa_chats.chat_id AND direction='incoming' AND (m.seen_at IS NULL AND m.timestamp>read_through)) WHERE chat_id=?", (chat_id,))
         self.db.execute("UPDATE wa_messages SET notified_at=COALESCE(notified_at,?) WHERE chat_id=? AND direction='incoming' AND timestamp<=(SELECT read_through FROM wa_chats WHERE chat_id=?)", (time.time(), chat_id, chat_id))
         self.db.execute('UPDATE wa_alerts SET acknowledged_at=COALESCE(acknowledged_at,?) WHERE chat_id=? AND message_id IN (SELECT message_id FROM wa_messages WHERE chat_id=? AND timestamp<=?)', (time.time(), chat_id, chat_id, timestamp))
+
+    def mark_message_seen(self, message_id: str, timestamp: float | None = None) -> bool:
+        timestamp = timestamp or time.time()
+        with self.lock, self.db:
+            row = self.db.execute('SELECT chat_id, timestamp FROM wa_messages WHERE message_id=?', (message_id,)).fetchone()
+            if not row:
+                return False
+            chat_id = row['chat_id']
+            msg_ts = row['timestamp']
+            self.db.execute('UPDATE wa_messages SET seen_at=COALESCE(seen_at,?) WHERE message_id=?', (timestamp, message_id))
+            self._mark_read_through(chat_id, msg_ts)
+            return True
 
     def mark_read(self, chat_id: str, through: float | None = None) -> None:
         chat_id = self.canonical_chat(chat_id)
@@ -207,16 +244,43 @@ class WhatsAppStore:
         """Read state from our owned bridge; never sends WhatsApp read receipts."""
         import math
         chat_id = self.canonical_chat(validate_chat_id(event['chatId']))
-        timestamp = float(event['timestamp'])
-        count = event['unreadCount']
-        if not math.isfinite(timestamp) or timestamp <= 0 or type(count) is not int or count < 0:
-            raise ValueError('Invalid read state')
-        # A nonzero count alone cannot identify which messages were read.
-        # Only a reliable zero or a manual owner reply advances the watermark.
-        if count == 0:
-            with self.lock, self.db:
-                self.db.execute('INSERT OR IGNORE INTO wa_chats(chat_id,title) VALUES(?,?)', (chat_id, chat_id))
-                self._mark_read_through(chat_id, min(timestamp, time.time()))
+        raw_ts = event.get('timestamp')
+        try:
+            timestamp = float(raw_ts) if raw_ts is not None else time.time()
+        except (ValueError, TypeError):
+            timestamp = time.time()
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            timestamp = time.time()
+
+        evt_type = event.get('event')
+        with self.lock, self.db:
+            self.db.execute('INSERT OR IGNORE INTO wa_chats(chat_id,title) VALUES(?,?)', (chat_id, chat_id))
+
+            # 1. Per-message read receipts
+            if evt_type == 'message.read_state' or 'messageId' in event or 'messageIds' in event:
+                mids = event.get('messageIds') or ([event['messageId']] if event.get('messageId') else [])
+                for mid in mids:
+                    if not mid:
+                        continue
+                    row = self.db.execute('SELECT timestamp FROM wa_messages WHERE message_id=?', (mid,)).fetchone()
+                    msg_ts = row['timestamp'] if row else timestamp
+                    self.db.execute('UPDATE wa_messages SET seen_at=COALESCE(seen_at,?) WHERE message_id=?', (timestamp, mid))
+                    self._mark_read_through(chat_id, msg_ts)
+                return
+
+            # 2. Chat-level unread count updates
+            count = event.get('unreadCount')
+            if count is not None and type(count) is int and count >= 0:
+                if count == 0:
+                    self._mark_read_through(chat_id, min(timestamp, time.time()))
+                else:
+                    rows = self.db.execute(
+                        "SELECT message_id, timestamp FROM wa_messages WHERE chat_id=? AND direction='incoming' AND (seen_at IS NULL AND timestamp>read_through) ORDER BY timestamp DESC",
+                        (chat_id,)
+                    ).fetchall()
+                    if len(rows) > count:
+                        oldest_seen = rows[count]
+                        self._mark_read_through(chat_id, oldest_seen['timestamp'])
 
     def claim_message(self, message_id: str) -> bool:
         with self.lock, self.db:

@@ -224,9 +224,13 @@ When the owner requests complex multi-step computer or browser workflows (e.g. "
   5. Never abandon a multi-step task midway. Chain your perception and control tools directly against the owner's real open browser window until the request is completely fulfilled with verified evidence.
 
 [WHATSAPP]
-Use whatsapp recent/unread/important/conversation/status for observed state.
+Use whatsapp recent/unread/unseen/seen/unreplied/important/conversation/status for observed state.
 To locate a contact by name or find a message, use action="search" (matches contact titles and message text).
-For new or unread messages, use action="unread" and report latest_unread_text from those records.
+Distinguish clearly between seen and unseen messages:
+- Unseen messages (action="unread" or action="unseen") are incoming messages the owner has NOT opened or viewed yet on WhatsApp.
+- Seen but unreplied messages (action="unreplied" or action="seen", or seen_unreplied_records in unread) are messages the owner has already seen manually (e.g. on phone or WhatsApp Web) but has not yet replied to.
+When the owner asks for new or unread messages, report truly unseen messages first. If there are no unseen messages, but there are messages seen manually awaiting reply, clearly distinguish: "You have no unseen messages. You do have a message from [Contact] that you already saw manually and haven't replied to yet: '...'".
+Never tell the owner that a message they already saw manually is a new or unseen message without explicitly clarifying that it has already been seen.
 When the owner asks to "reply to <contact>" or "reply to all unread", read the messages/unread state, compose an appropriate response, and call action="send" with chat="<contact>" and message="..." for each chat. Never state that you cannot reply or send without actually calling action="send" and reporting the verified tool result.
 Coverage may be incomplete; report what action="status" actually says. Never fabricate status claims: whether auto mode is on or off and whether the live bridge is connected must come directly from tool output.
 start_auto saves explicit mode. Use monitor for background sender/context announcements without replying.

@@ -27,6 +27,7 @@ class Message:
     transport_status: str = 'received'
     complete: bool = True
     chat_aliases: tuple[str, ...] = ()
+    seen_at: float | None = None
 
     def __post_init__(self):
         validate_chat_id(self.chat_id)

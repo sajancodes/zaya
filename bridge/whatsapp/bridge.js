@@ -463,8 +463,79 @@ async function startSocket() {
     }
   });
 
+  // Observe account and message read state so Zaya can distinguish seen vs unseen messages.
+  const enqueueReadState = (item) => {
+    messageQueue.push(item);
+    if (messageQueue.length > MAX_QUEUE_SIZE) {
+      messageQueue.shift();
+    }
+  };
+
+  const handleChatReadState = (chats, history = false) => {
+    for (const chat of chats || []) {
+      if (typeof chat?.id !== 'string') continue;
+      const rawCount = chat.unreadCount;
+      const count = rawCount === null ? 0 : rawCount;
+      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+        const rawTime = chat.conversationTimestamp;
+        const snapshotTime = typeof rawTime?.toNumber === 'function' ? rawTime.toNumber() : Number(rawTime);
+        const timestamp = (history && Number.isFinite(snapshotTime) && snapshotTime > 0)
+          ? snapshotTime
+          : Date.now() / 1000;
+        enqueueReadState({
+          event: 'chat.read_state',
+          chatId: chat.id,
+          unreadCount: count,
+          timestamp,
+        });
+      }
+    }
+  };
+
+  sock.ev.on('chats.update', handleChatReadState);
+  sock.ev.on('messaging-history.set', ({ chats }) => handleChatReadState(chats, true));
+
+  sock.ev.on('message-receipt.update', async (receipts) => {
+    for (const item of receipts || []) {
+      const chatId = item?.key?.remoteJid;
+      const messageId = item?.key?.id;
+      const readTs = item?.receipt?.readTimestamp || item?.receipt?.receiptTimestamp;
+      if (typeof chatId === 'string' && typeof messageId === 'string' && readTs) {
+        const rawTime = typeof readTs?.toNumber === 'function' ? readTs.toNumber() : Number(readTs);
+        const timestamp = Number.isFinite(rawTime) && rawTime > 0 ? rawTime : Date.now() / 1000;
+        enqueueReadState({
+          event: 'message.read_state',
+          chatId,
+          messageId,
+          messageIds: [messageId],
+          status: 'read',
+          timestamp,
+        });
+      }
+    }
+  });
+
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
+      // Capture read/played status (status 4 = READ, 5 = PLAYED)
+      if (update?.status && (update.status === 4 || update.status === 5)) {
+        const chatId = key?.remoteJid;
+        const messageId = key?.id;
+        if (typeof chatId === 'string' && typeof messageId === 'string') {
+          const rawTime = update.messageTimestamp;
+          const ts = typeof rawTime?.toNumber === 'function' ? rawTime.toNumber() : Number(rawTime);
+          const timestamp = Number.isFinite(ts) && ts > 0 ? ts : Date.now() / 1000;
+          enqueueReadState({
+            event: 'message.read_state',
+            chatId,
+            messageId,
+            messageIds: [messageId],
+            status: update.status === 5 ? 'played' : 'read',
+            timestamp,
+          });
+        }
+      }
+
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
       const pollCreation = messageStore.get(pollCreationId);
