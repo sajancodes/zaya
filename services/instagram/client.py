@@ -28,12 +28,17 @@ class InstagramClient:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
+    @property
+    def messages_url(self) -> str:
+        target = self.config.page_id.strip() or "me"
+        return f"{self.base_url}/{target}/messages"
+
     def send_message(self, recipient_id: str, text: str) -> Dict[str, Any]:
         """Send a text DM to an Instagram user (IGSID)."""
         if not recipient_id or not text:
             raise ValueError("recipient_id and text cannot be empty")
 
-        url = f"{self.base_url}/me/messages"
+        url = self.messages_url
         payload = {
             "recipient": {"id": str(recipient_id)},
             "message": {"text": str(text)[:1000]},  # Meta DM text limit
@@ -66,7 +71,7 @@ class InstagramClient:
         if action not in {"typing_on", "typing_off", "mark_seen"}:
             raise ValueError(f"Unsupported sender action '{action}'")
 
-        url = f"{self.base_url}/me/messages"
+        url = self.messages_url
         payload = {
             "recipient": {"id": str(recipient_id)},
             "sender_action": action,
@@ -96,7 +101,8 @@ class InstagramClient:
 
     def verify_account(self) -> Dict[str, Any]:
         """Test the Page Access Token and retrieve connected Instagram account info."""
-        url = f"{self.base_url}/me"
+        target = self.config.page_id.strip() or "me"
+        url = f"{self.base_url}/{target}"
         params = {"fields": "id,name,instagram_business_account"}
         try:
             resp = self.session.get(url, headers=self._headers(), params=params, timeout=10)
