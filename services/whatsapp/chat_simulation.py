@@ -105,14 +105,21 @@ class ChatSimulator:
                 return chat_id
         val_lower = chat_id.lower()
         rows = self.store.rows('''
-            SELECT c.chat_id, c.title, co.display_name, co.kinship, co.aliases_json
+            SELECT c.chat_id, c.title, co.display_name, co.saved_name, co.push_name, co.kinship, co.aliases_json, c.last_message_at
             FROM wa_chats c
             LEFT JOIN wa_contacts co ON co.contact_id = c.chat_id
         ''')
         # 1. Kinship match (e.g. 'didi', 'dada')
-        for r in rows:
-            if (r.get('kinship') or '').strip().lower() == val_lower:
-                return r['chat_id']
+        kinship_matches = [r for r in rows if (r.get('kinship') or '').strip().lower() == val_lower]
+        if len(kinship_matches) == 1:
+            return kinship_matches[0]['chat_id']
+        if len(kinship_matches) > 1:
+            exact_match = [r for r in kinship_matches if (r.get('saved_name') or '').strip().lower() == val_lower or (r.get('display_name') or '').strip().lower() == val_lower]
+            if len(exact_match) == 1:
+                return exact_match[0]['chat_id']
+            kinship_matches.sort(key=lambda x: float(x.get('last_message_at') or 0.0), reverse=True)
+            return kinship_matches[0]['chat_id']
+
         # 2. Aliases match
         for r in rows:
             if r.get('aliases_json'):
@@ -122,11 +129,15 @@ class ChatSimulator:
                         return r['chat_id']
                 except Exception:
                     pass
-        # 3. Exact title or display_name match
+        # 3. Exact saved_name, title, or display_name match
         for r in rows:
+            if (r.get('saved_name') or '').strip().lower() == val_lower:
+                return r['chat_id']
             if (r.get('display_name') or '').strip().lower() == val_lower:
                 return r['chat_id']
             if (r.get('title') or '').strip().lower() == val_lower:
+                return r['chat_id']
+            if (r.get('push_name') or '').strip().lower() == val_lower:
                 return r['chat_id']
         # 4. Fallback to canonical_chat
         return self.store.canonical_chat(chat_id)
@@ -171,6 +182,8 @@ class ChatSimulator:
 
         # Parse aliases
         contact['aliases'] = self._parse_aliases(contact.get('aliases_json'))
+        contact['saved_name'] = contact.get('saved_name') or ''
+        contact['push_name'] = contact.get('push_name') or ''
         return contact
 
     def _parse_aliases(self, raw: Any) -> list[str]:
@@ -261,8 +274,16 @@ class ChatSimulator:
             except Exception:
                 time_str = str(ts)
 
+            saved_name = profile.get('saved_name') or ''
+            push_name = profile.get('push_name') or ''
+            display_name = profile.get('display_name') or ''
+            if saved_name and push_name and saved_name.lower() != push_name.lower():
+                contact_label = f"{saved_name} ({push_name})"
+            else:
+                contact_label = saved_name or display_name or 'Contact'
+
             msg['formatted_time'] = time_str
-            msg['sender_label'] = 'Sajan' if is_out else (profile.get('display_name') or 'Contact')
+            msg['sender_label'] = 'Sajan' if is_out else contact_label
             messages.append(msg)
 
         who_spoke_last = 'owner' if last_outgoing_time >= last_incoming_time else 'contact'
@@ -280,6 +301,8 @@ class ChatSimulator:
             'title': chat_row.get('title') or chat_id,
             'contact': {
                 'display_name': profile.get('display_name'),
+                'saved_name': profile.get('saved_name'),
+                'push_name': profile.get('push_name'),
                 'kinship': profile.get('kinship'),
                 'relationship': profile.get('relationship'),
                 'emotional_tone': profile.get('emotional_tone'),
@@ -316,8 +339,14 @@ class ChatSimulator:
         awaiting_reply: bool,
         seen_by_owner: bool
     ) -> str:
-        name = profile.get('display_name') or chat.get('title') or 'Contact'
-        kinship = f" ({profile['kinship'].upper()})" if profile.get('kinship') else ""
+        saved_name = profile.get('saved_name') or ''
+        push_name = profile.get('push_name') or ''
+        display_name = profile.get('display_name') or chat.get('title') or 'Contact'
+        if saved_name and push_name and saved_name.lower() != push_name.lower():
+            name = f"{saved_name} ({push_name})"
+        else:
+            name = saved_name or display_name
+        kinship = f" [{profile['kinship'].upper()}]" if profile.get('kinship') else ""
         rel = profile.get('relationship') or 'Direct Contact'
         tone = profile.get('emotional_tone') or 'Standard'
 
@@ -346,6 +375,33 @@ class ChatSimulator:
         ]
 
         return "\n".join(header + (body if body else ["(No message history recorded yet)"]) + footer)
+
+    def simulate_all(self, limit_per_chat: int = 50, mark_as_seen: bool = False) -> dict:
+        """Simulate real-time chat histories for all observed chats."""
+        active_chats = self.store.rows('''
+            SELECT c.chat_id, count(m.message_id) AS msg_count
+            FROM wa_chats c
+            JOIN wa_messages m ON m.chat_id = c.chat_id
+            GROUP BY c.chat_id
+            HAVING msg_count > 0
+            ORDER BY c.last_message_at DESC
+        ''')
+        simulations = []
+        screens = []
+        total_msgs = 0
+        for row in active_chats:
+            sim = self.simulate(row['chat_id'], limit=limit_per_chat, mark_as_seen=mark_as_seen)
+            simulations.append(sim)
+            screens.append(sim['screen_simulation'])
+            total_msgs += sim['messages_count']
+
+        combined = "\n\n" + ("\n\n" + "="*70 + "\n\n").join(screens)
+        return {
+            'total_chats': len(simulations),
+            'total_messages': total_msgs,
+            'chats': simulations,
+            'combined_simulation': combined,
+        }
 
     def mark_all_seen(self, through: float | None = None) -> dict:
         """Mark all observed messages across all chats as seen."""

@@ -70,7 +70,7 @@ class WhatsAppService:
             from services.whatsapp.native_bridge import NativeBridge
             connection = load_connection()
             if connection:
-                bridge = NativeBridge(self.ingest, connection, read_state_callback=self.store.sync_read_state)
+                bridge = NativeBridge(self.ingest, connection, read_state_callback=self.store.sync_read_state, contacts_callback=self.store.sync_contacts)
                 bridge.start()
                 if self.closed.is_set():
                     bridge.close()
@@ -126,8 +126,8 @@ class WhatsAppService:
             raise ValueError('Contact name or chat ID is required.')
 
         all_chats = self.store.rows('''
-            SELECT c.chat_id, c.title,
-                   co.display_name, co.kinship, co.relationship, co.aliases_json, co.notes
+            SELECT c.chat_id, c.title, c.last_message_at,
+                   co.display_name, co.saved_name, co.push_name, co.kinship, co.relationship, co.aliases_json, co.notes
             FROM wa_chats c
             LEFT JOIN wa_contacts co ON co.contact_id = c.chat_id
         ''')
@@ -137,8 +137,12 @@ class WhatsAppService:
             terms = set()
             if c.get('title'):
                 terms.add(c['title'].strip().lower())
+            if c.get('saved_name'):
+                terms.add(c['saved_name'].strip().lower())
             if c.get('display_name'):
                 terms.add(c['display_name'].strip().lower())
+            if c.get('push_name'):
+                terms.add(c['push_name'].strip().lower())
             if c.get('kinship'):
                 terms.add(c['kinship'].strip().lower())
             if c.get('aliases_json'):
@@ -151,18 +155,32 @@ class WhatsAppService:
                     pass
             return terms
 
-        # 0. Direct kinship / alias match (e.g. "didi", "dada", "aunty")
+        # 0. Direct kinship / alias match (e.g. "didi", "dada", "mote")
         kinship_matches = [c for c in all_chats if (c.get('kinship') or '').strip().lower() == val_lower or val_lower in chat_terms(c)]
         if len(kinship_matches) == 1:
             return kinship_matches[0]['chat_id']
+        if len(kinship_matches) > 1:
+            exact_m = [c for c in kinship_matches if val_lower in {
+                (c.get('saved_name') or '').strip().lower(),
+                (c.get('display_name') or '').strip().lower(),
+                (c.get('title') or '').strip().lower()
+            }]
+            if len(exact_m) == 1:
+                return exact_m[0]['chat_id']
+            kinship_matches.sort(key=lambda x: float(x.get('last_message_at') or 0.0), reverse=True)
+            return kinship_matches[0]['chat_id']
 
-        # 1. Exact case-insensitive match on title or display_name
-        exact = [c for c in all_chats if (c.get('title') or '').strip().lower() == val_lower or (c.get('display_name') or '').strip().lower() == val_lower]
+        # 1. Exact case-insensitive match on title, saved_name, or display_name
+        exact = [c for c in all_chats if val_lower in {
+            (c.get('title') or '').strip().lower(),
+            (c.get('saved_name') or '').strip().lower(),
+            (c.get('display_name') or '').strip().lower()
+        }]
         if len(exact) == 1:
             return exact[0]['chat_id']
         if len(exact) > 1:
-            candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in exact)
-            raise ValueError(f'Ambiguous contact: multiple chats match "{value}" exactly: {candidates}')
+            exact.sort(key=lambda x: float(x.get('last_message_at') or 0.0), reverse=True)
+            return exact[0]['chat_id']
 
         # 2. Case-insensitive prefix match on title or terms
         prefix = [c for c in all_chats if any(term.startswith(val_lower) for term in chat_terms(c))]
@@ -363,16 +381,32 @@ class WhatsAppService:
                 return ToolResult('success', f"Chat '{sim['title']}' marked as seen. Unread count reset to 0.", sim, side_effect=True)
             res = self.simulator.mark_all_seen()
             return ToolResult('success', f"All observed chats ({res['updated_chats']}) marked as seen. Historical unseen backlog cleared.", res, side_effect=True)
+        elif action in {'simulate_all', 'all_chats', 'all_chat_histories'}:
+            res = self.simulator.simulate_all(limit_per_chat=limit, mark_as_seen=False)
+            ready = bool(self.native_bridge and self.native_bridge.ready)
+            return ToolResult(
+                'success' if ready else 'partial',
+                res['combined_simulation'],
+                res,
+                [{'source': 'all chat simulation', 'total_chats': res['total_chats'], 'total_messages': res['total_messages']}]
+            )
         elif action == 'search':
             escaped = (query[:200]).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
             pattern = f'%{escaped}%'
             sql = '''
-                SELECT c.chat_id, c.title, m.message_id, m.text, m.timestamp
+                SELECT c.chat_id, c.title, co.display_name, co.saved_name, co.push_name, m.message_id, m.text, m.timestamp
                 FROM wa_chats c
+                LEFT JOIN wa_contacts co ON co.contact_id = c.chat_id
                 LEFT JOIN wa_messages m ON m.chat_id = c.chat_id
-                WHERE (c.title LIKE ? ESCAPE '\\' OR (m.text IS NOT NULL AND m.text LIKE ? ESCAPE '\\'))
+                WHERE (c.title LIKE ? ESCAPE '\\'
+                   OR (co.display_name IS NOT NULL AND co.display_name LIKE ? ESCAPE '\\')
+                   OR (co.saved_name IS NOT NULL AND co.saved_name LIKE ? ESCAPE '\\')
+                   OR (co.push_name IS NOT NULL AND co.push_name LIKE ? ESCAPE '\\')
+                   OR (co.kinship IS NOT NULL AND co.kinship LIKE ? ESCAPE '\\')
+                   OR (co.aliases_json IS NOT NULL AND co.aliases_json LIKE ? ESCAPE '\\')
+                   OR (m.text IS NOT NULL AND m.text LIKE ? ESCAPE '\\'))
             '''
-            params = [pattern, pattern]
+            params = [pattern, pattern, pattern, pattern, pattern, pattern, pattern]
             if chat:
                 resolved_chat_id = self.resolve_chat(chat)
                 sql += ' AND c.chat_id = ?'

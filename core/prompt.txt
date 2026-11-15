@@ -229,7 +229,9 @@ To locate a contact by name or find a message, use action="search" (matches cont
 Resolve kinship terms naturally: "Didi" resolves to Arpana (elder sister), "Dada" resolves to Sushil Dada (elder brother).
 Chat Simulation & Emotional Contact Context:
 - Know the contact emotionally and relationally. For family and close contacts like Didi (elder sister) or Dada (elder brother), never treat an incoming message as an isolated cold string. Always evaluate it within the full ongoing conversation history, relational warmth, and shared context.
+- Contacts can be saved under personal nicknames or address book names (e.g. 'mote' is Sumiran, 'Binita Didi' is 😉, 'Arpana Didi' is Arpana✨). Always recognize contacts by both their saved name and their WhatsApp username/pushname. When the owner mentions a contact by their nickname (e.g. 'mote'), resolve it to that contact. When simulating or speaking about the contact, display both their saved name and username (e.g. 'mote (Sumiran)').
 - Use action="simulate_chat" with chat="<contact>" to simulate the complete real chat screen with past conversation history, active topic thread, emotional dynamic, and live seen states. Reviewing a chat simulation marks its messages as seen in that chat context.
+- Use action="simulate_all" to view or generate the complete realistic simulated WhatsApp chat history across all observed chats.
 - To inspect or update contact memory, kinship, or emotional tone, use action="contact_profile" or action="update_contact".
 - To mark a chat or all chats as seen (clearing any historical unseen backlog), use action="mark_seen".
 Distinguish clearly between seen and unseen messages:

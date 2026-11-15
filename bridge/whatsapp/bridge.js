@@ -492,8 +492,35 @@ async function startSocket() {
     }
   };
 
+  const handleContactsSync = (contactsList) => {
+    if (!Array.isArray(contactsList) || !contactsList.length) return;
+    const clean = [];
+    for (const c of contactsList) {
+      if (!c || !c.id) continue;
+      const normalized = normalizeWhatsAppId(c.id);
+      if (!normalized) continue;
+      clean.push({
+        id: normalized,
+        name: typeof c.name === 'string' ? c.name.trim() : '',
+        notify: typeof c.notify === 'string' ? c.notify.trim() : '',
+        verifiedName: typeof c.verifiedName === 'string' ? c.verifiedName.trim() : '',
+      });
+    }
+    if (clean.length) {
+      messageQueue.push({
+        event: 'contacts.sync',
+        contacts: clean,
+      });
+    }
+  };
+
   sock.ev.on('chats.update', handleChatReadState);
-  sock.ev.on('messaging-history.set', ({ chats }) => handleChatReadState(chats, true));
+  sock.ev.on('messaging-history.set', ({ chats, contacts }) => {
+    if (chats) handleChatReadState(chats, true);
+    if (contacts) handleContactsSync(contacts);
+  });
+  sock.ev.on('contacts.upsert', (contacts) => handleContactsSync(contacts));
+  sock.ev.on('contacts.update', (updates) => handleContactsSync(updates));
 
   sock.ev.on('message-receipt.update', async (receipts) => {
     for (const item of receipts || []) {

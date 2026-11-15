@@ -81,9 +81,10 @@ def normalize_event(event: dict, owner_id: str = '') -> Message:
 
 
 class NativeBridge:
-    def __init__(self, callback, connection: dict | None = None, port: int = 8768, read_state_callback=None) -> None:
+    def __init__(self, callback, connection: dict | None = None, port: int = 8768, read_state_callback=None, contacts_callback=None) -> None:
         self.callback = callback
         self.read_state_callback = read_state_callback
+        self.contacts_callback = contacts_callback
         self.read_state_available = False
         self.connection = connection or load_connection()
         self.port = port
@@ -211,6 +212,14 @@ class NativeBridge:
                                         self.read_state_callback(event)
                                     except Exception as cb_err:
                                         self.error = f'Read state callback error: {cb_err}'
+                                self.last_event_at = time.time()
+                                continue
+                            if event.get('event') == 'contacts.sync':
+                                if self.contacts_callback:
+                                    try:
+                                        self.contacts_callback(event.get('contacts', []))
+                                    except Exception as cb_err:
+                                        self.error = f'Contacts callback error: {cb_err}'
                                 self.last_event_at = time.time()
                                 continue
                             account = self.connection.get('account_id') or ''

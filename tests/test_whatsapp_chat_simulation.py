@@ -79,7 +79,8 @@ class WhatsAppChatSimulationTests(unittest.TestCase):
 
         # Screen rendering checks
         screen = sim['screen_simulation']
-        self.assertIn('CHAT SIMULATION: Arpana✨ (DIDI)', screen)
+        self.assertIn('CHAT SIMULATION:', screen)
+        self.assertIn('Arpana', screen)
         self.assertIn('elder sister', screen)
         self.assertIn('Malami jane hola ni', screen)
         self.assertIn('Ma ta jannaaa', screen)
@@ -130,6 +131,66 @@ class WhatsAppChatSimulationTests(unittest.TestCase):
         res_all = whatsapp({'action': 'mark_seen'})
         self.assertEqual(res_all.status, 'success')
         self.assertIn('marked as seen', res_all.summary)
+
+    def test_saved_name_nickname_resolution_and_sync(self):
+        mote_jid = '9779764488044@s.whatsapp.net'
+        # Ingest incoming message with pushname 'Sumiran'
+        self.store.ingest(Message('m_sum', mote_jid, mote_jid, 'Bro meet at 5', 1000.0, 'incoming', display_name='Sumiran'))
+
+        # Sync phone address-book contact with saved_name='mote'
+        self.store.sync_contacts([{'id': mote_jid, 'name': 'mote', 'notify': 'Sumiran'}])
+
+        # Chat title and contact display should reflect saved_name
+        chat = self.store.chat(mote_jid)
+        self.assertEqual(chat['title'], 'mote')
+
+        # Both 'mote' and 'sumiran' must resolve
+        self.assertEqual(self.service.resolve_chat('mote'), mote_jid)
+        self.assertEqual(self.service.resolve_chat('sumiran'), mote_jid)
+
+        # Searching for 'mote' must match
+        search_res = self.service.query('search', query='mote')
+        self.assertIn(search_res.status, {'success', 'partial'})
+        self.assertTrue(len(search_res.data['records']) >= 1)
+
+        # Simulation must display both saved_name and pushname
+        sim = self.simulator.simulate('mote', limit=5, mark_as_seen=False)
+        self.assertIn('mote (Sumiran)', sim['screen_simulation'])
+
+    def test_multiple_didis_disambiguation(self):
+        binita_jid = '9779704033178@s.whatsapp.net'
+        arpana_jid = '61410772056@s.whatsapp.net'
+
+        self.store.ingest(Message('m_b', binita_jid, binita_jid, 'Ma timro didi', 2000.0, 'incoming', display_name='😉'))
+        self.store.ingest(Message('m_a', arpana_jid, arpana_jid, 'Bhai k xa', 1000.0, 'incoming', display_name='Arpana✨'))
+
+        self.simulator.update_contact_profile(binita_jid, kinship='didi', relationship='elder sister', aliases=['binita didi', 'binita'])
+        self.simulator.update_contact_profile(arpana_jid, kinship='didi', relationship='elder sister', aliases=['arpana didi', 'arpana'])
+
+        # Specific names resolve to specific Didis
+        self.assertEqual(self.service.resolve_chat('Binita Didi'), binita_jid)
+        self.assertEqual(self.service.resolve_chat('Arpana Didi'), arpana_jid)
+
+        # Generic 'didi' resolves to the most recently active one (Binita with ts=2000)
+        self.assertEqual(self.service.resolve_chat('didi'), binita_jid)
+
+    def test_simulate_all_chats(self):
+        chat1 = 'c1@s.whatsapp.net'
+        chat2 = 'c2@s.whatsapp.net'
+        self.store.ingest(Message('m_c1', chat1, chat1, 'Hello from chat 1', 100.0, 'incoming', display_name='Alice'))
+        self.store.ingest(Message('m_c2', chat2, chat2, 'Hello from chat 2', 200.0, 'incoming', display_name='Bob'))
+
+        res = self.simulator.simulate_all(limit_per_chat=10)
+        self.assertEqual(res['total_chats'], 2)
+        self.assertEqual(res['total_messages'], 2)
+        self.assertIn('Alice', res['combined_simulation'])
+        self.assertIn('Bob', res['combined_simulation'])
+
+        # Test tool action
+        tool_res = whatsapp({'action': 'simulate_all'})
+        self.assertEqual(tool_res.status, 'success')
+        self.assertIn('Alice', tool_res.summary)
+        self.assertIn('Bob', tool_res.summary)
 
 if __name__ == '__main__':
     unittest.main()

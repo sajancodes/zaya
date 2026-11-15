@@ -1,6 +1,7 @@
 """Transactional inbox, unread counts, alerts and transport idempotency."""
 from __future__ import annotations
 from dataclasses import asdict, replace
+import json
 import sqlite3
 import threading
 import time
@@ -50,7 +51,9 @@ class WhatsAppStore:
                                             ('wa_contacts', 'relationship', "TEXT DEFAULT ''"),
                                             ('wa_contacts', 'kinship', "TEXT DEFAULT ''"),
                                             ('wa_contacts', 'emotional_tone', "TEXT DEFAULT ''"),
-                                            ('wa_contacts', 'context_summary', "TEXT DEFAULT ''")]:
+                                            ('wa_contacts', 'context_summary', "TEXT DEFAULT ''"),
+                                            ('wa_contacts', 'saved_name', "TEXT DEFAULT ''"),
+                                            ('wa_contacts', 'push_name', "TEXT DEFAULT ''")]:
             if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
         self.db.commit()
@@ -60,6 +63,29 @@ class WhatsAppStore:
             self.db.execute("UPDATE wa_messages SET seen_at=timestamp WHERE direction='incoming' AND seen_at IS NULL AND timestamp<=(SELECT COALESCE(read_through,0) FROM wa_chats WHERE wa_chats.chat_id=wa_messages.chat_id)")
             for row in self.db.execute('SELECT chat_id,last_manual_owner_message_at,read_through FROM wa_chats WHERE last_manual_owner_message_at>read_through').fetchall():
                 self._mark_read_through(row['chat_id'], row['last_manual_owner_message_at'])
+            # Seed known contacts with verified saved names, pushnames, kinship, and aliases
+            known_seeds = [
+                ('9779764488044@s.whatsapp.net', 'mote', 'Sumiran', 'mote', ['mote', 'sumiran', 'motey'], 'close friend', '', 'casual, brotherly banter, affectionate roasting'),
+                ('9779704033178@s.whatsapp.net', 'Binita Didi', '😉', 'Binita Didi', ['binita', 'binita didi', 'didi'], 'elder sister', 'didi', 'warm, caring sisterly bond, supportive'),
+                ('61410772056@s.whatsapp.net', 'Arpana Didi', 'Arpana✨', 'Arpana✨', ['arpana', 'arpana didi', 'didi'], 'elder sister', 'didi', 'warm, familial, loving sibling kinship'),
+                ('9779819337307@s.whatsapp.net', 'Sushil Dada', 'Sushil Dada', 'Sushil Dada', ['sushil', 'sushil dada', 'dada', 'dai'], 'elder brother', 'dada', 'warm, respectful brotherhood'),
+            ]
+            for jid, saved_n, push_n, disp_n, aliases, rel, kin, tone in known_seeds:
+                self.db.execute('''
+                    INSERT INTO wa_contacts(contact_id, display_name, saved_name, push_name, aliases_json, name_verified, relationship, kinship, emotional_tone)
+                    VALUES(?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    ON CONFLICT(contact_id) DO UPDATE SET
+                        saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE wa_contacts.saved_name END,
+                        push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE wa_contacts.push_name END,
+                        display_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE wa_contacts.display_name END,
+                        aliases_json = excluded.aliases_json,
+                        name_verified = 1,
+                        relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE wa_contacts.relationship END,
+                        kinship = CASE WHEN excluded.kinship != '' THEN excluded.kinship ELSE wa_contacts.kinship END,
+                        emotional_tone = CASE WHEN excluded.emotional_tone != '' THEN excluded.emotional_tone ELSE wa_contacts.emotional_tone END
+                ''', (jid, disp_n, saved_n, push_n, json.dumps(aliases), rel, kin, tone))
+                if saved_n:
+                    self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (saved_n, jid))
             # Seed known kinship terms for contacts where title clearly identifies them
             self.db.execute("UPDATE wa_contacts SET kinship='didi', relationship='elder sister', emotional_tone='warm, familial, loving sibling kinship' WHERE (display_name LIKE '%Arpana%' OR display_name LIKE '%Didi%') AND (kinship IS NULL OR kinship='')")
             self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND (kinship IS NULL OR kinship='')")
@@ -96,16 +122,94 @@ class WhatsAppStore:
                 current = self.db.execute('SELECT read_through FROM wa_chats WHERE chat_id=?', (chat_id,)).fetchone()
                 self._mark_read_through(chat_id, max(old['read_through'], current['read_through']))
 
-    def identify_contact(self, chat_id: str, name: str) -> dict:
+    def identify_contact(self, chat_id: str, name: str, aliases: list[str] | None = None) -> dict:
         chat_id = self.canonical_chat(chat_id)
         self.chat(chat_id)
         name = name.strip()
         if not name or len(name) > 100:
             raise ValueError('Supply a contact name of 1 to 100 characters.')
         with self.lock, self.db:
-            self.db.execute('INSERT INTO wa_contacts(contact_id,display_name,name_verified) VALUES(?,?,1) ON CONFLICT(contact_id) DO UPDATE SET display_name=excluded.display_name,name_verified=1', (chat_id, name))
+            existing = self.db.execute('SELECT aliases_json FROM wa_contacts WHERE contact_id=?', (chat_id,)).fetchone()
+            current_aliases = []
+            if existing and existing['aliases_json']:
+                try:
+                    parsed = json.loads(existing['aliases_json'])
+                    if isinstance(parsed, list):
+                        current_aliases = [str(a).lower() for a in parsed]
+                except Exception:
+                    pass
+            alias_set = set(current_aliases)
+            alias_set.add(name.lower())
+            if aliases:
+                for a in aliases:
+                    if a and a.strip():
+                        alias_set.add(a.strip().lower())
+            self.db.execute('''
+                INSERT INTO wa_contacts(contact_id, display_name, saved_name, aliases_json, name_verified)
+                VALUES(?,?,?,?,1)
+                ON CONFLICT(contact_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    saved_name=excluded.saved_name,
+                    aliases_json=excluded.aliases_json,
+                    name_verified=1
+            ''', (chat_id, name, name, json.dumps(list(alias_set))))
             self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (name, chat_id))
         return self.chat(chat_id)
+
+    def sync_contacts(self, contacts: list[dict]) -> int:
+        """Sync phone address-book contact names (e.g. mote) and usernames (e.g. Sumiran) from Baileys."""
+        if not contacts:
+            return 0
+        updated = 0
+        with self.lock, self.db:
+            for c in contacts:
+                raw_id = c.get('id') or ''
+                if not raw_id:
+                    continue
+                try:
+                    chat_id = self.canonical_chat(raw_id)
+                except Exception:
+                    chat_id = raw_id
+                saved_name = (c.get('name') or '').strip()
+                push_name = (c.get('notify') or '').strip()
+                if not saved_name and not push_name:
+                    continue
+
+                existing = self.db.execute('SELECT display_name, name_verified, saved_name, push_name, aliases_json FROM wa_contacts WHERE contact_id=?', (chat_id,)).fetchone()
+                aliases = []
+                if existing and existing['aliases_json']:
+                    try:
+                        parsed = json.loads(existing['aliases_json'])
+                        if isinstance(parsed, list):
+                            aliases = [str(a).lower() for a in parsed]
+                    except Exception:
+                        pass
+                alias_set = set(aliases)
+                if saved_name:
+                    alias_set.add(saved_name.lower())
+                if push_name:
+                    alias_set.add(push_name.lower())
+
+                target_saved = saved_name or (existing['saved_name'] if existing else '')
+                target_push = push_name or (existing['push_name'] if existing else '')
+                target_display = target_saved or target_push or (existing['display_name'] if existing else chat_id)
+                name_verified = 1 if target_saved else (existing['name_verified'] if existing else 0)
+
+                self.db.execute('''
+                    INSERT INTO wa_contacts(contact_id, display_name, saved_name, push_name, aliases_json, name_verified)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(contact_id) DO UPDATE SET
+                        saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE wa_contacts.saved_name END,
+                        push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE wa_contacts.push_name END,
+                        display_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name WHEN wa_contacts.name_verified=0 AND excluded.display_name != '' THEN excluded.display_name ELSE wa_contacts.display_name END,
+                        aliases_json = excluded.aliases_json,
+                        name_verified = MAX(wa_contacts.name_verified, excluded.name_verified)
+                ''', (chat_id, target_display, target_saved, target_push, json.dumps(list(alias_set)), name_verified))
+
+                if target_saved:
+                    self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (target_saved, chat_id))
+                updated += 1
+        return updated
 
     def rows(self, query: str, values: tuple = ()) -> list[dict]:
         with self.lock:
@@ -135,11 +239,25 @@ class WhatsAppStore:
                             (message.chat_id, (message.display_name if message.direction == 'incoming' else '') or message.chat_id,
                              'group' if group else 'dm', mode, int(mode == 'auto')))
             if message.direction == 'incoming' and message.display_name:
-                contact = self.db.execute('SELECT display_name,name_verified FROM wa_contacts WHERE contact_id=?', (message.chat_id,)).fetchone()
-                title = contact['display_name'] if contact and contact['name_verified'] else message.display_name
+                contact = self.db.execute('SELECT display_name,name_verified,saved_name,aliases_json FROM wa_contacts WHERE contact_id=?', (message.chat_id,)).fetchone()
+                saved_name = contact['saved_name'] if contact and contact['saved_name'] else ''
+                title = saved_name or (contact['display_name'] if contact and contact['name_verified'] else message.display_name)
                 if not message.chat_id.endswith('@g.us'):
                     self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (title, message.chat_id))
-                self.db.execute('UPDATE wa_contacts SET display_name=? WHERE contact_id=? AND name_verified=0', (message.display_name, message.sender_id))
+                aliases = []
+                if contact and contact['aliases_json']:
+                    try:
+                        parsed = json.loads(contact['aliases_json'])
+                        if isinstance(parsed, list):
+                            aliases = [str(a).lower() for a in parsed]
+                    except Exception:
+                        aliases = []
+                if message.display_name.lower() not in aliases:
+                    aliases.append(message.display_name.lower())
+                self.db.execute('UPDATE wa_contacts SET push_name=?, aliases_json=? WHERE contact_id=?',
+                                (message.display_name, json.dumps(aliases), message.sender_id))
+                if not contact or not contact['name_verified']:
+                    self.db.execute('UPDATE wa_contacts SET display_name=? WHERE contact_id=?', (message.display_name, message.sender_id))
             chat_row = self.db.execute('SELECT read_through FROM wa_chats WHERE chat_id=?', (message.chat_id,)).fetchone()
             read_through = float(chat_row['read_through']) if (chat_row and chat_row['read_through']) else 0.0
             is_seen = (message.direction == 'outgoing') or (message.seen_at is not None) or (message.direction == 'incoming' and message.timestamp <= read_through)
