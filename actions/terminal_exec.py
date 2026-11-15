@@ -137,7 +137,7 @@ def terminal_exec(parameters: dict, **_kwargs) -> ToolResult:
     return result
 
 
-TOOL = {'name': 'terminal_exec', 'description': 'Execute real owner-requested shell commands with cwd, timeout, output and exit evidence. Use instead of GUI typing. The owner\'s saved Full Access setting controls whether approval is needed; always call the tool and follow its actual result.',
+TOOL = {'name': 'terminal_exec', 'description': 'Execute real owner-requested shell commands in the background with cwd, timeout, output and exit evidence. When the owner explicitly says to "write" or "type" in an open terminal or window, use typing (computer_settings action="type_text") instead of running terminal_exec. The owner\'s saved Full Access setting controls whether approval is needed; always call the tool and follow its actual result.',
         'parameters': {'type': 'OBJECT', 'properties': {
             'action': {'type': 'STRING', 'enum': ['run', 'open_project', 'which', 'pwd', 'cd', 'session_status', 'cancel']},
             'path': {'type': 'STRING', 'description': 'Existing project folder for open_project. Desktop paths are resolved against the owner desktop, not the terminal cwd.'},

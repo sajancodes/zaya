@@ -2296,7 +2296,7 @@ def computer_settings(
 
 
 
-    if action in ("type_text", "write_on_screen", "type", "write"):
+    if action in ("type_text", "write_on_screen", "type", "write", "write_prompt"):
 
         text = str(value or params.get("text", "")).strip()
 
@@ -2304,7 +2304,7 @@ def computer_settings(
 
             return "No text provided to type."
 
-        enter_after = str(params.get("press_enter", "false")).lower() in ("true", "1", "yes")
+        enter_after = str(params.get("press_enter", params.get("enter", "false"))).lower() in ("true", "1", "yes")
 
         type_text(text, press_enter_after=enter_after)
 
