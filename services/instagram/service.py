@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+import shutil
+import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -58,6 +60,8 @@ class InstagramService:
         self._started = False
         self._stop_event = threading.Event()
         self._poller_thread: Optional[threading.Thread] = None
+        self._supervisor_thread: Optional[threading.Thread] = None
+        self._tunnel_proc: Optional[subprocess.Popen] = None
         self._poller_last_seen: Dict[str, str] = {}
 
     def start(self) -> None:
@@ -66,6 +70,10 @@ class InstagramService:
                 return
 
             self._stop_event.clear()
+
+            # Ensure ngrok tunnel is up if auto_tunnel is enabled
+            if self.config.auto_tunnel:
+                self._ensure_tunnel()
 
             # Start background reply worker
             if not self.worker:
@@ -83,7 +91,7 @@ class InstagramService:
                 )
                 self.webhook.start()
 
-            # Start Polling Monitor thread (ensures 100% receipt even when Meta suppresses dev-mode webhooks)
+            # Start Polling Monitor thread
             self._poller_thread = threading.Thread(
                 target=self._poll_loop,
                 daemon=True,
@@ -91,8 +99,57 @@ class InstagramService:
             )
             self._poller_thread.start()
 
+            # Start Supervisor thread for self-healing and auto-restarting components
+            self._supervisor_thread = threading.Thread(
+                target=self._supervise,
+                daemon=True,
+                name="ZayaInstagramSupervisor",
+            )
+            self._supervisor_thread.start()
+
             self._started = True
-            logger.info("InstagramService started successfully (Dual Engine: Webhook + Poller).")
+            logger.info("InstagramService started successfully (Dual Engine: Webhook + Poller with Self-Healing Supervisor).")
+
+    def _ensure_tunnel(self) -> None:
+        """Start or verify permanent ngrok tunnel process."""
+        if not self.config.ngrok_domain or not shutil.which("ngrok"):
+            return
+
+        if self._tunnel_proc and self._tunnel_proc.poll() is None:
+            return  # Tunnel process already active
+
+        cmd = [
+            "ngrok",
+            "http",
+            f"--domain={self.config.ngrok_domain}",
+            str(self.config.webhook_port),
+        ]
+        try:
+            self._tunnel_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            logger.info(f"Auto-started ngrok tunnel for {self.config.ngrok_domain} on port {self.config.webhook_port}")
+        except Exception as e:
+            logger.warning(f"Could not auto-start ngrok tunnel: {e}")
+
+    def _supervise(self) -> None:
+        """Periodic self-healing check every 10 seconds."""
+        while not self._stop_event.wait(10.0):
+            try:
+                if self.config.auto_tunnel:
+                    self._ensure_tunnel()
+                if self._poller_thread and not self._poller_thread.is_alive():
+                    logger.warning("Instagram poller thread died; restarting...")
+                    self._poller_thread = threading.Thread(
+                        target=self._poll_loop,
+                        daemon=True,
+                        name="ZayaInstagramPoller",
+                    )
+                    self._poller_thread.start()
+            except Exception as e:
+                logger.debug(f"Supervisor error: {e}")
 
     def close(self) -> None:
         with self.lock:
@@ -108,6 +165,16 @@ class InstagramService:
             if self._poller_thread:
                 self._poller_thread.join(timeout=2.0)
                 self._poller_thread = None
+            if self._supervisor_thread:
+                self._supervisor_thread.join(timeout=2.0)
+                self._supervisor_thread = None
+            if self._tunnel_proc:
+                try:
+                    self._tunnel_proc.terminate()
+                    self._tunnel_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                self._tunnel_proc = None
             self._started = False
             logger.info("InstagramService stopped.")
 
@@ -268,3 +335,12 @@ def get_service() -> InstagramService:
         if _SERVICE is None:
             _SERVICE = InstagramService()
         return _SERVICE
+
+
+def close_if_started() -> None:
+    """Release Instagram service resources on desktop exit without instantiating if never started."""
+    global _SERVICE
+    with _SERVICE_LOCK:
+        service = _SERVICE
+    if service is not None:
+        service.close()

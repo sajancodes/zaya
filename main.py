@@ -1747,6 +1747,13 @@ class ZayaLive:
             service.start()
         except Exception as error:
             self.ui.write_log(f"ERR: WhatsApp event receiver unavailable: {error}")
+        try:
+            from services.instagram.service import get_service as get_ig_service
+            ig_service = get_ig_service()
+            if ig_service.config.page_access_token:
+                ig_service.start()
+        except Exception as error:
+            self.ui.write_log(f"ERR: Instagram service unavailable: {error}")
         manager = ProactiveManager(service.store)
         last_voice_error = 0.0
         try:
@@ -3641,6 +3648,11 @@ def main():
                 close_if_started()
             except Exception as error:
                 ui.write_log(f'ERR: WhatsApp shutdown cleanup failed: {type(error).__name__}')
+            try:
+                from services.instagram.service import close_if_started as close_ig_if_started
+                close_ig_if_started()
+            except Exception as error:
+                ui.write_log(f'ERR: Instagram shutdown cleanup failed: {type(error).__name__}')
     finally:
         # Keep the lock until UI shutdown has restored audio and hidden Zaya.
         instance.close()

@@ -19,9 +19,11 @@ class InstagramConfig:
     verify_token: str = "zaya_ig_webhook_verify_token"
     webhook_port: int = 8085
     webhook_path: str = "/webhook/instagram"
+    ngrok_domain: str = "nikolai-terministic-accessarily.ngrok-free.dev"
+    auto_tunnel: bool = True
     auto_reply: bool = True
     quiet_seconds: float = 2.0
-    poll_interval: float = 4.0
+    poll_interval: float = 3.0
     graph_api_version: str = "v21.0"
 
     @classmethod
@@ -35,9 +37,11 @@ class InstagramConfig:
             verify_token=str(data.get("verify_token") or "zaya_ig_webhook_verify_token").strip(),
             webhook_port=int(data.get("webhook_port") or 8085),
             webhook_path=str(data.get("webhook_path") or "/webhook/instagram").strip(),
+            ngrok_domain=str(data.get("ngrok_domain") or "nikolai-terministic-accessarily.ngrok-free.dev").strip(),
+            auto_tunnel=bool(data.get("auto_tunnel", True)),
             auto_reply=bool(data.get("auto_reply", True)),
             quiet_seconds=float(data.get("quiet_seconds", 2.0)),
-            poll_interval=float(data.get("poll_interval", 4.0)),
+            poll_interval=float(data.get("poll_interval", 3.0)),
             graph_api_version=str(data.get("graph_api_version") or "v21.0").strip(),
         )
 
