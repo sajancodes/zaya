@@ -553,6 +553,17 @@ REFLEX_INTENTS: Dict[str, Dict[str, Any]] = {
         "args": {"action": "sleep_display"},
         "ack": "Display turned off, sir.",
     },
+    "STANDBY_MODE": {
+        "phrases": [
+            "enter standby mode", "standby mode", "go to standby",
+            "go into standby mode", "activate standby mode", "activate standby",
+            "enter standby", "put yourself in standby", "standby immediately",
+            "switch to standby mode", "standby", "enter standby mode immediately"
+        ],
+        "tool": "computer_settings",
+        "args": {"action": "standby"},
+        "ack": "",
+    },
     "MONITOR_MODE_START": {
         "phrases": [
             "monitor mode active", "activate monitor mode", "turn on monitor mode",

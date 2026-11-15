@@ -106,6 +106,9 @@ from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
+from core.standby              import (
+    is_standby, enter_standby, exit_standby, register_standby_callbacks, check_wake_word,
+)
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
@@ -664,6 +667,32 @@ class ZayaLive:
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
 
+        # Standby mode integration
+        def _on_standby_enter(reason: str):
+            self.interrupt()
+            self._awake = False
+            self.set_speaking(False)
+            with self._speaking_lock:
+                self._is_speaking = False
+            if wake_is_ready():
+                self._wake_enabled = True
+                self._ensure_wake_detector()
+            self.ui.set_state("STANDBY")
+            self.ui.write_log(f"SYS: Standby mode active ({reason}) — listening exclusively for 'Zaya'.")
+            from core.event_bus import bus
+            bus.publish('avatar.caption', text="Standby (Say 'Zaya')")
+
+        def _on_standby_exit(reason: str):
+            self._awake = True
+            self._last_user_speech = time.monotonic()
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+            self.ui.write_log(f"SYS: Standby mode deactivated ({reason}). Zaya online.")
+            from core.event_bus import bus
+            bus.publish('avatar.caption', text="Listening…")
+
+        register_standby_callbacks(on_enter=_on_standby_enter, on_exit=_on_standby_exit)
+
     # ── Wake word: state machine ─────────────────────────────────────────────
 
     def _wake_state(self) -> dict:
@@ -686,7 +715,16 @@ class ZayaLive:
 
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Zaya' is heard."""
-        self.wake(reason="wake word")
+        if is_standby():
+            exit_standby(reason="wake word detected")
+        else:
+            self.wake(reason="wake word")
+
+    def enter_standby(self, reason: str = "requested") -> None:
+        enter_standby(reason=reason)
+
+    def exit_standby(self, reason: str = "wake word detected") -> None:
+        exit_standby(reason=reason)
 
     def wake(self, reason: str = "wake word") -> None:
         if self._awake:
@@ -846,6 +884,12 @@ class ZayaLive:
     def _on_text_command(self, text: str, *, trust: str | None = None):
         if not self._loop or not self.session:
             return
+        if is_standby():
+            if check_wake_word(text):
+                exit_standby(reason="wake word in typed input")
+            else:
+                # In standby mode: remain silent, do not acknowledge or process
+                return
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Zaya" or the WAKE NOW button.
@@ -1657,7 +1701,8 @@ class ZayaLive:
 
     def _notifications_busy(self, *, allow_sleep=False) -> bool:
         return bool(
-            getattr(self, '_owner_request_pending', False) or self._is_speaking
+            is_standby()
+            or getattr(self, '_owner_request_pending', False) or self._is_speaking
             or getattr(self, '_tools_active', 0) or getattr(self, '_input_turn_active', False)
             or time.monotonic() - self._last_user_speech < 10
             or not self.audio_in_queue.empty()
@@ -1913,6 +1958,13 @@ class ZayaLive:
         echo/VAD work and queue mutations belong to the event loop.
         """
         self._voice_mark('microphone', gate='checking')
+        if is_standby():
+            self._voice_mark('blocked', gate='standby')
+            self._block_barge_input(loop)
+            if self._wake_detector is not None:
+                self._wake_detector.feed(indata)
+            if self._wake_detector is not None and self._wake_detector.ready:
+                return
         if self._phone_call_active():
             self._voice_mark('blocked', gate='phone-call')
             self._block_barge_input(loop)
@@ -2247,6 +2299,8 @@ class ZayaLive:
                             await self._conversation_write('save_handle', self._resume_handle, self._resume_scope)
 
                     if response.data:
+                        if is_standby():
+                            continue
                         if getattr(self, '_notification_active', False):
                             self.interrupt()  # The owner's model response takes the speaker back.
                         if self._interrupted:
@@ -2287,6 +2341,16 @@ class ZayaLive:
                             self._voice_mark('transcription')
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
+                                if is_standby():
+                                    if check_wake_word(txt):
+                                        exit_standby(reason=f"wake word 'Zaya' detected in speech")
+                                    else:
+                                        self.interrupt()
+                                        in_buf.clear()
+                                        out_buf.clear()
+                                        input_row = None
+                                        input_scope = None
+                                        continue
                                 self._interrupted = False
                                 in_buf.append(txt)
                                 current_speech = ' '.join(in_buf)
@@ -2398,6 +2462,8 @@ class ZayaLive:
                                 asyncio.create_task(_cam_close())
 
                     if response.tool_call:
+                        if is_standby():
+                            continue
                         self._owner_turn_pending = True
                         calls = []
                         for fc in response.tool_call.function_calls or []:
@@ -2592,6 +2658,8 @@ class ZayaLive:
         """Background task: voice alerts when metrics exceed thresholds."""
         while True:
             await asyncio.sleep(10)
+            if is_standby():
+                continue
             alert = await asyncio.to_thread(self._sys_monitor.check)
             if not alert or not self.session or not self._awake:
                 continue
@@ -2614,7 +2682,7 @@ class ZayaLive:
         """Check user-configured topics once per day; speak alerts when new headlines appear."""
         await asyncio.sleep(300)          # wait 5 min after startup before first check
         while True:
-            if self.session and self._awake:
+            if not is_standby() and self.session and self._awake:
                 # Don't interrupt if user spoke recently or Zaya is mid-sentence
                 with self._speaking_lock:
                     speaking = self._is_speaking
@@ -2654,7 +2722,7 @@ class ZayaLive:
                 print(f"[Proactive] Check-in unavailable ({type(error).__name__}).")
 
     async def _proactive_checkin(self):
-        if not self.session or self.ui.muted or self._notifications_busy():
+        if is_standby() or not self.session or self.ui.muted or self._notifications_busy():
             return False
         if not self._proactive.should_trigger(self._last_user_speech):
             return False

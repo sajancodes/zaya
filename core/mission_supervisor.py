@@ -1133,6 +1133,28 @@ class MissionSupervisor:
             self._save()
             return True
 
+    def cancel_active_missions(self) -> int:
+        count = 0
+        with self._lock:
+            for mission_id, mission in list(self._missions.items()):
+                if mission.status in ("planning", "running", "waiting_confirmation", "waiting_clarification"):
+                    event = self._cancel_events.get(mission_id)
+                    if event:
+                        event.set()
+                    task_id = (mission.pending_confirmation or {}).get('runtime_task_id')
+                    if task_id:
+                        try:
+                            from core import confirm
+                            confirm.cancel_task(task_id)
+                        except Exception:
+                            pass
+                    mission.status = "cancelled"
+                    mission.updated_at = self._clock()
+                    count += 1
+            if count > 0:
+                self._save()
+        return count
+
 
 _supervisor: MissionSupervisor | None = None
 

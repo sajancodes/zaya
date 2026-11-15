@@ -1758,6 +1758,12 @@ ACTION_MAP: dict[str, callable] = {
 
     "reload":              refresh_page,
 
+    "standby":             lambda: None,
+
+    "enter_standby":       lambda: None,
+
+    "standby_mode":        lambda: None,
+
     "close_tab":           close_tab,
 
     "new_tab":             new_tab,
@@ -2156,6 +2162,8 @@ def computer_settings(
 
         "volume_set", "volume_get",
 
+        "standby", "enter_standby", "standby_mode",
+
     }
 
     if action not in _NON_PYAUTOGUI_ACTIONS and not _PYAUTOGUI:
@@ -2169,6 +2177,16 @@ def computer_settings(
     if player:
 
         player.write_log(f"[Settings] {action}")
+
+
+
+    if action in ("standby", "enter_standby", "standby_mode"):
+
+        from core.standby import enter_standby
+
+        enter_standby(reason="owner command")
+
+        return "Standby mode activated. Listening exclusively for 'Zaya'."
 
 
 
@@ -2448,7 +2466,7 @@ def computer_settings(
 
             return f"Desktop wallpaper set to {p.name}." if res else "Could not set wallpaper."
 
-        return "Wallpaper setting is currently supported on Windows." 
+        return "Wallpaper setting is currently supported on Windows."
 
 
 
@@ -2464,7 +2482,7 @@ TOOL = {
 
     "name": "computer_settings",
 
-    "description": "Controls the computer: volume, brightness, power modes (performance/balanced/battery saver), window management, keyboard shortcuts, typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, scrolling, tab management, zoom, screenshots, lock screen, refresh/reload page. Use for ANY single computer control command. restart, shutdown and toggle_wifi put a confirmation on the user's screen and do NOT happen until they press it — never claim they are done. Volume, brightness, dark mode, and power mode can be reversed with the `undo` tool.",
+    "description": "Controls the computer: volume, brightness, power modes (performance/balanced/battery saver), standby mode, window management, keyboard shortcuts, typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, scrolling, tab management, zoom, screenshots, lock screen, refresh/reload page. Use for ANY single computer control command. restart, shutdown and toggle_wifi put a confirmation on the user's screen and do NOT happen until they press it — never claim they are done. Volume, brightness, dark mode, and power mode can be reversed with the `undo` tool.",
 
     "parameters": {
 
@@ -2526,7 +2544,7 @@ TOOL = {
 
                     "file_explorer | open_run | dark_mode | toggle_wifi | set_wallpaper | "
 
-                    "restart | shutdown"
+                    "restart | shutdown | standby"
 
                 )
 

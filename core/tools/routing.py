@@ -159,7 +159,7 @@ _CATEGORY_TOOLS: dict[str, set[str]] = {
     "driver": {"driver_sentinel"},
     "usb": {"usb_sentinel"},
     "firewall": {"firewall_sentinel"},
-    "boot": {"boot_sentinel"},
+    "boot": {"boot_sentinel", "computer_settings"},
     "dns": {"dns_sentinel"},
     "ram": {"memory_sentinel"},
     "adapter": {"adapter_sentinel"},

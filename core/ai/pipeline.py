@@ -268,6 +268,12 @@ class LocalConversationPipeline:
         value = str(text or "").strip()
         if not value:
             return False
+        from core.standby import is_standby, check_wake_word, exit_standby
+        if is_standby():
+            if check_wake_word(value):
+                exit_standby(reason="wake word in typed input")
+            else:
+                return False
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
             self.speech.interrupt()
@@ -423,6 +429,13 @@ class LocalConversationPipeline:
         else:
             language = self.resolve_language("", utterance.language)
             self._last_timing = {"stt_ms": 0.0, "language": language}
+        from core.standby import is_standby, check_wake_word, exit_standby
+        if is_standby():
+            if check_wake_word(text):
+                exit_standby(reason=f"wake word 'Zaya' in utterance '{text}'")
+            else:
+                self._set_state("STANDBY")
+                return
         if self.callbacks.on_user_text:
             try:
                 self.callbacks.on_user_text(text, language, utterance.source)
