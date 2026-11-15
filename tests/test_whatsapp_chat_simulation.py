@@ -192,5 +192,72 @@ class WhatsAppChatSimulationTests(unittest.TestCase):
         self.assertIn('Alice', tool_res.summary)
         self.assertIn('Bob', tool_res.summary)
 
+    def test_fast_greeting_reflex(self):
+        from services.whatsapp.handler import fast_greeting_reflex
+
+        # Greetings match
+        r1 = fast_greeting_reflex('Hi!')
+        self.assertIsNotNone(r1)
+        self.assertTrue(r1['should_reply'])
+        self.assertFalse(r1['needs_owner'])
+        self.assertIn('AI assistant', r1['reply'])
+
+        # Kinship customization
+        r_didi = fast_greeting_reflex('Namaste', {'kinship': 'didi'})
+        self.assertIsNotNone(r_didi)
+        self.assertIn('Namaste Didi', r_didi['reply'])
+
+        r_dada = fast_greeting_reflex('Oi', {'kinship': 'dada'})
+        self.assertIsNotNone(r_dada)
+        self.assertIn('Namaste Dada', r_dada['reply'])
+
+        # Non-greeting does not match
+        r_none = fast_greeting_reflex('Can you send me the invoice and pay 50 dollars?')
+        self.assertIsNone(r_none)
+
+    def test_auto_reply_millisecond_prioritization_for_new_chat(self):
+        from services.whatsapp.handler import ReplyWorker
+        from unittest.mock import MagicMock
+        from core.tool_result import ToolResult
+
+        adapter = MagicMock()
+        adapter.send.return_value = ToolResult('success', 'Sent', {'message_id': 'out_1'})
+
+        classifier = MagicMock()
+        generator = MagicMock()
+
+        worker = ReplyWorker(self.store, adapter, classifier=classifier, generator=generator)
+
+        # 1. New chat in auto mode has 0.0s quiet delay (prioritized immediately)
+        new_chat_id = '9779800000000@s.whatsapp.net'
+        self.store.ingest(Message('m_new_1', new_chat_id, new_chat_id, 'Hello!', 500.0, 'incoming', 'native_bridge', display_name='New Contact'))
+        self.store.set_mode(new_chat_id, 'auto')
+
+        delay = worker._effective_quiet_delay(new_chat_id)
+        self.assertEqual(delay, 0.0)
+
+        # Process greeting in new chat
+        t0 = time.monotonic()
+        msg = Message('m_new_1', new_chat_id, new_chat_id, 'Hello!', 500.0, 'incoming', 'native_bridge', display_name='New Contact')
+        worker._process([msg])
+        elapsed = time.monotonic() - t0
+
+        # Should be processed in milliseconds without calling classifier or generator
+        self.assertLess(elapsed, 0.5)
+        classifier.assert_not_called()
+        generator.assert_not_called()
+        adapter.send.assert_called_once()
+        call_args = adapter.send.call_args[0]
+        self.assertEqual(call_args[0], new_chat_id)
+        self.assertIn('Zaya · Sajan Rai’s AI assistant:', call_args[1])
+        self.assertIn('Hello!', call_args[1])
+
+        # 2. Existing chat in auto mode has 0.1s debounce
+        self.store.ingest(Message('out_ai_1', new_chat_id, 'zaya', 'Hello back', 501.0, 'outgoing', ai_generated=True))
+        delay_existing = worker._effective_quiet_delay(new_chat_id)
+        self.assertEqual(delay_existing, 0.1)
+
+        worker.close()
+
 if __name__ == '__main__':
     unittest.main()

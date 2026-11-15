@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -13,12 +14,48 @@ from services.whatsapp.policy import generate_reply, may_reply
 
 logger = logging.getLogger('zaya.whatsapp.handler')
 
+_GREETING_REGEX = re.compile(
+    r'^(hi+|hello+|hey+|hlo+|namaste+|namaskar+|oi+|yo+|hola+|zaya|k\s*xa|ke\s*xa|k\s*cha|ke\s*cha|sanchai\s*xau|sanchai\s*chau|who\s*is\s*this|who\s*are\s*you|subha\s*bihani|good\s*morning|good\s*afternoon|good\s*evening)[!?.\s]*$',
+    re.IGNORECASE
+)
+
+
+def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict | None:
+    """Immediate millisecond reflex reply for initial greetings in new chats under auto mode."""
+    if not text or not _GREETING_REGEX.match(text.strip()):
+        return None
+    contact = contact_profile or {}
+    kinship = (contact.get('kinship') or '').strip().lower()
+    if kinship == 'didi':
+        reply_body = "Namaste Didi! Sajan ahile available xaina. Hajur lai kasto xa? K kaam thiyo ma bhani rakhum?"
+    elif kinship == 'dada':
+        reply_body = "Namaste Dada! Sajan ahile available xaina. Kasto xa? K kaam thiyo bhannu na, ma bhani dinxu."
+    else:
+        act_text = ""
+        try:
+            from core.session_activity import activity
+            snap = activity.snapshot()
+            if snap and isinstance(snap, list) and snap[0].get('summary'):
+                summary = snap[0]['summary']
+                act_text = f" ({summary})"
+        except Exception:
+            act_text = ""
+        reply_body = f"Hello! Sajan is currently away{act_text}, but I am monitoring messages as his AI assistant. How can I help you, or would you like me to leave a message for him?"
+
+    return {
+        'reply': reply_body,
+        'needs_owner': False,
+        'should_reply': True,
+        'reply_to_id': None,
+        'fast_reflex': True
+    }
+
 
 class ReplyWorker:
     def __init__(self, store, adapter, classifier=classify, generator=generate_reply, *, quiet_seconds=1.5) -> None:
         self.store, self.adapter = store, adapter
         self.classifier, self.generator = classifier, generator
-        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ZayaWhatsApp')
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ZayaWhatsApp')
         self.slots = threading.BoundedSemaphore(50)
         self._locks: dict[str, threading.Lock] = {}
         self._lock = threading.Lock()
@@ -46,16 +83,37 @@ class ReplyWorker:
             pending['updated'] = time.monotonic()
             self._condition.notify_all()
 
+    def _effective_quiet_delay(self, chat_id: str) -> float:
+        try:
+            chat_row = self.store.chat(chat_id)
+            if not isinstance(chat_row, dict):
+                return self.quiet_seconds
+            is_auto = (chat_row.get('mode') == 'auto') or (
+                chat_row.get('chat_type') == 'dm'
+                and chat_row.get('mode') not in {'paused', 'manual'}
+                and hasattr(self.store, 'global_mode')
+                and self.store.global_mode() == 'auto'
+            )
+            if is_auto:
+                is_new_chat = (not chat_row.get('last_manual_owner_message_at') and not chat_row.get('last_ai_message_at'))
+                if is_new_chat:
+                    return 0.0
+                return 0.1
+        except Exception:
+            pass
+        return self.quiet_seconds
+
     def _drain(self, chat_id) -> None:
         try:
             while True:
+                quiet_delay = self._effective_quiet_delay(chat_id)
                 with self._condition:
                     pending = self._pending.get(chat_id)
                     if pending is None:
                         return
                     deadline = time.monotonic() + 8
                     while not self.closed:
-                        delay = min(pending['updated'] + self.quiet_seconds, deadline) - time.monotonic()
+                        delay = min(pending['updated'] + quiet_delay, deadline) - time.monotonic()
                         if delay <= 0:
                             break
                         self._condition.wait(delay)
@@ -136,48 +194,69 @@ class ReplyWorker:
             from services.whatsapp.chat_simulation import ChatSimulator
             simulator = getattr(self.store, 'simulator', None) or ChatSimulator(self.store)
             contact_profile = simulator.get_contact_profile(message.chat_id)
-            eligible, relay, score = [], False, 0
-            for incoming in messages:
+
+            is_new_chat = (not state.get('last_manual_owner_message_at') and not state.get('last_ai_message_at'))
+            fast_reply = None
+            if state.get('mode') == 'auto' and is_new_chat and messages[-1].complete and messages[-1].source != 'hermes_hook':
+                if all(_GREETING_REGEX.match((m.text or '').strip()) for m in messages):
+                    fast_reply = fast_greeting_reflex(messages[-1].text, contact_profile)
+
+            if fast_reply is not None:
+                importance = {
+                    'score': 15,
+                    'category': 'normal',
+                    'reason': 'Initial greeting reflex in new chat.',
+                    'notify_owner': False,
+                    'needs_owner': False
+                }
+                eligible = list(messages)
+                relay = False
+                score = 15
+                held_ids = set()
+                generated = fast_reply
+            else:
+                eligible, relay, score = [], False, 0
+                for incoming in messages:
+                    try:
+                        importance = self.classifier(incoming, history, contact_profile)
+                    except TypeError:
+                        importance = self.classifier(incoming, history)
+                    if not isinstance(importance, dict):
+                        raise ValueError('Importance classifier returned an invalid result.')
+                    incoming_score = max(0, min(100, int(importance.get('score', 40))))
+                    notify = importance.get('notify_owner') is True
+                    if incoming_score >= 40 or importance.get('needs_owner') or notify:
+                        if self.store.alert(incoming, incoming_score, str(importance.get('category', 'normal')), str(importance.get('reason', 'Owner review needed.'))[:300], notify_owner=notify):
+                            # Alert details travel with the event so the phone can
+                            # show who wrote and why it mattered — without the phone
+                            # ever classifying anything itself.
+                            alert = self.store.rows(
+                                'SELECT alert_id FROM wa_alerts WHERE message_id=?',
+                                (incoming.message_id,))
+                            bus.publish('whatsapp.alert.created', chat_id=incoming.chat_id,
+                                        message_id=incoming.message_id, score=incoming_score,
+                                        alert_id=(alert[0]['alert_id'] if alert else incoming.message_id),
+                                        title=self.store.chat(incoming.chat_id).get('title') or 'WhatsApp',
+                                        category=str(importance.get('category', 'normal')),
+                                        reason=str(importance.get('reason', ''))[:300],
+                                        needs_owner=bool(importance.get('needs_owner')))
+                    if (incoming.message_id in visible_ids and state['mode'] in {'draft', 'auto'} and incoming.complete and incoming.source != 'hermes_hook'
+                            and (state['mode'] == 'draft' or may_reply(incoming, state['mode'], importance))):
+                        eligible.append(incoming)
+                        relay = relay or notify
+                        score = max(score, incoming_score)
+                if not eligible:
+                    return True
+                message = eligible[-1]
+                pending_ids = {m.message_id for m in eligible}
+                held_ids = {m.message_id for m in messages} - pending_ids
+                reply_context = [dict(row, pending_reply=row['message_id'] in pending_ids) for row in history]
+                if relay:
+                    reply_context += [{'direction': 'system', 'text': 'Owner voice notification queued; delivery pending.', 'owner_relay_queued': True}]
                 try:
-                    importance = self.classifier(incoming, history, contact_profile)
+                    generated = self.generator(message, reply_context, contact_profile)
                 except TypeError:
-                    importance = self.classifier(incoming, history)
-                if not isinstance(importance, dict):
-                    raise ValueError('Importance classifier returned an invalid result.')
-                incoming_score = max(0, min(100, int(importance.get('score', 40))))
-                notify = importance.get('notify_owner') is True
-                if incoming_score >= 40 or importance.get('needs_owner') or notify:
-                    if self.store.alert(incoming, incoming_score, str(importance.get('category', 'normal')), str(importance.get('reason', 'Owner review needed.'))[:300], notify_owner=notify):
-                        # Alert details travel with the event so the phone can
-                        # show who wrote and why it mattered — without the phone
-                        # ever classifying anything itself.
-                        alert = self.store.rows(
-                            'SELECT alert_id FROM wa_alerts WHERE message_id=?',
-                            (incoming.message_id,))
-                        bus.publish('whatsapp.alert.created', chat_id=incoming.chat_id,
-                                    message_id=incoming.message_id, score=incoming_score,
-                                    alert_id=(alert[0]['alert_id'] if alert else incoming.message_id),
-                                    title=self.store.chat(incoming.chat_id).get('title') or 'WhatsApp',
-                                    category=str(importance.get('category', 'normal')),
-                                    reason=str(importance.get('reason', ''))[:300],
-                                    needs_owner=bool(importance.get('needs_owner')))
-                if (incoming.message_id in visible_ids and state['mode'] in {'draft', 'auto'} and incoming.complete and incoming.source != 'hermes_hook'
-                        and (state['mode'] == 'draft' or may_reply(incoming, state['mode'], importance))):
-                    eligible.append(incoming)
-                    relay = relay or notify
-                    score = max(score, incoming_score)
-            if not eligible:
-                return True
-            message = eligible[-1]
-            pending_ids = {m.message_id for m in eligible}
-            held_ids = {m.message_id for m in messages} - pending_ids
-            reply_context = [dict(row, pending_reply=row['message_id'] in pending_ids) for row in history]
-            if relay:
-                reply_context += [{'direction': 'system', 'text': 'Owner voice notification queued; delivery pending.', 'owner_relay_queued': True}]
-            try:
-                generated = self.generator(message, reply_context, contact_profile)
-            except TypeError:
-                generated = self.generator(message, reply_context)
+                    generated = self.generator(message, reply_context)
             latest = self.store.chat(message.chat_id)
             if (self.closed or latest['mode'] != state['mode'] or latest['started_at'] != state['started_at']
                     or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
