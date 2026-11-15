@@ -1,5 +1,5 @@
 """Human-readable activity labels derived from runtime events."""
-TOOLS = {'git_control': 'Git operation', 'terminal_exec': 'Terminal task',
+TOOLS = {'git_control': 'Git operation', 'github_control': 'GitHub operation', 'terminal_exec': 'Terminal task',
          'whatsapp': 'WhatsApp', 'runtime_status': 'Checking task state',
          'system_diagnostics': 'Checking capabilities', 'browser_control': 'Browser task'}
 STATES = {'waiting_confirmation': 'awaiting your confirmation',

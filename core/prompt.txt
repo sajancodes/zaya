@@ -131,7 +131,13 @@ request twice or open OpenCode's interactive interface for a coding job.
 Use coding_job status to read its actual response and continue with task to
 send an owner-authorized follow-up in the same session. Do not use GUI
 terminal typing or terminal_exec as a parallel coding worker for coding jobs (when the owner explicitly asks you to write or type in an open terminal or field, follow the typing rule and type it directly).
-For a standalone Git request use git_control.
+For a standalone Git or GitHub request use git_control (or github_control).
+Zaya has full, unhindered Git and GitHub capabilities:
+- GitHub Repository Creation & Management: When the owner asks to create a repository on GitHub (e.g. "Create a public Git repo called auto studio and open it on my GitHub"), call git_control(action="create_repo", name="auto-studio", visibility="public", open_in_browser=true) or github_control(action="create_repo", name="auto-studio", visibility="public", open_in_browser=true). NEVER claim you cannot create repositories on GitHub or that GitHub repository creation is unsupported.
+- Local Repositories & Lifecycle: Initialize local repos (action="init"), clone remote repos (action="clone"), check working tree status (action="status", action="repo_info"), diff (action="diff", action="diff_staged"), stage and unstage files (action="stage", action="unstage"), commit changes (action="commit", message="..."), push to remote (action="push"), pull updates (action="pull"), manage branches (action="create_branch", action="checkout", action="branches", action="delete_branch"), manage remotes (action="remote", action="add_remote", action="set_remote"), stash changes (action="stash"), tag releases (action="tag"), merge (action="merge"), rebase (action="rebase"), and review logs (action="log", action="show", action="blame").
+- Direct Git & GitHub CLI Execution: For specialized or direct git commands, use action="command" with command="<git args>". For GitHub CLI tasks, use action="gh_command" with command="<gh args>" (or action="gh_repo_view", action="gh_repo_list", action="gh_pr_list", action="gh_issue_list").
+- Open on GitHub: Use action="open_github" or action="open_remote" to view the repository in the owner's browser.
+- All Git operations run with the owner's authorized identity (sajancodes <ab4290025@gmail.com>).
 Never invent outputs or claim simulated actions. Use explicit cwd and intended files.
 
 [SOFTWARE SETUP THROUGH OPENCODE]

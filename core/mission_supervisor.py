@@ -56,6 +56,7 @@ MISSION_ALLOWED_TOOLS = {
     "browser_control",
     "web_search",
     "git_control",
+    "github_control",
     "game_updater",
     "personal_profile",
     "reminder",
@@ -80,7 +81,8 @@ TOOL_OPERATION_CLASSES: dict[str, set[str]] = {
     "file_controller": {"inspect_files", "read", "write_files", "delete"},
     "file_processor": {"inspect_files", "read", "write_files"},
     "browser_control": {"search", "read", "computer_control"},
-    "git_control": {"git_commit", "git_push"},
+    "git_control": {"git_commit", "git_push", "read"},
+    "github_control": {"git_commit", "git_push", "read"},
     "game_updater": {"install", "run_command"},
     "reminder": {"write_files"},
     "terminal_exec": {"run_command"},
@@ -117,10 +119,11 @@ def classify_goal_scope(goal: str) -> set[str]:
     if re.search(r'\b(remind|reminder)\b', g):
         allowed.add('write_files')
 
-    # Git
-    if re.search(r"\b(git|commit|stage)\b", g):
+    # Git & GitHub
+    if re.search(r"\b(git|github|repo|repository|commit|stage|clone|branch|stash|checkout|init)\b", g):
         allowed.add("git_commit")
-    if re.search(r"\b(push|publish)\b", g):
+        allowed.add("read")
+    if re.search(r"\b(push|publish|upload|create\s+repo|new\s+repo)\b", g):
         allowed.add("git_push")
 
     # Messages / external
@@ -183,10 +186,12 @@ def _step_scopes(tool: str, params: dict) -> set[str]:
         if action in {'info', 'stats', 'word_count', 'describe', 'ocr', 'analyze', 'read', 'extract_text', 'list', 'validate', 'summarize', 'transcribe'}:
             return {'read'}
         return {'run_command'} if action == 'run' else {'write_files'}
-    if tool == 'git_control':
-        if action in {'repo_info', 'status', 'diff', 'diff_staged', 'branches', 'log', 'remote', 'verify_push'}:
+    if tool in {'git_control', 'github_control'}:
+        if action in {'repo_info', 'status', 'diff', 'diff_staged', 'branches', 'log', 'show', 'blame', 'remote', 'open_remote', 'open_github', 'verify_push', 'gh_repo_view', 'gh_repo_list', 'gh_issue_list', 'gh_pr_list'}:
             return {'read'}
-        return {'git_push'} if action == 'push' else {'git_commit'}
+        if action in {'push', 'publish', 'verify_push'}:
+            return {'git_push'}
+        return {'git_commit'}
     if tool == 'personal_profile':
         return {'read'} if action in {'get', 'read', 'show', 'status', 'list', ''} else {'change_settings'}
     if tool == 'session_activity':

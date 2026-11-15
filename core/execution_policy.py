@@ -103,8 +103,23 @@ def _classify_command(command: str, cwd: str = '') -> Decision:
             if operation in {'branch', 'remote'} and any(a in {'-d', '-D'.lower(), '-m', '-M'.lower(), 'remove', 'set-url'} for a in args):
                 return Decision('confirm', 'Changes or deletes repository references.')
             return Decision('read', 'Repository inspection.')
-        if operation in {'add', 'commit', 'push', 'fetch', 'pull', 'switch', 'checkout'}:
+        if operation in {'add', 'commit', 'push', 'fetch', 'pull', 'switch', 'checkout', 'init', 'clone', 'tag', 'stash', 'merge'}:
             return Decision('normal', 'Ordinary owner-authorized development operation.')
+    if head == 'gh':
+        if len(tokens) < 2 or tokens[1] in {'--version', 'version'}:
+            return Decision('read', 'GitHub CLI inspection.')
+        sub = tokens[1]
+        if sub in {'auth', 'status'}:
+            return Decision('read', 'GitHub authentication status.')
+        if sub in {'repo', 'issue', 'pr', 'gist', 'release'}:
+            action = tokens[2] if len(tokens) > 2 else ''
+            if action in {'view', 'list', 'status', 'clone'}:
+                return Decision('read', 'GitHub resource inspection.')
+            if action in {'create', 'new', 'checkout', 'fork'}:
+                return Decision('normal', 'Ordinary owner-authorized GitHub operation.')
+        if sub in {'browse'}:
+            return Decision('normal', 'Open GitHub in browser.')
+        return Decision('normal', 'Ordinary owner-authorized GitHub operation.')
     if head in {'echo', 'write-output', 'get-childitem', 'get-location', 'get-content', 'dir', 'pwd', 'ls', 'cat', 'whoami', 'start-sleep'}:
         return Decision('read', 'Local inspection or harmless output.')
     if head in {'python', 'python3', 'py', 'node', 'npm', 'pip', 'pytest'}:
