@@ -1,0 +1,135 @@
+import unittest
+import time
+from services.whatsapp.store import WhatsAppStore
+from services.whatsapp.service import WhatsAppService
+from services.whatsapp.models import Message
+from services.whatsapp.chat_simulation import ChatSimulator, infer_kinship_from_text
+import services.whatsapp.service as service_module
+from actions.whatsapp import whatsapp
+from core.execution_policy import set_trust, TRUST_LOCAL_OWNER
+
+class WhatsAppChatSimulationTests(unittest.TestCase):
+    def setUp(self):
+        self.store = WhatsAppStore(':memory:')
+        self.service = WhatsAppService(self.store)
+        self.simulator = self.service.simulator
+        self._orig_service = service_module._service
+        service_module._service = self.service
+        set_trust(TRUST_LOCAL_OWNER)
+
+    def tearDown(self):
+        service_module._service = self._orig_service
+        self.store.db.close()
+
+    def test_infer_kinship_from_text(self):
+        res1 = infer_kinship_from_text('Arpana Didi')
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1['kinship'], 'didi')
+        self.assertEqual(res1['relationship'], 'elder sister')
+
+        res2 = infer_kinship_from_text('Sushil Dada')
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2['kinship'], 'dada')
+
+        res3 = infer_kinship_from_text('John Smith')
+        self.assertIsNone(res3)
+
+    def test_resolve_chat_by_kinship(self):
+        # Seed Arpana with kinship 'didi'
+        didi_jid = '61410772056@s.whatsapp.net'
+        self.store.db.execute("INSERT INTO wa_chats (chat_id, title, last_message_at, unread_count) VALUES (?, 'Arpana✨', 1000.0, 0)", (didi_jid,))
+        self.simulator.update_contact_profile(
+            didi_jid,
+            kinship='didi',
+            relationship='elder sister',
+            emotional_tone='warm, familial, loving sibling kinship',
+            aliases=['didi', 'arpana didi', 'arpana']
+        )
+
+        # resolve_chat with "didi" must resolve to Arpana
+        resolved = self.service.resolve_chat('didi')
+        self.assertEqual(resolved, didi_jid)
+
+        resolved_full = self.service.resolve_chat('Arpana Didi')
+        self.assertEqual(resolved_full, didi_jid)
+
+    def test_chat_simulation_timeline_and_screen(self):
+        didi_jid = '61410772056@s.whatsapp.net'
+        self.store.db.execute("INSERT INTO wa_chats (chat_id, title, last_message_at, unread_count) VALUES (?, 'Arpana✨', 1050.0, 1)", (didi_jid,))
+        self.simulator.update_contact_profile(
+            didi_jid,
+            kinship='didi',
+            relationship='elder sister',
+            emotional_tone='warm, familial',
+            notes='Sajan elder sister'
+        )
+
+        # Ingest history
+        self.store.ingest(Message('m1', didi_jid, didi_jid, 'Malami jane hola ni', 1000.0, 'incoming'))
+        self.store.ingest(Message('m2', didi_jid, 'owner@s.whatsapp.net', 'Ma ta jannaaa', 1010.0, 'outgoing'))
+        self.store.ingest(Message('m3', didi_jid, didi_jid, 'Laune ki nalaune', 1020.0, 'incoming'))
+
+        # Simulate without mark_as_seen
+        sim = self.simulator.simulate(didi_jid, limit=10, mark_as_seen=False)
+        self.assertEqual(sim['contact']['kinship'], 'didi')
+        self.assertEqual(sim['contact']['relationship'], 'elder sister')
+        self.assertEqual(len(sim['messages']), 3)
+        self.assertTrue(sim['state']['awaiting_owner_reply'])
+        self.assertEqual(sim['state']['who_spoke_last'], 'contact')
+
+        # Screen rendering checks
+        screen = sim['screen_simulation']
+        self.assertIn('CHAT SIMULATION: Arpana✨ (DIDI)', screen)
+        self.assertIn('elder sister', screen)
+        self.assertIn('Malami jane hola ni', screen)
+        self.assertIn('Ma ta jannaaa', screen)
+        self.assertIn('Laune ki nalaune', screen)
+
+        # Now simulate with mark_as_seen=True
+        sim_seen = self.simulator.simulate(didi_jid, limit=10, mark_as_seen=True)
+        self.assertTrue(sim_seen['state']['seen_by_owner'])
+        self.assertEqual(sim_seen['state']['unseen_count'], 0)
+
+        # Database must reflect 0 unread
+        chat = self.store.chat(didi_jid)
+        self.assertEqual(chat['unread_count'], 0)
+
+    def test_mark_all_seen_clears_historical_backlog(self):
+        # Seed two chats with unseen messages
+        self.store.ingest(Message('msgA', 'chat1@s.whatsapp.net', 'chat1@s.whatsapp.net', 'Old 1', 100.0, 'incoming'))
+        self.store.ingest(Message('msgB', 'chat2@s.whatsapp.net', 'chat2@s.whatsapp.net', 'Old 2', 200.0, 'incoming'))
+
+        self.assertEqual(self.store.chat('chat1@s.whatsapp.net')['unread_count'], 1)
+        self.assertEqual(self.store.chat('chat2@s.whatsapp.net')['unread_count'], 1)
+
+        res = self.simulator.mark_all_seen(through=300.0)
+        self.assertEqual(res['status'], 'success')
+        self.assertEqual(res['updated_chats'], 2)
+
+        self.assertEqual(self.store.chat('chat1@s.whatsapp.net')['unread_count'], 0)
+        self.assertEqual(self.store.chat('chat2@s.whatsapp.net')['unread_count'], 0)
+
+    def test_tool_simulate_chat_action(self):
+        didi_jid = '61410772056@s.whatsapp.net'
+        self.store.db.execute("INSERT INTO wa_chats (chat_id, title, last_message_at, unread_count) VALUES (?, 'Arpana✨', 500.0, 0)", (didi_jid,))
+        self.simulator.update_contact_profile(didi_jid, kinship='didi')
+        self.store.ingest(Message('m1', didi_jid, didi_jid, 'Hello brother', 500.0, 'incoming'))
+
+        res = whatsapp({'action': 'simulate_chat', 'chat': 'didi'})
+        self.assertIn(res.status, {'success', 'partial'})
+        self.assertIn('CHAT SIMULATION', res.summary)
+        self.assertEqual(res.data['contact']['kinship'], 'didi')
+
+    def test_tool_mark_seen_action(self):
+        self.store.ingest(Message('mX', 'chatX@s.whatsapp.net', 'chatX@s.whatsapp.net', 'Saw this', 1000.0, 'incoming'))
+        res = whatsapp({'action': 'mark_seen', 'chat': 'chatX@s.whatsapp.net'})
+        self.assertEqual(res.status, 'success')
+        self.assertEqual(self.store.chat('chatX@s.whatsapp.net')['unread_count'], 0)
+
+        # Mark all seen
+        res_all = whatsapp({'action': 'mark_seen'})
+        self.assertEqual(res_all.status, 'success')
+        self.assertIn('marked as seen', res_all.summary)
+
+if __name__ == '__main__':
+    unittest.main()

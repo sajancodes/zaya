@@ -46,7 +46,11 @@ class WhatsAppStore:
                                             ('wa_chats', 'read_through', 'REAL DEFAULT 0'),
                                             ('wa_messages', 'notified_at', 'REAL'),
                                             ('wa_alerts', 'notify_owner', 'INTEGER DEFAULT 0'),
-                                            ('wa_messages', 'seen_at', 'REAL')]:
+                                            ('wa_messages', 'seen_at', 'REAL'),
+                                            ('wa_contacts', 'relationship', "TEXT DEFAULT ''"),
+                                            ('wa_contacts', 'kinship', "TEXT DEFAULT ''"),
+                                            ('wa_contacts', 'emotional_tone', "TEXT DEFAULT ''"),
+                                            ('wa_contacts', 'context_summary', "TEXT DEFAULT ''")]:
             if column not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
         self.db.commit()
@@ -56,6 +60,9 @@ class WhatsAppStore:
             self.db.execute("UPDATE wa_messages SET seen_at=timestamp WHERE direction='incoming' AND seen_at IS NULL AND timestamp<=(SELECT COALESCE(read_through,0) FROM wa_chats WHERE wa_chats.chat_id=wa_messages.chat_id)")
             for row in self.db.execute('SELECT chat_id,last_manual_owner_message_at,read_through FROM wa_chats WHERE last_manual_owner_message_at>read_through').fetchall():
                 self._mark_read_through(row['chat_id'], row['last_manual_owner_message_at'])
+            # Seed known kinship terms for contacts where title clearly identifies them
+            self.db.execute("UPDATE wa_contacts SET kinship='didi', relationship='elder sister', emotional_tone='warm, familial, loving sibling kinship' WHERE (display_name LIKE '%Arpana%' OR display_name LIKE '%Didi%') AND (kinship IS NULL OR kinship='')")
+            self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND (kinship IS NULL OR kinship='')")
 
     def canonical_chat(self, chat_id: str) -> str:
         validate_chat_id(chat_id)

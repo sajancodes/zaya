@@ -2,6 +2,7 @@
 from __future__ import annotations
 import difflib
 import hashlib
+import json
 from pathlib import Path
 from core.runtime_paths import mutable_path
 import shutil
@@ -20,6 +21,8 @@ class WhatsAppService:
     def __init__(self, store: WhatsAppStore, adapter: HermesAdapter | None = None) -> None:
         self.store = store
         self.adapter = adapter or HermesAdapter(store)
+        from services.whatsapp.chat_simulation import ChatSimulator
+        self.simulator = ChatSimulator(store)
         self.receiver = None
         self.gateway_seen_at: float | None = None
         self.worker = None
@@ -122,50 +125,84 @@ class WhatsAppService:
         if not value:
             raise ValueError('Contact name or chat ID is required.')
 
-        all_chats = self.store.rows('SELECT chat_id, title FROM wa_chats')
+        all_chats = self.store.rows('''
+            SELECT c.chat_id, c.title,
+                   co.display_name, co.kinship, co.relationship, co.aliases_json, co.notes
+            FROM wa_chats c
+            LEFT JOIN wa_contacts co ON co.contact_id = c.chat_id
+        ''')
         val_lower = value.lower()
 
-        # 1. Exact case-insensitive match
-        exact = [c for c in all_chats if (c['title'] or '').strip().lower() == val_lower]
+        def chat_terms(c):
+            terms = set()
+            if c.get('title'):
+                terms.add(c['title'].strip().lower())
+            if c.get('display_name'):
+                terms.add(c['display_name'].strip().lower())
+            if c.get('kinship'):
+                terms.add(c['kinship'].strip().lower())
+            if c.get('aliases_json'):
+                try:
+                    aliases = json.loads(c['aliases_json'])
+                    if isinstance(aliases, list):
+                        for a in aliases:
+                            terms.add(str(a).strip().lower())
+                except Exception:
+                    pass
+            return terms
+
+        # 0. Direct kinship / alias match (e.g. "didi", "dada", "aunty")
+        kinship_matches = [c for c in all_chats if (c.get('kinship') or '').strip().lower() == val_lower or val_lower in chat_terms(c)]
+        if len(kinship_matches) == 1:
+            return kinship_matches[0]['chat_id']
+
+        # 1. Exact case-insensitive match on title or display_name
+        exact = [c for c in all_chats if (c.get('title') or '').strip().lower() == val_lower or (c.get('display_name') or '').strip().lower() == val_lower]
         if len(exact) == 1:
             return exact[0]['chat_id']
         if len(exact) > 1:
             candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in exact)
             raise ValueError(f'Ambiguous contact: multiple chats match "{value}" exactly: {candidates}')
 
-        # 2. Case-insensitive prefix match
-        prefix = [c for c in all_chats if (c['title'] or '').strip().lower().startswith(val_lower)]
+        # 2. Case-insensitive prefix match on title or terms
+        prefix = [c for c in all_chats if any(term.startswith(val_lower) for term in chat_terms(c))]
         if len(prefix) == 1:
             return prefix[0]['chat_id']
         if len(prefix) > 1:
+            exact_p = [c for c in prefix if (c.get('title') or '').strip().lower().startswith(val_lower)]
+            if len(exact_p) == 1:
+                return exact_p[0]['chat_id']
             candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in prefix)
             raise ValueError(f'Ambiguous contact: multiple chats match prefix "{value}": {candidates}')
 
         # 3. Case-insensitive substring match
-        substr = [c for c in all_chats if val_lower in (c['title'] or '').strip().lower()]
+        substr = [c for c in all_chats if any(val_lower in term for term in chat_terms(c))]
         if len(substr) == 1:
             return substr[0]['chat_id']
         if len(substr) > 1:
+            exact_s = [c for c in substr if val_lower in (c.get('title') or '').strip().lower()]
+            if len(exact_s) == 1:
+                return exact_s[0]['chat_id']
             candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in substr)
             raise ValueError(f'Ambiguous contact: multiple chats match substring "{value}": {candidates}')
 
         # 4. Light fuzzy matching
-        # Score against full title as well as individual tokens in title
         scored_chats = []
         for c in all_chats:
-            t = (c['title'] or '').strip()
-            if not t:
+            terms = chat_terms(c)
+            if not terms:
                 continue
-            full_ratio = difflib.SequenceMatcher(None, val_lower, t.lower()).ratio()
-            token_ratios = [difflib.SequenceMatcher(None, val_lower, part.lower()).ratio() for part in t.split()]
-            best_score = max([full_ratio] + token_ratios)
+            ratios = []
+            for t in terms:
+                ratios.append(difflib.SequenceMatcher(None, val_lower, t).ratio())
+                ratios.extend([difflib.SequenceMatcher(None, val_lower, part).ratio() for part in t.split()])
+            best_score = max(ratios)
             if best_score >= 0.70:
                 scored_chats.append((best_score, c))
 
         if scored_chats:
             scored_chats.sort(key=lambda x: x[0], reverse=True)
             top_score = scored_chats[0][0]
-            # If top match is clearly ahead (by >= 0.10), select it
             top_tier = [c for score, c in scored_chats if (top_score - score) < 0.10]
             if len(top_tier) == 1:
                 return top_tier[0]['chat_id']
@@ -173,7 +210,7 @@ class WhatsAppService:
             raise ValueError(f'Ambiguous contact "{value}": multiple close matches found: {candidates}')
 
         # 5. No matches
-        titles = [c['title'] for c in all_chats if c['title']]
+        titles = [c['title'] for c in all_chats if c.get('title')]
         suggestions = difflib.get_close_matches(value, titles, n=3, cutoff=0.4)
         if suggestions:
             suggest_str = ', '.join(f'"{s}"' for s in suggestions)
@@ -297,6 +334,35 @@ class WhatsAppService:
             """, (limit,))
         elif action == 'important':
             data = self.store.rows('SELECT * FROM wa_alerts WHERE acknowledged_at IS NULL ORDER BY score DESC,created_at DESC LIMIT ?', (limit,))
+        elif action in {'simulate_chat', 'simulate', 'chat_simulation', 'chat_context'}:
+            chat_id = self.resolve_chat(chat)
+            sim = self.simulator.simulate(chat_id, limit=limit, mark_as_seen=True)
+            ready = bool(self.native_bridge and self.native_bridge.ready)
+            return ToolResult(
+                'success' if ready else 'partial',
+                sim['screen_simulation'],
+                sim,
+                [{'source': 'live chat simulation', 'chat_id': chat_id, 'seen_by_owner': sim['state']['seen_by_owner']}],
+                side_effect=True
+            )
+        elif action in {'contact_profile', 'profile'}:
+            chat_id = self.resolve_chat(chat)
+            prof = self.simulator.get_contact_profile(chat_id)
+            ready = bool(self.native_bridge and self.native_bridge.ready)
+            return ToolResult(
+                'success' if ready else 'partial',
+                f"Contact Profile for '{prof.get('display_name')}': Kinship: {prof.get('kinship') or 'None'} | Relationship: {prof.get('relationship') or 'Direct'} | Tone: {prof.get('emotional_tone') or 'Standard'} | Notes: {prof.get('notes') or 'None'}.",
+                prof,
+                [{'source': 'contact memory'}]
+            )
+        elif action in {'mark_seen', 'sync_seen'}:
+            if chat:
+                chat_id = self.resolve_chat(chat)
+                self.store.mark_read(chat_id)
+                sim = self.simulator.simulate(chat_id, limit=5, mark_as_seen=True)
+                return ToolResult('success', f"Chat '{sim['title']}' marked as seen. Unread count reset to 0.", sim, side_effect=True)
+            res = self.simulator.mark_all_seen()
+            return ToolResult('success', f"All observed chats ({res['updated_chats']}) marked as seen. Historical unseen backlog cleared.", res, side_effect=True)
         elif action == 'search':
             escaped = (query[:200]).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
             pattern = f'%{escaped}%'

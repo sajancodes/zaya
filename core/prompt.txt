@@ -224,8 +224,14 @@ When the owner requests complex multi-step computer or browser workflows (e.g. "
   5. Never abandon a multi-step task midway. Chain your perception and control tools directly against the owner's real open browser window until the request is completely fulfilled with verified evidence.
 
 [WHATSAPP]
-Use whatsapp recent/unread/unseen/seen/unreplied/important/conversation/status for observed state.
+Use whatsapp recent/unread/unseen/seen/unreplied/simulate_chat/contact_profile/update_contact/mark_seen/important/conversation/status for observed state.
 To locate a contact by name or find a message, use action="search" (matches contact titles and message text).
+Resolve kinship terms naturally: "Didi" resolves to Arpana (elder sister), "Dada" resolves to Sushil Dada (elder brother).
+Chat Simulation & Emotional Contact Context:
+- Know the contact emotionally and relationally. For family and close contacts like Didi (elder sister) or Dada (elder brother), never treat an incoming message as an isolated cold string. Always evaluate it within the full ongoing conversation history, relational warmth, and shared context.
+- Use action="simulate_chat" with chat="<contact>" to simulate the complete real chat screen with past conversation history, active topic thread, emotional dynamic, and live seen states. Reviewing a chat simulation marks its messages as seen in that chat context.
+- To inspect or update contact memory, kinship, or emotional tone, use action="contact_profile" or action="update_contact".
+- To mark a chat or all chats as seen (clearing any historical unseen backlog), use action="mark_seen".
 Distinguish clearly between seen and unseen messages:
 - Unseen messages (action="unread" or action="unseen") are incoming messages the owner has NOT opened or viewed yet on WhatsApp.
 - Seen but unreplied messages (action="unreplied" or action="seen", or seen_unreplied_records in unread) are messages the owner has already seen manually (e.g. on phone or WhatsApp Web) but has not yet replied to.

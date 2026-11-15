@@ -133,9 +133,15 @@ class ReplyWorker:
             history = list(reversed(self.store.conversation(message.chat_id, 60)))
             visible_ids = {row['message_id'] for row in history}
             state = self.store.chat(message.chat_id)
+            from services.whatsapp.chat_simulation import ChatSimulator
+            simulator = getattr(self.store, 'simulator', None) or ChatSimulator(self.store)
+            contact_profile = simulator.get_contact_profile(message.chat_id)
             eligible, relay, score = [], False, 0
             for incoming in messages:
-                importance = self.classifier(incoming, history)
+                try:
+                    importance = self.classifier(incoming, history, contact_profile)
+                except TypeError:
+                    importance = self.classifier(incoming, history)
                 if not isinstance(importance, dict):
                     raise ValueError('Importance classifier returned an invalid result.')
                 incoming_score = max(0, min(100, int(importance.get('score', 40))))
@@ -168,7 +174,10 @@ class ReplyWorker:
             reply_context = [dict(row, pending_reply=row['message_id'] in pending_ids) for row in history]
             if relay:
                 reply_context += [{'direction': 'system', 'text': 'Owner voice notification queued; delivery pending.', 'owner_relay_queued': True}]
-            generated = self.generator(message, reply_context)
+            try:
+                generated = self.generator(message, reply_context, contact_profile)
+            except TypeError:
+                generated = self.generator(message, reply_context)
             latest = self.store.chat(message.chat_id)
             if (self.closed or latest['mode'] != state['mode'] or latest['started_at'] != state['started_at']
                     or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
