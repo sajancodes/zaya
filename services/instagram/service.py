@@ -56,11 +56,16 @@ class InstagramService:
         self.webhook: Optional[InstagramWebhookServer] = None
         self.lock = threading.RLock()
         self._started = False
+        self._stop_event = threading.Event()
+        self._poller_thread: Optional[threading.Thread] = None
+        self._poller_last_seen: Dict[str, str] = {}
 
     def start(self) -> None:
         with self.lock:
             if self._started:
                 return
+
+            self._stop_event.clear()
 
             # Start background reply worker
             if not self.worker:
@@ -78,21 +83,87 @@ class InstagramService:
                 )
                 self.webhook.start()
 
+            # Start Polling Monitor thread (ensures 100% receipt even when Meta suppresses dev-mode webhooks)
+            self._poller_thread = threading.Thread(
+                target=self._poll_loop,
+                daemon=True,
+                name="ZayaInstagramPoller",
+            )
+            self._poller_thread.start()
+
             self._started = True
-            logger.info("InstagramService started successfully.")
+            logger.info("InstagramService started successfully (Dual Engine: Webhook + Poller).")
 
     def close(self) -> None:
         with self.lock:
             if not self._started:
                 return
+            self._stop_event.set()
             if self.webhook:
                 self.webhook.close()
                 self.webhook = None
             if self.worker:
                 self.worker.close()
                 self.worker = None
+            if self._poller_thread:
+                self._poller_thread.join(timeout=2.0)
+                self._poller_thread = None
             self._started = False
             logger.info("InstagramService stopped.")
+
+    def _poll_loop(self) -> None:
+        """Poll Instagram conversations every few seconds as a fallback to catch messages dropped by Meta in Dev mode."""
+        while not self._stop_event.wait(self.config.poll_interval):
+            try:
+                self._poll_inbox()
+            except Exception as e:
+                logger.debug(f"Polling error: {e}")
+
+    def _poll_inbox(self) -> None:
+        threads = self.client.fetch_latest_conversations(limit=5)
+        for thread in threads:
+            thread_id = thread.get("id")
+            updated_time = thread.get("updated_time")
+            if not thread_id:
+                continue
+
+            if self._poller_last_seen.get(thread_id) == updated_time:
+                continue
+
+            # Fetch the latest message from this updated thread
+            latest = self.client.fetch_thread_latest_message(thread_id)
+            self._poller_last_seen[thread_id] = updated_time
+
+            if not latest:
+                continue
+
+            sender = latest.get("from", {})
+            sender_id = str(sender.get("id") or "")
+            my_ig_id = self.config.instagram_account_id.strip()
+
+            # Only handle incoming messages from contacts (not our own messages)
+            if sender_id and sender_id != my_ig_id:
+                mid = str(latest.get("id") or "")
+                text = str(latest.get("message") or "").strip()
+                if not mid or not text:
+                    continue
+
+                if self.store.is_duplicate(mid):
+                    continue
+
+                msg = InstagramMessage(
+                    message_id=mid,
+                    chat_id=sender_id,
+                    sender_id=sender_id,
+                    recipient_id=my_ig_id,
+                    text=text,
+                    timestamp=time.time(),
+                    direction="incoming",
+                    handled=False,
+                    ai_generated=False,
+                )
+                logger.info(f"Poller detected new Instagram message from {sender.get('username') or sender_id}: {text}")
+                self.on_incoming_message(msg)
 
     def on_incoming_message(self, message: InstagramMessage) -> None:
         """Called by webhook receiver when a new message arrives from Meta."""

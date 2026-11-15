@@ -18,8 +18,12 @@ class InstagramClient:
         self.session = session or requests.Session()
         self.base_url = f"https://graph.facebook.com/{self.config.graph_api_version}"
 
-    def _headers(self) -> Dict[str, str]:
-        token = self.config.page_access_token.strip()
+    def _headers(self, use_system_token: bool = False) -> Dict[str, str]:
+        token = (
+            (self.config.system_user_token or self.config.page_access_token)
+            if use_system_token
+            else (self.config.page_access_token or self.config.system_user_token)
+        ).strip()
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -98,6 +102,34 @@ class InstagramClient:
             return data
         except requests.RequestException:
             return {}
+
+    def fetch_latest_conversations(self, limit: int = 5) -> list[Dict[str, Any]]:
+        """Fetch active Instagram conversation threads."""
+        ig_id = self.config.instagram_account_id.strip()
+        if not ig_id:
+            return []
+        url = f"{self.base_url}/{ig_id}/conversations"
+        params = {"limit": limit}
+        try:
+            resp = self.session.get(url, headers=self._headers(use_system_token=True), params=params, timeout=8)
+            data = resp.json()
+            return data.get("data", []) if resp.ok else []
+        except requests.RequestException:
+            return []
+
+    def fetch_thread_latest_message(self, thread_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch the single latest message from a thread."""
+        if not thread_id:
+            return None
+        url = f"{self.base_url}/{thread_id}"
+        params = {"fields": "messages.limit(1){id,from,to,message,created_time}"}
+        try:
+            resp = self.session.get(url, headers=self._headers(use_system_token=True), params=params, timeout=8)
+            data = resp.json()
+            messages = data.get("messages", {}).get("data", [])
+            return messages[0] if messages else None
+        except requests.RequestException:
+            return None
 
     def verify_account(self) -> Dict[str, Any]:
         """Test the Page Access Token and retrieve connected Instagram account info."""

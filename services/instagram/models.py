@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 class InstagramConfig:
     """Configuration for Meta Graph API and Instagram webhook."""
     page_access_token: str = ""
+    system_user_token: str = ""
     instagram_account_id: str = ""
     page_id: str = ""
     app_secret: str = ""
@@ -20,12 +21,14 @@ class InstagramConfig:
     webhook_path: str = "/webhook/instagram"
     auto_reply: bool = True
     quiet_seconds: float = 2.0
+    poll_interval: float = 4.0
     graph_api_version: str = "v21.0"
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> InstagramConfig:
         return cls(
             page_access_token=str(data.get("page_access_token") or "").strip(),
+            system_user_token=str(data.get("system_user_token") or "").strip(),
             instagram_account_id=str(data.get("instagram_account_id") or "").strip(),
             page_id=str(data.get("page_id") or "").strip(),
             app_secret=str(data.get("app_secret") or "").strip(),
@@ -34,6 +37,7 @@ class InstagramConfig:
             webhook_path=str(data.get("webhook_path") or "/webhook/instagram").strip(),
             auto_reply=bool(data.get("auto_reply", True)),
             quiet_seconds=float(data.get("quiet_seconds", 2.0)),
+            poll_interval=float(data.get("poll_interval", 4.0)),
             graph_api_version=str(data.get("graph_api_version") or "v21.0").strip(),
         )
 
