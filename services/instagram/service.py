@@ -120,6 +120,19 @@ class InstagramService:
         if self._tunnel_proc and self._tunnel_proc.poll() is None:
             return  # Tunnel process already active
 
+        # Check if an ngrok process is already active and serving our domain
+        try:
+            import json
+            import urllib.request
+            req = urllib.request.Request("http://127.0.0.1:4040/api/tunnels", headers={"User-Agent": "Zaya"})
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                data = json.loads(resp.read().decode())
+                for t in data.get("tunnels", []):
+                    if self.config.ngrok_domain in t.get("public_url", ""):
+                        return
+        except Exception:
+            pass
+
         cmd = [
             "ngrok",
             "http",
