@@ -54,6 +54,8 @@ class InstagramService:
         self.config = config or load_instagram_config()
         self.store = store or InstagramStore(mutable_path("memory/instagram.db"))
         self.client = client or InstagramClient(self.config)
+        from services.instagram.chat_simulation import InstagramChatSimulator
+        self.simulator = InstagramChatSimulator(self.store, self.client)
         self.worker: Optional[InstagramReplyWorker] = None
         self.webhook: Optional[InstagramWebhookServer] = None
         self.lock = threading.RLock()
@@ -322,7 +324,24 @@ class InstagramService:
         return self.store.get_conversation(chat_id, limit=limit)
 
     def set_mode(self, chat_id: str, mode: str) -> None:
-        self.store.set_chat_mode(chat_id, mode)
+        resolved = self.store.resolve_contact(chat_id)
+        self.store.set_chat_mode(resolved or chat_id, mode)
+
+    def simulate(self, identifier: str, limit: int = 50, mark_as_seen: bool = False) -> Dict[str, Any]:
+        """Simulate a full visual Instagram chat screen with emotional intelligence and seen state."""
+        return self.simulator.simulate(identifier, limit=limit, mark_as_seen=mark_as_seen)
+
+    def simulate_all(self, limit_per_chat: int = 30) -> Dict[str, Any]:
+        """Simulate all active Instagram chats with executive inbox digest."""
+        return self.simulator.simulate_all(limit_per_chat=limit_per_chat)
+
+    def get_contact_profile(self, identifier: str) -> Dict[str, Any]:
+        """Get contact relationship, emotional tone, and notes."""
+        return self.simulator.get_contact_profile(identifier)
+
+    def update_contact_profile(self, identifier: str, **kwargs) -> Dict[str, Any]:
+        """Update contact relationship, emotional tone, and notes."""
+        return self.simulator.update_contact_profile(identifier, **kwargs)
 
 
 _SERVICE: Optional[InstagramService] = None

@@ -36,6 +36,10 @@ class InstagramStore:
                 username TEXT DEFAULT '',
                 name TEXT DEFAULT '',
                 profile_pic TEXT DEFAULT '',
+                saved_name TEXT DEFAULT '',
+                relationship TEXT DEFAULT '',
+                emotional_tone TEXT DEFAULT '',
+                aliases_json TEXT DEFAULT '[]',
                 notes TEXT DEFAULT '',
                 first_seen_at REAL,
                 last_seen_at REAL
@@ -79,6 +83,17 @@ class InstagramStore:
                 value TEXT
             );
             """)
+
+            # Dynamic migration for contacts table
+            existing_cols = {r[1] for r in self.db.execute("PRAGMA table_info(ig_contacts)").fetchall()}
+            for col, decl in [
+                ("saved_name", "TEXT DEFAULT ''"),
+                ("relationship", "TEXT DEFAULT ''"),
+                ("emotional_tone", "TEXT DEFAULT ''"),
+                ("aliases_json", "TEXT DEFAULT '[]'"),
+            ]:
+                if col not in existing_cols:
+                    self.db.execute(f"ALTER TABLE ig_contacts ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         with self.lock:
@@ -213,6 +228,49 @@ class InstagramStore:
             items.reverse()
             return items
 
+    def resolve_contact(self, query: str) -> str:
+        """Resolve a username, @mention, saved name, alias, or contact ID into the canonical contact ID."""
+        cleaned = str(query or "").strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith("@"):
+            cleaned = cleaned[1:].strip()
+        lower_q = cleaned.lower()
+
+        with self.lock:
+            # 1. Exact contact_id match in contacts or chats
+            row = self.db.execute("SELECT contact_id FROM ig_contacts WHERE contact_id = ?", (cleaned,)).fetchone()
+            if row:
+                return row["contact_id"]
+            chat_row = self.db.execute("SELECT chat_id FROM ig_chats WHERE chat_id = ?", (cleaned,)).fetchone()
+            if chat_row:
+                return chat_row["chat_id"]
+
+            # 2. Match username (case-insensitive)
+            row = self.db.execute("SELECT contact_id FROM ig_contacts WHERE LOWER(username) = ?", (lower_q,)).fetchone()
+            if row:
+                return row["contact_id"]
+
+            # 3. Match saved_name or name
+            row = self.db.execute(
+                "SELECT contact_id FROM ig_contacts WHERE LOWER(saved_name) = ? OR LOWER(name) = ?",
+                (lower_q, lower_q),
+            ).fetchone()
+            if row:
+                return row["contact_id"]
+
+            # 4. Search aliases
+            all_contacts = self.db.execute("SELECT contact_id, aliases_json FROM ig_contacts WHERE aliases_json != '[]'").fetchall()
+            for c in all_contacts:
+                try:
+                    aliases = json.loads(c["aliases_json"] or "[]")
+                    if any(str(a).strip().lower() == lower_q for a in aliases):
+                        return c["contact_id"]
+                except Exception:
+                    pass
+
+        return cleaned
+
     def update_contact(self, contact_id: str, **kwargs) -> Dict[str, Any]:
         with self.lock, self.db:
             now = time.time()
@@ -225,7 +283,16 @@ class InstagramStore:
                     (contact_id, now, now),
                 )
             for k, v in kwargs.items():
-                if k in {"username", "name", "profile_pic", "notes"}:
+                if k in {
+                    "username",
+                    "name",
+                    "profile_pic",
+                    "notes",
+                    "saved_name",
+                    "relationship",
+                    "emotional_tone",
+                    "aliases_json",
+                }:
                     self.db.execute(
                         f"UPDATE ig_contacts SET {k} = ?, last_seen_at = ? WHERE contact_id = ?",
                         (v, now, contact_id),
