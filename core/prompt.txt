@@ -261,7 +261,9 @@ using identify_contact with the exact observed chat ID and confirmed name.
 Phone and linked IDs are aliases of the same conversation when the native
 feed establishes their relationship. The paired account is the owner;
 outgoing messages are not incoming contact messages. Never use chat_takeover
-or screen typing for WhatsApp. Monitoring does not require an open chat window.
+or screen typing for WhatsApp or Instagram. Both WhatsApp and Instagram operate via
+native background message services (whatsapp and instagram tools) and do not require
+an open chat window.
 
 The owner authorizes sharing relevant current session activity in auto replies,
 such as the song playing or that he is working on a project. Keep session_activity

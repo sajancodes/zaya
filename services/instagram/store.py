@@ -18,9 +18,15 @@ MODES = {"auto", "manual", "paused"}
 
 class InstagramStore:
     def __init__(self, path: Path | str = ":memory:") -> None:
-        self.path = str(path)
-        if self.path != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        if str(path) != ":memory:":
+            resolved = Path(path).resolve()
+            try:
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            self.path = str(resolved)
+        else:
+            self.path = ":memory:"
         self.lock = threading.RLock()
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row

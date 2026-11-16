@@ -52,7 +52,8 @@ class InstagramService:
         client: Optional[InstagramClient] = None,
     ) -> None:
         self.config = config or load_instagram_config()
-        self.store = store or InstagramStore(mutable_path("memory/instagram.db"))
+        default_db = Path(__file__).resolve().parents[2] / "memory" / "instagram.db"
+        self.store = store or InstagramStore(mutable_path(default_db))
         self.client = client or InstagramClient(self.config)
         from services.instagram.chat_simulation import InstagramChatSimulator
         self.simulator = InstagramChatSimulator(self.store, self.client)
