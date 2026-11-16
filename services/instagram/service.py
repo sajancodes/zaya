@@ -317,8 +317,10 @@ class InstagramService:
         if has_token:
             token_info = self.client.verify_account()
 
-        chats = self.store.list_chats(limit=100)
-        total_unread = sum(c.get("unread_count", 0) for c in chats)
+        unseen_chats = self.store.get_unseen_chats(limit=100)
+        unreplied_chats = self.store.get_seen_unreplied_chats(limit=100)
+        total_unseen_msgs = sum(c.get("unread_count", 0) for c in unseen_chats)
+        all_chats = self.store.list_chats(limit=100)
 
         return {
             "service_active": self._started,
@@ -328,8 +330,12 @@ class InstagramService:
             "auto_reply_enabled": self.config.auto_reply,
             "has_page_token": has_token,
             "token_verification": token_info,
-            "total_chats": len(chats),
-            "total_unread_messages": total_unread,
+            "total_chats": len(all_chats),
+            "unseen_chats_count": len(unseen_chats),
+            "total_unread_messages": total_unseen_msgs,
+            "seen_unreplied_count": len(unreplied_chats),
+            "unseen_chats": unseen_chats,
+            "seen_unreplied_chats": unreplied_chats,
         }
 
     def list_chats(self, limit: int = 20) -> List[Dict[str, Any]]:

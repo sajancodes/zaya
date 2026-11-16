@@ -254,3 +254,61 @@ class TestInstagramToolSimulationActions:
         res = instagram({"action": "mark_seen", "chat": "@mike"})
         assert res.status == "success"
         assert mem_store.get_chat(cid)["unread_count"] == 0
+
+    @patch("actions.instagram.require_owner")
+    @patch("actions.instagram.get_service")
+    def test_tool_mark_all_seen_and_watermark(self, mock_get_service, mock_owner, mem_store, dummy_config):
+        service = InstagramService(config=dummy_config, store=mem_store)
+        mock_get_service.return_value = service
+
+        t_now = time.time()
+        for i in range(3):
+            cid = f"chat_{i}"
+            mem_store.update_contact(contact_id=cid, username=f"user_{i}")
+            m = InstagramMessage(
+                message_id=f"msg_old_{i}",
+                chat_id=cid,
+                sender_id=cid,
+                recipient_id="17841400000000000",
+                text=f"Old message {i}",
+                timestamp=t_now - 100,
+                direction="incoming",
+            )
+            mem_store.save_message(m)
+
+        # Before marking seen
+        res_before = instagram({"action": "status"})
+        assert "3 unread message(s)" in res_before.summary
+
+        # Mark all seen
+        res_mark = instagram({"action": "mark_seen", "chat": "all"})
+        assert res_mark.status == "success"
+        assert "Historical unread backlog cleared" in res_mark.summary
+
+        # Immediately check status
+        res_after = instagram({"action": "status"})
+        assert "0 unread messages" in res_after.summary
+        assert "awaiting a reply" in res_after.summary
+
+        # Check unread action
+        res_unread = instagram({"action": "unread"})
+        assert res_unread.status == "success"
+        assert "0 truly unread messages" in res_unread.summary
+        assert len(res_unread.data["seen_unreplied_chats"]) == 3
+
+        # Simulate a new message arriving afterwards
+        m_new = InstagramMessage(
+            message_id="msg_new_future",
+            chat_id="chat_0",
+            sender_id="chat_0",
+            recipient_id="17841400000000000",
+            text="Brand new question",
+            timestamp=t_now + 50,
+            direction="incoming",
+        )
+        mem_store.save_message(m_new)
+
+        # Check status again: only the single new message is unread!
+        res_future = instagram({"action": "status"})
+        assert "1 unread message(s)" in res_future.summary
+        assert "awaiting a reply" in res_future.summary

@@ -264,6 +264,11 @@ outgoing messages are not incoming contact messages. Never use chat_takeover
 or screen typing for WhatsApp or Instagram. Both WhatsApp and Instagram operate via
 native background message services (whatsapp and instagram tools) and do not require
 an open chat window.
+On Instagram (like WhatsApp), strictly distinguish between:
+1. TRULY UNREAD / UNSEEN messages: new incoming messages that arrived after being marked seen (action='unread' or action='unseen').
+2. SEEN LEFT / AWAITING REPLY: messages the owner has already seen manually on phone or marked seen, but has not replied to yet (action='seen' or action='unreplied').
+When the owner asks "How many messages are there?", "Who are those?", or asks about unread messages, distinguish these clearly in speech (e.g. "You have 0 unread messages, but 10 chats that you have already seen manually that are still awaiting a reply").
+When the owner says "mark everyone as read", "I have already seen", or "mark all seen", call instagram action='mark_seen' with chat='all'. This sets the read_through watermark so only new messages arriving afterwards count as unread.
 
 The owner authorizes sharing relevant current session activity in auto replies,
 such as the song playing or that he is working on a project. Keep session_activity

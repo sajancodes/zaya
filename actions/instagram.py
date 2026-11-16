@@ -22,13 +22,58 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
     try:
         if action == "status":
             st = service.status()
-            summary = (
-                f"Instagram Service: {'Active' if st['service_active'] else 'Inactive'}. "
-                f"Webhook: {'Listening on port ' + str(st['webhook_port']) if st['webhook_listening'] else 'Stopped'}. "
-                f"Auto-reply: {'Enabled' if st['auto_reply_enabled'] else 'Disabled'}. "
-                f"Chats: {st['total_chats']}, Unread: {st['total_unread_messages']}."
-            )
+            unseen = st.get("unseen_chats_count", 0)
+            unseen_msgs = st.get("total_unread_messages", 0)
+            unreplied = st.get("seen_unreplied_count", 0)
+            prefix = f"Instagram Service: {'Active' if st['service_active'] else 'Inactive'}. "
+            if unseen_msgs > 0 and unreplied > 0:
+                summary = (
+                    f"{prefix}You have {unseen_msgs} unread message(s) across {unseen} chat(s). "
+                    f"You also have {unreplied} chat(s) that you have already seen manually that are still awaiting a reply."
+                )
+            elif unseen_msgs > 0:
+                summary = f"{prefix}You have {unseen_msgs} unread message(s) across {unseen} chat(s)."
+            elif unreplied > 0:
+                summary = (
+                    f"{prefix}0 unread messages. However, you have {unreplied} chat(s) "
+                    f"that you have already seen manually that are still awaiting a reply."
+                )
+            else:
+                summary = f"{prefix}0 unread messages. All Instagram conversations are caught up."
             return ToolResult("success", summary, st)
+
+        if action in {"unread", "unseen"}:
+            limit = int(parameters.get("limit") or 20)
+            unseen_chats = service.store.get_unseen_chats(limit=limit)
+            unreplied_chats = service.store.get_seen_unreplied_chats(limit=limit)
+            unseen_msgs = sum(c.get("unread_count", 0) for c in unseen_chats)
+            if not unseen_chats and unreplied_chats:
+                summary = (
+                    f"0 truly unread messages on Instagram. However, you have {len(unreplied_chats)} chat(s) "
+                    f"with messages already seen manually that haven't been replied to yet."
+                )
+            elif unseen_chats and unreplied_chats:
+                summary = (
+                    f"{len(unseen_chats)} chat(s) with truly unread messages ({unseen_msgs} unread) on Instagram. "
+                    f"You also have {len(unreplied_chats)} chat(s) seen manually awaiting reply."
+                )
+            elif unseen_chats:
+                summary = f"{len(unseen_chats)} chat(s) with truly unread messages ({unseen_msgs} unread) on Instagram."
+            else:
+                summary = "No unread messages found on Instagram. All incoming messages have either been seen or replied to."
+            return ToolResult(
+                "success",
+                summary,
+                {"unseen_chats": unseen_chats, "seen_unreplied_chats": unreplied_chats},
+            )
+
+        if action in {"seen", "unreplied", "awaiting_reply"}:
+            limit = int(parameters.get("limit") or 20)
+            unreplied_chats = service.store.get_seen_unreplied_chats(limit=limit)
+            summary = (
+                f"Found {len(unreplied_chats)} Instagram chat(s) already seen manually that are awaiting reply."
+            )
+            return ToolResult("success", summary, {"chats": unreplied_chats})
 
         if action == "start":
             service.start()
@@ -149,25 +194,28 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
             return ToolResult("success", summary, prof, side_effect=True)
 
         if action in {"mark_seen", "mark_read"}:
-            chat_id = str(parameters.get("chat") or parameters.get("recipient_id") or "").strip()
-            if chat_id:
-                resolved = service.store.resolve_contact(chat_id) or chat_id
-                service.store.mark_chat_read(resolved)
+            chat_target = str(parameters.get("chat") or parameters.get("recipient_id") or "").strip()
+            if chat_target and chat_target.lower() not in {"all", "everyone", "*", "everybody", "none"}:
+                chat_id = service.store.resolve_contact(chat_target) or chat_target
+                service.store.mark_chat_read(chat_id)
                 try:
-                    service.client.send_action(resolved, "mark_seen")
+                    service.client.send_action(chat_id, "mark_seen")
                 except Exception:
                     pass
                 return ToolResult(
                     "success",
-                    f"Marked Instagram chat '{chat_id}' as seen. Unread count reset to 0.",
-                    evidence=[{"chat_id": resolved, "unread_count": 0}],
+                    f"Marked Instagram chat '{chat_target}' as seen. Unread count reset to 0; future queries will only track messages arriving afterwards.",
+                    evidence=[{"chat_id": chat_id, "unread_count": 0}],
                     side_effect=True,
                 )
-            # Mark all chats seen
-            chats = service.store.list_chats(limit=100)
-            for c in chats:
-                service.store.mark_chat_read(c["chat_id"])
-            return ToolResult("success", f"Marked all {len(chats)} Instagram chats as seen.", side_effect=True)
+            # Mark ALL chats as seen
+            updated_count = service.store.mark_all_read()
+            return ToolResult(
+                "success",
+                f"All {updated_count} Instagram chats marked as seen. Historical unread backlog cleared; future queries will only report new messages arriving afterwards.",
+                {"updated_chats": updated_count, "unread_count": 0},
+                side_effect=True,
+            )
 
         return ToolResult("failed", f"Unknown Instagram action '{action}'.")
 
@@ -179,10 +227,13 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
 TOOL = {
     "name": "instagram",
     "description": (
-        "Manage Zaya's Instagram Business messaging integration, chat simulation, and contact profiles. "
+        "Manage Zaya's Instagram Business messaging integration, inbox queries, chat simulation, and contact profiles. "
         "Allows checking webhook status, listing inbox conversations, simulating full chat screens with past conversation "
         "history, emotional context, and live seen/unseen state, updating relationship profiles, toggling auto-reply modes, "
-        "and sending direct replies to Instagram users."
+        "and sending direct replies. "
+        "To check genuinely UNREAD messages arriving after being marked seen, use action='unread' or action='unseen'. "
+        "To check messages already seen manually on Instagram that are still awaiting reply, use action='seen' or action='unreplied'. "
+        "To mark all chats as seen so future queries only track messages arriving afterwards, use action='mark_seen' with chat='all'."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -196,12 +247,17 @@ TOOL = {
                     "send",
                     "inbox",
                     "conversation",
+                    "unread",
+                    "unseen",
+                    "seen",
+                    "unreplied",
                     "set_mode",
                     "simulate_chat",
                     "simulate_all",
                     "contact_profile",
                     "update_contact",
                     "mark_seen",
+                    "mark_read",
                 ],
                 "description": "Operation to perform.",
             },

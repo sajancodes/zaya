@@ -56,6 +56,7 @@ class InstagramStore:
                 username TEXT DEFAULT '',
                 mode TEXT DEFAULT 'auto',
                 unread_count INTEGER DEFAULT 0,
+                read_through REAL DEFAULT 0,
                 last_message_at REAL,
                 created_at REAL
             );
@@ -101,6 +102,11 @@ class InstagramStore:
                 if col not in existing_cols:
                     self.db.execute(f"ALTER TABLE ig_contacts ADD COLUMN {col} {decl}")
 
+            # Dynamic migration for chats table (read_through watermark)
+            chat_cols = {r[1] for r in self.db.execute("PRAGMA table_info(ig_chats)").fetchall()}
+            if "read_through" not in chat_cols:
+                self.db.execute("ALTER TABLE ig_chats ADD COLUMN read_through REAL DEFAULT 0")
+
     def close(self) -> None:
         with self.lock:
             if self.db:
@@ -125,16 +131,21 @@ class InstagramStore:
             now = time.time()
             ts = message.timestamp or now
 
+            # Query existing chat read_through
+            chat_row = self.db.execute("SELECT read_through FROM ig_chats WHERE chat_id = ?", (message.chat_id,)).fetchone()
+            read_through = float(chat_row["read_through"]) if (chat_row and chat_row["read_through"]) else 0.0
+            is_new_unseen = (message.direction == "incoming" and ts > read_through)
+
             # Ensure chat entry exists
             self.db.execute(
                 """
-                INSERT INTO ig_chats (chat_id, mode, unread_count, last_message_at, created_at)
-                VALUES (?, 'auto', ?, ?, ?)
+                INSERT INTO ig_chats (chat_id, mode, unread_count, read_through, last_message_at, created_at)
+                VALUES (?, 'auto', ?, 0, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
-                    last_message_at = ?,
-                    unread_count = CASE WHEN ? = 'incoming' THEN unread_count + 1 ELSE unread_count END
+                    last_message_at = MAX(COALESCE(last_message_at, 0), ?),
+                    unread_count = CASE WHEN ? THEN unread_count + 1 ELSE unread_count END
                 """,
-                (message.chat_id, 1 if message.direction == "incoming" else 0, ts, now, ts, message.direction),
+                (message.chat_id, 1 if is_new_unseen else 0, ts, now, ts, 1 if is_new_unseen else 0),
             )
 
             # Ensure contact entry exists
@@ -179,12 +190,77 @@ class InstagramStore:
                 (message_id,),
             )
 
-    def mark_chat_read(self, chat_id: str) -> None:
+    def mark_chat_read(self, chat_id: str, timestamp: Optional[float] = None) -> None:
+        now = timestamp or time.time()
         with self.lock, self.db:
             self.db.execute(
-                "UPDATE ig_chats SET unread_count = 0 WHERE chat_id = ?",
-                (chat_id,),
+                """
+                UPDATE ig_chats
+                SET unread_count = 0,
+                    read_through = MAX(COALESCE(read_through, 0), ?, COALESCE(last_message_at, 0))
+                WHERE chat_id = ?
+                """,
+                (now, chat_id),
             )
+
+    def mark_all_read(self, timestamp: Optional[float] = None) -> int:
+        now = timestamp or time.time()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                """
+                UPDATE ig_chats
+                SET unread_count = 0,
+                    read_through = MAX(COALESCE(read_through, 0), ?, COALESCE(last_message_at, 0))
+                """,
+                (now,),
+            )
+            return cur.rowcount
+
+    def get_unseen_chats(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Get chats that have truly unseen messages (arrived after read_through)."""
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT c.*,
+                       k.username,
+                       k.name,
+                       COALESCE(NULLIF(k.saved_name, ''), NULLIF(k.name, ''), NULLIF(k.username, ''), c.chat_id) AS contact_label,
+                       (SELECT text FROM ig_messages m
+                        WHERE m.chat_id = c.chat_id AND m.direction = 'incoming' AND m.timestamp > c.read_through
+                        ORDER BY timestamp DESC LIMIT 1) AS latest_unread_text,
+                       (SELECT timestamp FROM ig_messages m
+                        WHERE m.chat_id = c.chat_id AND m.direction = 'incoming' AND m.timestamp > c.read_through
+                        ORDER BY timestamp DESC LIMIT 1) AS latest_unread_timestamp
+                FROM ig_chats c
+                LEFT JOIN ig_contacts k ON c.chat_id = k.contact_id
+                WHERE c.unread_count > 0
+                ORDER BY c.last_message_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_seen_unreplied_chats(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Get chats where messages were already seen by Sajan, but the contact spoke last and is awaiting reply."""
+        with self.lock:
+            rows = self.db.execute(
+                """
+                SELECT c.*,
+                       k.username,
+                       k.name,
+                       COALESCE(NULLIF(k.saved_name, ''), NULLIF(k.name, ''), NULLIF(k.username, ''), c.chat_id) AS contact_label,
+                       m.text AS latest_incoming_text,
+                       m.timestamp AS latest_incoming_timestamp
+                FROM ig_chats c
+                LEFT JOIN ig_contacts k ON c.chat_id = k.contact_id
+                JOIN ig_messages m ON m.chat_id = c.chat_id AND m.timestamp = c.last_message_at
+                WHERE c.unread_count = 0
+                  AND m.direction = 'incoming'
+                ORDER BY c.last_message_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def set_chat_mode(self, chat_id: str, mode: str) -> None:
         mode = mode.lower().strip()
