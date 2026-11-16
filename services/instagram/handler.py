@@ -121,6 +121,14 @@ class InstagramReplyWorker:
         history = self.store.get_conversation(chat_id, limit=15)
         contact = self.store.get_contact(chat_id)
 
+        # Double check: Never reply if the last message in the thread is already mine (outgoing)
+        last_msg = self.store.get_last_message(chat_id)
+        if last_msg and (last_msg.get("direction") == "outgoing" or last_msg.get("sender_id") == "me"):
+            logger.info(f"Last message in Instagram chat {chat_id} is already mine (outgoing). Skipping auto-reply.")
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
         # Generate response
         decision = self.reply_generator(combined_text, history, contact)
 

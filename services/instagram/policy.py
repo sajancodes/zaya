@@ -23,7 +23,8 @@ SYSTEM_INSTRUCTION = (
     "or 'away from his desk'), but never reveal precise physical coordinates or private details. "
     "If someone asks for collaboration, business inquiries, hiring, or an urgent response from Sajan: "
     "inform them that you have recorded and queued their message for Sajan, and set needs_owner=true with an owner_alert_reason. "
-    "Always set should_reply=true and write a fun, friendly, or helpful reply in English unless the user explicitly tells you to stop replying or it is blatant automated link spam. "
+    "Always set should_reply=true and write a fun, friendly, or helpful reply in English unless the user explicitly tells you to stop replying, it is link spam, or the last message in history is outgoing. "
+    "CRITICAL TURN RULE: Never reply if the most recent message was already sent by the owner or Zaya (direction: outgoing). Only reply if the contact spoke last. "
     "Return JSON format: "
     '{"reply": string, "needs_owner": boolean, "should_reply": boolean, "owner_alert_reason": string}'
 )
@@ -37,6 +38,13 @@ def generate_reply(
     """Generate an AI response for an incoming Instagram DM."""
     if not incoming_text or not incoming_text.strip():
         return {"reply": "", "needs_owner": False, "should_reply": False, "owner_alert_reason": ""}
+
+    # Never reply if the last message in conversation history was already sent by owner / Zaya
+    if conversation_history:
+        last = conversation_history[-1]
+        if last.get("direction") == "outgoing" or last.get("sender_id") == "me":
+            logger.info("Last message in conversation history is outgoing (mine). Policy will not reply.")
+            return {"reply": "", "needs_owner": False, "should_reply": False, "owner_alert_reason": ""}
 
     # Fetch current shared activity if available
     activity_snap = []

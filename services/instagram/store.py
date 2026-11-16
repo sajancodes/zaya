@@ -137,16 +137,29 @@ class InstagramStore:
             is_new_unseen = (message.direction == "incoming" and ts > read_through)
 
             # Ensure chat entry exists
-            self.db.execute(
-                """
-                INSERT INTO ig_chats (chat_id, mode, unread_count, read_through, last_message_at, created_at)
-                VALUES (?, 'auto', ?, 0, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    last_message_at = MAX(COALESCE(last_message_at, 0), ?),
-                    unread_count = CASE WHEN ? THEN unread_count + 1 ELSE unread_count END
-                """,
-                (message.chat_id, 1 if is_new_unseen else 0, ts, now, ts, 1 if is_new_unseen else 0),
-            )
+            if message.direction == "outgoing":
+                self.db.execute(
+                    """
+                    INSERT INTO ig_chats (chat_id, mode, unread_count, read_through, last_message_at, created_at)
+                    VALUES (?, 'auto', 0, ?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        last_message_at = MAX(COALESCE(last_message_at, 0), ?),
+                        unread_count = 0,
+                        read_through = MAX(COALESCE(read_through, 0), ?)
+                    """,
+                    (message.chat_id, ts, ts, now, ts, ts),
+                )
+            else:
+                self.db.execute(
+                    """
+                    INSERT INTO ig_chats (chat_id, mode, unread_count, read_through, last_message_at, created_at)
+                    VALUES (?, 'auto', ?, 0, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        last_message_at = MAX(COALESCE(last_message_at, 0), ?),
+                        unread_count = CASE WHEN ? THEN unread_count + 1 ELSE unread_count END
+                    """,
+                    (message.chat_id, 1 if is_new_unseen else 0, ts, now, ts, 1 if is_new_unseen else 0),
+                )
 
             # Ensure contact entry exists
             self.db.execute(
@@ -217,7 +230,7 @@ class InstagramStore:
             return cur.rowcount
 
     def get_unseen_chats(self, limit: int = 20) -> List[Dict[str, Any]]:
-        """Get chats that have truly unseen messages (arrived after read_through)."""
+        """Get chats that have truly unseen messages (arrived after read_through and contact spoke last)."""
         with self.lock:
             rows = self.db.execute(
                 """
@@ -234,11 +247,25 @@ class InstagramStore:
                 FROM ig_chats c
                 LEFT JOIN ig_contacts k ON c.chat_id = k.contact_id
                 WHERE c.unread_count > 0
+                  AND (SELECT direction FROM ig_messages m2 WHERE m2.chat_id = c.chat_id ORDER BY timestamp DESC, rowid DESC LIMIT 1) = 'incoming'
                 ORDER BY c.last_message_at DESC LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_last_message(self, chat_id: str) -> Optional[Dict[str, Any]]:
+        """Get the single most recent message in the chat."""
+        with self.lock:
+            row = self.db.execute(
+                """
+                SELECT * FROM ig_messages
+                WHERE chat_id = ?
+                ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_seen_unreplied_chats(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Get chats where messages were already seen by Sajan, but the contact spoke last and is awaiting reply."""

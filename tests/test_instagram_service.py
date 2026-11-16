@@ -323,6 +323,64 @@ class TestInstagramHandlerAndWorker:
         finally:
             worker.close()
 
+    def test_worker_skips_reply_if_last_message_is_mine(self, mem_store):
+        mock_client = MagicMock(spec=InstagramClient)
+        mock_generator = MagicMock(return_value={
+            "reply": "Should not be sent",
+            "needs_owner": False,
+            "should_reply": True,
+            "owner_alert_reason": "",
+        })
+
+        worker = InstagramReplyWorker(
+            store=mem_store,
+            client=mock_client,
+            reply_generator=mock_generator,
+            quiet_seconds=0.1,
+        )
+
+        try:
+            cid = "user_skip"
+            m_in = InstagramMessage(
+                message_id="m_in_1",
+                chat_id=cid,
+                sender_id=cid,
+                recipient_id="me",
+                text="Hello Sajan",
+                timestamp=time.time() - 20,
+                direction="incoming",
+            )
+            mem_store.save_message(m_in)
+
+            # Sajan already replied!
+            m_out = InstagramMessage(
+                message_id="m_out_1",
+                chat_id=cid,
+                sender_id="me",
+                recipient_id=cid,
+                text="Hey, already handled it myself!",
+                timestamp=time.time() - 10,
+                direction="outgoing",
+            )
+            mem_store.save_message(m_out)
+
+            # Now enqueue or process batch
+            worker._process_batch(cid, [m_in])
+
+            # Client should NOT send any message because last message was mine
+            mock_client.send_message.assert_not_called()
+        finally:
+            worker.close()
+
+    def test_policy_skips_reply_if_last_message_is_mine(self):
+        history = [
+            {"direction": "incoming", "text": "Are you there?"},
+            {"direction": "outgoing", "text": "Yes, I am here right now."},
+        ]
+        decision = generate_reply("Are you there?", history)
+        assert decision["should_reply"] is False
+        assert decision["reply"] == ""
+
 
 class TestInstagramToolAction:
     @patch("actions.instagram.require_owner")
