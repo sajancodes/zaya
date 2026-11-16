@@ -626,4 +626,26 @@ import {
   console.log('  ✓ nested envelopes: quote text resolves through both layers');
 }
 
+{
+  const zipPayload = mediaPayloadForFile({
+    buffer: Buffer.from('PK\x03\x04'),
+    filePath: '/tmp/project.zip',
+    caption: 'source code archive',
+  });
+  assert.ok(zipPayload.document, 'zip payload is sent as document');
+  assert.equal(zipPayload.mimetype, 'application/zip');
+  assert.equal(zipPayload.fileName, 'project.zip');
+  assert.equal(zipPayload.caption, 'source code archive');
+
+  const pyPayload = mediaPayloadForFile({
+    buffer: Buffer.from('print("hi")'),
+    filePath: '/tmp/script.py',
+    fileName: 'custom_script.py',
+  });
+  assert.ok(pyPayload.document, 'py script is sent as document');
+  assert.equal(pyPayload.mimetype, 'text/plain');
+  assert.equal(pyPayload.fileName, 'custom_script.py');
+  console.log('  ✓ zip archive and code document payloads preserve mime and filename');
+}
+
 console.log('\n✅ All WhatsApp native bridge helper tests passed.');

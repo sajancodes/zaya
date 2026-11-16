@@ -11,6 +11,23 @@ export const MIME_MAP = {
   doc: 'application/msword',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  zip: 'application/zip',
+  rar: 'application/x-rar-compressed',
+  '7z': 'application/x-7z-compressed',
+  tar: 'application/x-tar',
+  gz: 'application/gzip',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  json: 'application/json',
+  html: 'text/html',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg; codecs=opus',
+  m4a: 'audio/mp4',
+  py: 'text/plain',
+  md: 'text/markdown',
 };
 
 export function normalizeWhatsAppId(value) {
@@ -621,15 +638,16 @@ export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, file
       return { image: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'image/jpeg' };
     case 'video':
       return { video: buffer, caption: caption || undefined, mimetype: MIME_MAP[ext] || 'video/mp4' };
+    case 'audio':
+      return { audio: buffer, mimetype: MIME_MAP[ext] || 'audio/mpeg', ptt: false };
     case 'document':
+    default:
       return {
         document: buffer,
         fileName: fileName || path.basename(filePath),
         caption: caption || undefined,
         mimetype: MIME_MAP[ext] || 'application/octet-stream',
       };
-    default:
-      return null;
   }
 }
 

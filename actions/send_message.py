@@ -150,10 +150,13 @@ def _desktop_send(app_name: str, receiver: str, message: str) -> str:
     time.sleep(0.3)
     return f"Message sent to {receiver} via {app_name}."
 
-def _send_whatsapp(receiver: str, message: str):
+def _send_whatsapp(receiver: str, message: str, file_path: str = ""):
     """Hermes is authoritative; never fall back to blind WhatsApp typing."""
     from services.whatsapp.service import get_service
-    return get_service().send(receiver, message)
+    srv = get_service()
+    if file_path:
+        return srv.send_media(receiver, file_path, caption=message)
+    return srv.send(receiver, message)
 
 
 def _send_telegram(receiver: str, message: str) -> str:
@@ -245,16 +248,24 @@ def send_message(
     message_text = params.get("message_text", "").strip()
     platform     = params.get("platform", "whatsapp").strip()
 
+    file_path = (params.get("file_path") or params.get("file") or params.get("path") or "").strip()
     if not receiver:
         return "Please specify a recipient."
-    if not message_text:
-        return "Please specify the message content."
+    if not message_text and not file_path:
+        return "Please specify the message content or a file to send."
     if platform.lower() in {"whatsapp", "whats app", "wa", "wp", "wapp"}:
-        return ToolResult("failed", "Use the whatsapp tool with action=send, chat and message. This legacy tool does not send WhatsApp messages.")
+        from services.whatsapp.service import get_service
+        try:
+            srv = get_service()
+            if file_path:
+                return srv.send_media(receiver, file_path, caption=message_text)
+            return srv.send(receiver, message_text)
+        except Exception as e:
+            return ToolResult("failed", f"WhatsApp delivery failed: {e}")
     if not _PYAUTOGUI:
         return "PyAutoGUI is not installed — cannot control the desktop."
 
-    preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
+    preview = (f"[{file_path}] " if file_path else "") + message_text[:50] + ("…" if len(message_text) > 50 else "")
     print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
     if player:
         player.write_log(f"[msg] {platform} → {receiver}")
@@ -280,12 +291,11 @@ def send_message(
 TOOL = {
     "name": "send_message",
     "description": (
-        "Sends a text message via Telegram or another non-WhatsApp messaging "
-        "platform. For WhatsApp ALWAYS use whatsapp action=send, chat and message. "
-        "platform. Write 'message_text' in the USER'S OWN LANGUAGE, exactly "
-        "what they asked to be said. If the result says the message was NOT "
-        "sent, repeat that plainly along with the reason it gives — never "
-        "tell the user a message was sent unless the result said it was."
+        "Sends a message, file, picture, or folder via WhatsApp, Telegram, or another "
+        "messaging platform. For WhatsApp, prefer using the whatsapp action=send tool with "
+        "chat, file_path, and message. Write 'message_text' in the USER'S OWN LANGUAGE. "
+        "If the result says the message was NOT sent, repeat that plainly along with the "
+        "reason it gives — never tell the user a message was sent unless the result said it was."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -296,17 +306,19 @@ TOOL = {
             },
             "message_text": {
                 "type": "STRING",
-                "description": "The message to send"
+                "description": "The message to send or caption"
+            },
+            "file_path": {
+                "type": "STRING",
+                "description": "Optional file, picture, screenshot, or folder path to send"
             },
             "platform": {
                 "type": "STRING",
-                "description": "Non-WhatsApp platform, such as Telegram."
+                "description": "Platform to send via: whatsapp, telegram, signal, etc."
             }
         },
         "required": [
-            "receiver",
-            "message_text",
-            "platform"
+            "receiver"
         ]
     },
     "handler": send_message,

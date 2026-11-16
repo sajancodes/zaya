@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -85,4 +86,51 @@ class HermesAdapter:
         except (OSError, ValueError, subprocess.SubprocessError, requests.RequestException) as error:
             self.store.finish_send(request_id, 'unknown', None, str(redact(str(error)))[:500])
             return ToolResult('partial', 'Transport outcome is unknown; message will not be resent automatically.',
+                              {'transport_status': 'unknown'}, side_effect=True)
+
+    def send_media(self, chat_id: str, file_path: str | Path, caption: str = '', request_id: str = '',
+                   media_type: str | None = None, file_name: str | None = None, reply_to_id: str | None = None) -> ToolResult:
+        validate_chat_id(chat_id)
+        path_obj = Path(file_path).expanduser().resolve()
+        if not path_obj.exists():
+            return ToolResult('failed', f'File not found: {file_path}')
+        if not request_id:
+            return ToolResult('failed', 'An idempotency request ID is required.')
+        display_name = file_name or path_obj.name
+        intent_text = f"[Media: {display_name}] {caption}".strip()
+        previous = self.store.rows('SELECT * FROM wa_send_intents WHERE request_id=?', (request_id,))
+        if previous:
+            item = previous[0]
+            if item['chat_id'] != chat_id:
+                return ToolResult('failed', 'Request ID already belongs to a different recipient.')
+            return ToolResult('success' if item['status'] == 'accepted' else 'partial',
+                              'Media already accepted; it was not sent again.' if item['status'] == 'accepted' else 'Prior send is failed or uncertain; inspect it before explicitly retrying.',
+                              {'message_id': item['message_id'], 'transport_status': item['status'], 'deduplicated': True},
+                              [{'message_id': item['message_id'], 'request_id': request_id}], side_effect=item['status'] == 'accepted')
+        if not self.store.reserve_send(request_id, chat_id, intent_text):
+            return ToolResult('partial', 'Another worker has reserved this send; no duplicate was sent.')
+        if self.transport is None or not hasattr(self.transport, 'send_media'):
+            self.store.finish_send(request_id, 'failed', None, 'No connected bridge transport available for media delivery.')
+            return ToolResult('failed', 'WhatsApp live bridge is not connected or does not support media delivery.')
+        try:
+            completed = self.transport.send_media(chat_id, path_obj, caption=caption, media_type=media_type, file_name=display_name, reply_to_id=reply_to_id)
+            payload = json.loads(completed.stdout or '{}')
+            message_id = payload.get('message_id') or payload.get('messageId')
+            accepted = completed.returncode == 0 and payload.get('success') is True and bool(message_id) and not payload.get('error')
+            if accepted:
+                message_id = str(message_id)
+                self.store.finish_send(request_id, 'accepted', message_id, f'Sent media {display_name}.')
+                self.store.ingest(Message(message_id, chat_id, 'zaya', intent_text, time.time(), 'outgoing', 'zaya',
+                                          ai_generated=True, reply_to_id=reply_to_id, transport_status='accepted'))
+                return ToolResult('success', f'Sent {display_name} to {chat_id}.',
+                                  {'message_id': message_id, 'transport_status': 'accepted', 'file': display_name},
+                                  [{'message_id': message_id, 'exit_code': completed.returncode}], side_effect=True)
+            detail = str(redact(payload.get('error') or 'Bridge returned no confirmed message identifier.'))[:500]
+            status = 'failed' if completed.returncode != 0 or payload.get('error') else 'unknown'
+            self.store.finish_send(request_id, status, None, detail)
+            return ToolResult('failed' if status == 'failed' else 'partial', detail,
+                              {'transport_status': status}, [{'exit_code': completed.returncode}], side_effect=True)
+        except Exception as error:
+            self.store.finish_send(request_id, 'unknown', None, str(redact(str(error)))[:500])
+            return ToolResult('partial', f'Transport outcome is unknown: {error}',
                               {'transport_status': 'unknown'}, side_effect=True)

@@ -24,7 +24,7 @@ import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync, statSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
 import { execFileSync } from 'child_process';
@@ -1017,6 +1017,10 @@ app.post('/send-media', async (req, res) => {
   try {
     if (!existsSync(filePath)) {
       return res.status(404).json({ error: `File not found: ${filePath}` });
+    }
+
+    if (statSync(filePath).isDirectory()) {
+      return res.status(400).json({ error: `Cannot send a directory directly: ${filePath}. Compress it into a .zip file first.` });
     }
 
     const buffer = readFileSync(filePath);

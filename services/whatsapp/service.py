@@ -441,7 +441,135 @@ class WhatsAppService:
         payload.update(extra_data)
         return ToolResult('success' if ready else 'partial', summary, payload, [{'source': 'local WhatsApp store'}])
 
-    def send(self, chat: str, message: str, request_id: str = '') -> ToolResult:
+    @staticmethod
+    def resolve_media_path(target: str | Path) -> tuple[Path, bool, str]:
+        """Resolves target to (existing_file_path, is_temp, display_name).
+        
+        Supports:
+        - Special keywords: 'latest_screenshot', 'screenshot', 'latest screenshot', 'screen', 'snip'
+          Locates the most recent screenshot in user directories or takes a fresh one.
+        - Directory/Folder paths: Automatically compressed into a .zip archive (marked is_temp=True).
+        - Regular file paths (images, documents, videos, audios, archives, code).
+        - Relative path shortcuts in Desktop, Downloads, Documents, or CWD.
+        """
+        import os
+        import tempfile
+        import zipfile
+        target_str = str(target).strip()
+        lowered = target_str.lower()
+
+        # 1. Screenshot resolution
+        if lowered in {'latest_screenshot', 'screenshot', 'latest screenshot', 'screen', 'snip', 'screenshot.png'}:
+            candidates: list[Path] = []
+            dirs_to_check = [
+                Path.home() / "Pictures" / "Screenshots",
+                Path.home() / "Desktop",
+                Path.home() / "Downloads",
+                Path.home(),
+            ]
+            now = time.time()
+            for d in dirs_to_check:
+                if d.is_dir():
+                    try:
+                        for p in d.iterdir():
+                            if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                                if any(k in p.name.lower() for k in ("screenshot", "snip", "screen")):
+                                    candidates.append(p)
+                    except OSError:
+                        pass
+            if candidates:
+                candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                newest = candidates[0]
+                if (now - newest.stat().st_mtime) < 14400:
+                    return newest, False, newest.name
+
+            # Take a fresh screenshot
+            desktop = Path.home() / "Desktop" if (Path.home() / "Desktop").is_dir() else Path.home()
+            desktop.mkdir(parents=True, exist_ok=True)
+            shot_path = desktop / f"zaya_screenshot_{int(now)}.png"
+            try:
+                import pyautogui
+                img = pyautogui.screenshot()
+                img.save(str(shot_path), format="PNG")
+                return shot_path, False, shot_path.name
+            except Exception:
+                if candidates:
+                    return candidates[0], False, candidates[0].name
+                raise FileNotFoundError("Could not find or capture a screenshot.")
+
+        # 2. File / Directory resolution
+        path = Path(target_str).expanduser()
+        if not path.is_absolute():
+            found = False
+            for base in [Path.cwd(), Path.home() / "Desktop", Path.home() / "Downloads", Path.home() / "Documents"]:
+                candidate = base / path
+                if candidate.exists():
+                    path = candidate
+                    found = True
+                    break
+            if not found:
+                path = path.resolve()
+        else:
+            path = path.resolve()
+
+        if not path.exists():
+            raise FileNotFoundError(f"File or directory not found: {target_str}")
+
+        # 3. Directory packaging (auto-zip)
+        if path.is_dir():
+            temp_dir = Path(tempfile.gettempdir()) / "zaya_wa_transfers"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            zip_name = f"{path.name}.zip"
+            zip_file = temp_dir / f"{path.name}_{int(time.time())}_{uuid.uuid4().hex[:6]}.zip"
+            with zipfile.ZipFile(zip_file, "w", zipfile.ZIP_DEFLATED) as zf:
+                for root, _, files in os.walk(path):
+                    for file in files:
+                        full_path = Path(root) / file
+                        if full_path == zip_file:
+                            continue
+                        rel_path = full_path.relative_to(path)
+                        zf.write(full_path, arcname=str(rel_path))
+            return zip_file, True, zip_name
+
+        # 4. Standard file
+        return path, False, path.name
+
+    def send_media(self, chat: str, file_path: str | Path, caption: str = '',
+                   media_type: str | None = None, file_name: str | None = None, request_id: str = '') -> ToolResult:
+        chat_id = self.resolve_chat(chat)
+        if self.receiver is None and self.adapter.command is None and self.adapter.transport is None:
+            self.start()
+        if self.receiver is not None:
+            self.connect_live()
+            if not self.native_bridge or not self.native_bridge.ready:
+                return ToolResult('failed', 'WhatsApp live feed is unavailable; no media was submitted. Connection recovery is running.',
+                                  {'transport_status': 'not_submitted', 'connection_error': self.bridge_error}, retryable=False)
+        try:
+            resolved_path, is_temp, default_name = self.resolve_media_path(file_path)
+        except Exception as e:
+            return ToolResult('failed', str(e))
+
+        from core.operator import current_request
+        request_id = request_id or current_request.get() or f'wa_{uuid.uuid4().hex}'
+        display_name = file_name or default_name
+        through = time.time()
+        try:
+            result = self.adapter.send_media(chat_id, resolved_path, caption=caption, request_id=request_id,
+                                             media_type=media_type, file_name=display_name)
+            if result.status == 'success':
+                self.store.mark_read(chat_id, through=through)
+            return result
+        finally:
+            if is_temp:
+                try:
+                    resolved_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def send(self, chat: str, message: str = '', request_id: str = '',
+             file_path: str | Path | None = None, media_type: str | None = None, file_name: str | None = None) -> ToolResult:
+        if file_path:
+            return self.send_media(chat, file_path, caption=message, media_type=media_type, file_name=file_name, request_id=request_id)
         chat_id = self.resolve_chat(chat)
         if self.receiver is None and self.adapter.command is None and self.adapter.transport is None:
             self.start()

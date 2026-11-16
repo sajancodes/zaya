@@ -263,6 +263,37 @@ class NativeBridge:
             result['message_id'] = result['messageId']
         return subprocess.CompletedProcess([], 0 if response.ok else 1, json.dumps(result), '')
 
+    def send_media(self, chat_id: str, file_path: str | Path, caption: str = '', media_type: str | None = None, file_name: str | None = None, reply_to_id: str | None = None) -> subprocess.CompletedProcess:
+        validate_chat_id(chat_id)
+        if not self.ready:
+            return subprocess.CompletedProcess([], 1, json.dumps({'error': 'WhatsApp bridge is not connected.'}), '')
+        path_obj = Path(file_path).expanduser().resolve()
+        if not path_obj.exists():
+            return subprocess.CompletedProcess([], 1, json.dumps({'error': f'File not found: {path_obj}'}), '')
+        if path_obj.is_dir():
+            return subprocess.CompletedProcess([], 1, json.dumps({'error': f'Cannot send a directory directly: {path_obj}. Package it to a .zip archive first.'}), '')
+        payload = {
+            'chatId': chat_id,
+            'filePath': str(path_obj),
+            'caption': caption or '',
+        }
+        if media_type:
+            payload['mediaType'] = media_type
+        if file_name:
+            payload['fileName'] = file_name
+        if reply_to_id:
+            payload['replyTo'] = reply_to_id
+        try:
+            response = self.http.post(self.url + '/send-media', json=payload, timeout=120)
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError('Invalid send result')
+        except (requests.RequestException, ValueError) as e:
+            return subprocess.CompletedProcess([], 1, json.dumps({'error': f'Bridge media delivery failed: {e}'}), '')
+        if result.get('messageId'):
+            result['message_id'] = result['messageId']
+        return subprocess.CompletedProcess([], 0 if response.ok else 1, json.dumps(result), '')
+
     def close(self) -> None:
         self.closed.set()
         self.ready = False
