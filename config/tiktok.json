@@ -1,0 +1,18 @@
+{
+  "client_key": "",
+  "client_secret": "",
+  "access_token": "",
+  "refresh_token": "",
+  "open_id": "",
+  "verify_token": "zaya_tiktok_webhook_verify_token",
+  "webhook_port": 8086,
+  "webhook_path": "/webhook/tiktok",
+  "ngrok_domain": "nikolai-terministic-accessarily.ngrok-free.dev",
+  "auto_tunnel": false,
+  "auto_reply": true,
+  "auto_reply_dms": true,
+  "auto_reply_comments": true,
+  "quiet_seconds": 2.0,
+  "poll_interval": 25.0,
+  "api_version": "v2"
+}

@@ -1,0 +1,230 @@
+"""Bounded isolated TikTok reply worker with debouncing and safe policy dispatch.
+Created and developed by Sajan Rai for Zaya.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
+import uuid
+
+from core.event_bus import bus
+from services.tiktok.client import TikTokClient
+from services.tiktok.models import TikTokComment, TikTokMessage
+from services.tiktok.policy import generate_comment_reply, generate_reply
+from services.tiktok.store import TikTokStore
+
+logger = logging.getLogger("zaya.tiktok.handler")
+
+
+class TikTokReplyWorker:
+    def __init__(
+        self,
+        store: TikTokStore,
+        client: TikTokClient,
+        reply_generator: Callable = generate_reply,
+        comment_reply_generator: Callable = generate_comment_reply,
+        quiet_seconds: float = 2.0,
+    ) -> None:
+        self.store = store
+        self.client = client
+        self.reply_generator = reply_generator
+        self.comment_reply_generator = comment_reply_generator
+        self.quiet_seconds = quiet_seconds
+        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ZayaTikTok")
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._pending_chats: Dict[str, Dict[str, Any]] = {}
+        self.closed = False
+
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            name="ZayaTikTokDebounce",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def enqueue_message(self, message: TikTokMessage) -> None:
+        """Enqueue an incoming direct message for debounced processing."""
+        chat_id = str(message.chat_id)
+
+        with self._condition:
+            if self.closed:
+                return
+
+            chat = self.store.get_chat(chat_id)
+            mode = (chat.get("mode") if chat else "auto") or "auto"
+            if mode != "auto":
+                logger.info(f"TikTok chat {chat_id} is in mode '{mode}'; skipping auto-reply.")
+                self.store.mark_handled(message.message_id)
+                return
+
+            pending = self._pending_chats.get(chat_id)
+            if pending is None:
+                pending = self._pending_chats[chat_id] = {
+                    "messages": {},
+                    "updated": time.monotonic(),
+                    "task": None,
+                }
+            pending["messages"][message.message_id] = message
+            pending["updated"] = time.monotonic()
+            self._condition.notify_all()
+
+    def enqueue_comment(self, comment: TikTokComment) -> None:
+        """Enqueue an incoming comment for processing."""
+        if self.closed:
+            return
+        self.pool.submit(self._process_comment, comment)
+
+    def _monitor_loop(self) -> None:
+        while True:
+            with self._condition:
+                if self.closed:
+                    break
+
+                now = time.monotonic()
+                ready_chats = []
+                next_wake = 0.5
+
+                for chat_id, data in list(self._pending_chats.items()):
+                    elapsed = now - data["updated"]
+                    if elapsed >= self.quiet_seconds:
+                        ready_chats.append(chat_id)
+                    else:
+                        remaining = self.quiet_seconds - elapsed
+                        if remaining < next_wake:
+                            next_wake = remaining
+
+                for chat_id in ready_chats:
+                    data = self._pending_chats[chat_id]
+                    messages = list(data["messages"].values())
+                    del self._pending_chats[chat_id]
+                    self.pool.submit(self._process_chat, chat_id, messages)
+
+                self._condition.wait(timeout=max(0.01, next_wake))
+
+    def _process_chat(self, chat_id: str, messages: list[TikTokMessage]) -> None:
+        """Process a batch of debounced messages for a single chat."""
+        if not messages:
+            return
+
+        # Check latest chat mode
+        chat = self.store.get_chat(chat_id)
+        if chat and chat.get("mode", "auto") != "auto":
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
+        contact = self.store.get_contact(chat_id)
+        history = self.store.get_conversation(chat_id, limit=20)
+
+        # Check turn rule: last message in history must be incoming
+        if history and history[-1].get("direction") == "outgoing":
+            logger.info(f"Last message in TikTok chat {chat_id} is outgoing. Skipping auto-reply.")
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
+        combined_text = "\n".join(m.text for m in messages if m.text)
+
+        try:
+            decision = self.reply_generator(
+                incoming_text=combined_text,
+                conversation_history=history,
+                contact_profile=contact,
+            )
+        except Exception as e:
+            logger.error(f"Error executing TikTok AI reply policy: {e}", exc_info=True)
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
+        for m in messages:
+            self.store.mark_handled(m.message_id)
+
+        reply_text = str(decision.get("reply") or "").strip()
+        should_reply = bool(decision.get("should_reply", True))
+        needs_owner = bool(decision.get("needs_owner", False))
+        alert_reason = str(decision.get("owner_alert_reason") or "")
+
+        if needs_owner:
+            bus.emit(
+                "tiktok.owner_alert",
+                {
+                    "chat_id": chat_id,
+                    "reason": alert_reason,
+                    "text": combined_text,
+                    "reply_draft": reply_text,
+                },
+            )
+
+        if should_reply and reply_text:
+            res = self.client.send_direct_message(recipient_open_id=chat_id, text=reply_text)
+            if res.get("success"):
+                out_msg = TikTokMessage(
+                    message_id=res.get("message_id") or f"out_{uuid.uuid4().hex[:12]}",
+                    chat_id=chat_id,
+                    sender_id="me",
+                    recipient_id=chat_id,
+                    text=reply_text,
+                    timestamp=time.time(),
+                    direction="outgoing",
+                    handled=True,
+                    ai_generated=True,
+                )
+                self.store.save_message(out_msg)
+                bus.emit("tiktok.reply.sent", {"chat_id": chat_id, "text": reply_text})
+            else:
+                logger.warning(f"Failed to dispatch TikTok auto-reply: {res.get('error')}")
+
+    def _process_comment(self, comment: TikTokComment) -> None:
+        """Process an incoming video comment."""
+        try:
+            decision = self.comment_reply_generator(
+                comment_text=comment.text,
+                username=comment.username,
+            )
+        except Exception as e:
+            logger.error(f"Error generating comment reply: {e}", exc_info=True)
+            return
+
+        reply_text = str(decision.get("reply") or "").strip()
+        should_reply = bool(decision.get("should_reply", True))
+        needs_owner = bool(decision.get("needs_owner", False))
+
+        if needs_owner:
+            bus.emit(
+                "tiktok.owner_alert",
+                {
+                    "comment_id": comment.comment_id,
+                    "video_id": comment.video_id,
+                    "username": comment.username,
+                    "reason": decision.get("owner_alert_reason"),
+                    "text": comment.text,
+                },
+            )
+
+        if should_reply and reply_text:
+            res = self.client.reply_to_comment(
+                comment_id=comment.comment_id,
+                video_id=comment.video_id,
+                text=reply_text,
+            )
+            reply_id = res.get("reply_id") if res.get("success") else None
+            self.store.mark_comment_handled(
+                comment_id=comment.comment_id,
+                reply_id=reply_id,
+                ai_reply=reply_text,
+            )
+            if res.get("success"):
+                bus.emit("tiktok.comment.replied", {"comment_id": comment.comment_id, "reply": reply_text})
+        else:
+            self.store.mark_comment_handled(comment.comment_id)
+
+    def close(self) -> None:
+        with self._condition:
+            self.closed = True
+            self._condition.notify_all()
+        self.pool.shutdown(wait=False)
