@@ -1107,10 +1107,49 @@ def computer_control(
     from core import gui_verifier
 
     def _execute_body() -> str:
+        if action in ("snapshot", "desktop_snapshot"):
+            from actions import desktop_agent
+            snap = desktop_agent.desktop_snapshot(
+                app=params.get("app") or target_win,
+                interactive_only=params.get("interactive_only", True),
+                compact=params.get("compact", True),
+                skeleton=params.get("skeleton", False),
+            )
+            return json.dumps(snap, indent=2)
+
+        if action in ("list_apps", "desktop_apps"):
+            from actions import desktop_agent
+            apps = desktop_agent.desktop_list_apps()
+            return json.dumps(apps, indent=2)
+
+        if action in ("list_windows", "desktop_windows"):
+            from actions import desktop_agent
+            wins = desktop_agent.desktop_list_windows(app=params.get("app"))
+            return json.dumps(wins, indent=2)
+
+        if action == "set_value":
+            ref = params.get("ref")
+            val = params.get("value") or params.get("text", "")
+            if ref:
+                from actions import desktop_agent
+                res = desktop_agent.desktop_set_value(ref, val)
+                return json.dumps(res, indent=2)
+            return "set_value requires a 'ref' parameter."
+
         if action == "type":
+            ref = params.get("ref")
+            if ref:
+                from actions import desktop_agent
+                res = desktop_agent.desktop_type(ref, params.get("text", ""))
+                return json.dumps(res, indent=2)
             return _type(params.get("text", ""), window=target_win)
 
         if action == "smart_type":
+            ref = params.get("ref")
+            if ref:
+                from actions import desktop_agent
+                res = desktop_agent.desktop_set_value(ref, params.get("text", ""))
+                return json.dumps(res, indent=2)
             return _smart_type(
                 params.get("text", ""),
                 clear_first=bool(params.get("clear_first", False)),
@@ -1141,6 +1180,12 @@ def computer_control(
             return None
 
         if action in ("click", "left_click"):
+            ref = params.get("ref")
+            if ref:
+                from actions import desktop_agent
+                res = desktop_agent.desktop_click(ref, headed=params.get("headed", False))
+                return json.dumps(res, indent=2)
+
             # Target window guard
             allowed, g_err = gui_verifier.guard_window_action("click", target_window=target_win)
             if not allowed:
@@ -1352,7 +1397,11 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "sequence | type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | screen_find | screen_click | wait_for | prepare_environment | verify_window | random_data | user_data"
+                "description": "sequence | type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | screen_find | screen_click | wait_for | prepare_environment | verify_window | random_data | user_data | snapshot | set_value | list_apps | list_windows"
+            },
+            "ref": {
+                "type": "STRING",
+                "description": "Element reference ID from snapshot (e.g. '@s1:e5') for headless native UIA interaction"
             },
             "steps": {
                 "type": "ARRAY",
