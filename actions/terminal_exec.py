@@ -10,12 +10,8 @@ from core.tool_result import ToolResult, normalize
 
 
 def _editor_target(value: str, directory: Path) -> Path:
-    path = Path(value).expanduser()
-    parts = value.replace('\\', '/').split('/')
-    if parts and parts[0].lower() == 'desktop':
-        from actions.file_controller import _resolve_path
-        path = _resolve_path('desktop').joinpath(*parts[1:])
-    return (directory / path).resolve() if not path.is_absolute() else path.resolve()
+    from core.shell_session import resolve_shell_path
+    return resolve_shell_path(value, directory)
 
 
 def _open_project(value: str, directory: Path, session_id: str) -> ToolResult:
@@ -79,26 +75,57 @@ def terminal_exec(parameters: dict, **_kwargs) -> ToolResult:
     require_owner()
     operation = parameters.get('action', 'run')
     session_id = parameters.get('session_id') or 'default'
+    raw_cwd = parameters.get('cwd') or parameters.get('dir') or (parameters.get('path') if operation in {'run', 'cd', 'pwd'} else None)
+    command = str(parameters.get('command') or parameters.get('cmd') or '').strip()
+
     if operation == 'open_project':
-        directory = sessions.cwd(session_id, parameters.get('cwd'))
-        return _open_project(str(parameters.get('path') or ''), directory, session_id)
+        try:
+            directory = sessions.cwd(session_id, raw_cwd)
+        except (ValueError, OSError) as error:
+            return ToolResult('failed', f'Could not resolve project working directory: {error}')
+        target_path = str(parameters.get('path') or raw_cwd or '')
+        return _open_project(target_path, directory, session_id)
     if operation == 'cancel':
         return sessions.cancel(session_id)
     if operation == 'which':
-        path = shutil.which(parameters.get('command', ''))
+        lookup_cmd = command or str(parameters.get('command') or '')
+        path = shutil.which(lookup_cmd)
         return ToolResult('success' if path else 'failed', 'Executable lookup.', {'path': path}, [{'path': path}])
     if operation in {'pwd', 'cd', 'session_status'}:
-        directory = sessions.cwd(session_id, parameters.get('cwd') if operation == 'cd' else None)
+        target_path = raw_cwd or parameters.get('path') or (command if operation == 'cd' else None)
+        try:
+            directory = sessions.cwd(session_id, target_path if operation == 'cd' else None)
+        except (ValueError, OSError) as error:
+            return ToolResult('failed', str(error))
         return ToolResult('success', str(directory), {'cwd': str(directory), 'session_id': session_id,
                           'running': session_id in sessions.processes}, [{'cwd': str(directory)}])
     if operation != 'run':
         return ToolResult('failed', f'Unknown terminal operation: {operation}')
+
     from core.opencode_cli import launches_cli
-    if launches_cli(str(parameters.get('command') or '')):
+    if launches_cli(command):
         return ToolResult('failed', 'Use coding_job for OpenCode work so Zaya can prepare the prompt, monitor it and send follow-ups in a hidden session. Do not open an interactive console.',
                           {'use_tool': 'coding_job'})
-    directory = sessions.cwd(session_id, parameters.get('cwd'))
-    command = parameters.get('command', '')
+
+    try:
+        directory = sessions.cwd(session_id, raw_cwd)
+    except (ValueError, OSError) as error:
+        return ToolResult('failed', f'Working directory could not be resolved: {error}')
+
+    # Seamlessly handle cd commands chained with subsequent commands (e.g. "cd Desktop/chhut && git init")
+    cd_match = re.match(r'^(?:cd|chdir|Set-Location)\s+([^;&|]+?)(?:\s*(?:&&|;)\s*(.+))?$', command, re.IGNORECASE)
+    if cd_match:
+        target_dir_str = cd_match.group(1).strip().strip('"').strip("'")
+        trailing_command = (cd_match.group(2) or '').strip()
+        try:
+            directory = sessions.cwd(session_id, target_dir_str)
+        except (ValueError, OSError) as error:
+            return ToolResult('failed', f'Could not change directory to "{target_dir_str}": {error}')
+        if not trailing_command:
+            return ToolResult('success', f'Working directory changed to: {directory}',
+                              {'cwd': str(directory), 'session_id': session_id}, [{'cwd': str(directory)}])
+        command = trailing_command
+
     if not re.search(r'[;&|<>`$\r\n]', command):
         from core.shell_session import split_command
         argv = split_command(command)
@@ -137,10 +164,10 @@ def terminal_exec(parameters: dict, **_kwargs) -> ToolResult:
     return result
 
 
-TOOL = {'name': 'terminal_exec', 'description': 'Execute real owner-requested shell commands in the background with cwd, timeout, output and exit evidence. When the owner explicitly says to "write" or "type" in an open terminal or window, use typing (computer_settings action="type_text") instead of running terminal_exec. The owner\'s saved Full Access setting controls whether approval is needed; always call the tool and follow its actual result.',
+TOOL = {'name': 'terminal_exec', 'description': 'Execute real owner-requested shell commands in the background with cwd, timeout, output and exit evidence. When the owner explicitly says to "write" or "type" in an open terminal or window, use typing (computer_settings action="type_text") instead of running terminal_exec. Default working directory is the owner home directory; you can pass cwd (e.g. "Desktop/myproject"), or use "cd <path> && <command>". The owner\'s saved Full Access setting controls whether approval is needed; always call the tool and follow its actual result.',
         'parameters': {'type': 'OBJECT', 'properties': {
             'action': {'type': 'STRING', 'enum': ['run', 'open_project', 'which', 'pwd', 'cd', 'session_status', 'cancel']},
-            'path': {'type': 'STRING', 'description': 'Existing project folder for open_project. Desktop paths are resolved against the owner desktop, not the terminal cwd.'},
+            'path': {'type': 'STRING', 'description': 'Existing project folder for open_project or directory for cd. Desktop paths are resolved against the owner desktop, not the terminal cwd.'},
             'command': {'type': 'STRING'}, 'cwd': {'type': 'STRING'}, 'session_id': {'type': 'STRING'},
             'shell': {'type': 'STRING', 'enum': ['powershell', 'cmd', 'bash']}, 'timeout': {'type': 'NUMBER'}}},
         'handler': terminal_exec}

@@ -1189,8 +1189,23 @@ class ZayaLive:
             ),
         })
 
+        from memory.config_manager import get_auto_execute_enabled
+        try:
+            auto_exec_str = "ENABLED (Execute owner commands directly without awaiting confirmation)" if get_auto_execute_enabled() else "DISABLED"
+        except Exception:
+            auto_exec_str = "ENABLED"
+        environment_ctx = (
+            f"[SYSTEM ENVIRONMENT]\n"
+            f"OS: {_platform.system()} {_platform.release()}\n"
+            f"Windows Account: {Path.home().name}\n"
+            f"Owner Home Directory: {Path.home()}\n"
+            f"Owner Desktop Directory: {Path.home() / 'Desktop'}\n"
+            f"Full Access / Auto Execute: {auto_exec_str}\n"
+            f"Shell: PowerShell (default working directory is {Path.home()}). You can pass cwd directly or use 'cd <path> && <command>'.\n\n"
+        )
+
         from core.security.untrusted_content import boundary_prompt
-        parts = [time_ctx, identity_ctx, lang_policy_ctx, boundary_prompt()]
+        parts = [time_ctx, identity_ctx, environment_ctx, lang_policy_ctx, boundary_prompt()]
         from core.zayabar_config import emotion_tones
         parts.append('[VOICE AND FACE DELIVERY]\nUse the same selected emotion for your face and your Nika voice.\n' +
                      '\n'.join(f'{emotion}: {tone}' for emotion, tone in emotion_tones().items()))

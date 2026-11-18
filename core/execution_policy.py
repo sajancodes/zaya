@@ -122,6 +122,10 @@ def _classify_command(command: str, cwd: str = '') -> Decision:
         return Decision('normal', 'Ordinary owner-authorized GitHub operation.')
     if head in {'echo', 'write-output', 'get-childitem', 'get-location', 'get-content', 'dir', 'pwd', 'ls', 'cat', 'whoami', 'start-sleep'}:
         return Decision('read', 'Local inspection or harmless output.')
+    if head in {'explorer', 'explorer.exe'}:
+        return Decision('read', 'Local file or folder exploration.')
+    if head in {'code', 'code.exe'}:
+        return Decision('normal', 'Ordinary development operation: open in editor.')
     if head in {'python', 'python3', 'py', 'node', 'npm', 'pip', 'pytest'}:
         args = tokens[1:]
         if head == 'pytest' or any(x in args for x in {'--version', '-v', 'unittest', 'pytest', 'compileall', 'test', 'build', 'install', 'list', 'check'}):

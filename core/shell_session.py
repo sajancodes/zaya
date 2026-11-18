@@ -1,6 +1,7 @@
 """Bounded subprocess execution with cwd sessions and process-tree cancellation."""
 from __future__ import annotations
 import os
+import re
 import logging
 import shlex
 import shutil
@@ -14,6 +15,118 @@ from core.audit import redact
 from core.tool_result import ToolResult
 
 log = logging.getLogger(__name__)
+
+
+def default_working_dir() -> Path:
+    """Return the safest default working directory for owner shell sessions.
+    
+    If the process CWD is inside a protected Windows system directory (e.g. System32)
+    or root anchor, fall back to the owner's home directory.
+    """
+    cwd = Path.cwd()
+    if os.name == 'nt':
+        win_dir = os.environ.get('SystemRoot', 'C:\\Windows').lower()
+        try:
+            cwd_str = str(cwd.resolve()).lower()
+            if cwd_str.startswith(win_dir) or cwd == Path(cwd.anchor):
+                return Path.home()
+        except Exception:
+            return Path.home()
+    return cwd
+
+
+def resolve_shell_path(raw: str | Path | None, base: Path | None = None) -> Path:
+    """Resolve user, desktop, project, and shortcut paths for shell and git commands.
+    
+    Tolerates shortcuts ('desktop', 'downloads'), user home expansion, and misattributed
+    home directory names (e.g. C:/Users/sajan when the Windows user account is ab429).
+    """
+    base = base or default_working_dir()
+    if not raw:
+        return base
+
+    text = str(raw).strip().strip('"').strip("'")
+    if not text or text in {'.', './', '.\\'}:
+        return base
+
+    normalized = text.replace('\\', '/')
+    lower = normalized.lower()
+
+    shortcuts: dict[str, Path] = {
+        'desktop': Path.home() / 'Desktop',
+        'downloads': Path.home() / 'Downloads',
+        'documents': Path.home() / 'Documents',
+        'pictures': Path.home() / 'Pictures',
+        'music': Path.home() / 'Music',
+        'videos': Path.home() / 'Videos',
+        'home': Path.home(),
+    }
+
+    if lower in shortcuts:
+        return shortcuts[lower].resolve()
+
+    head, sep, rest = normalized.partition('/')
+    if sep and head.lower() in shortcuts:
+        target = shortcuts[head.lower()]
+        for part in rest.strip('/').split('/'):
+            if part:
+                target = target / part
+        return target.resolve()
+
+    if lower == '~' or lower == '~/':
+        return Path.home().resolve()
+    if lower.startswith('~/') or lower.startswith('~\\'):
+        target = Path.home()
+        for part in text[2:].replace('\\', '/').strip('/').split('/'):
+            if part:
+                target = target / part
+        return target.resolve()
+
+    # Handle mismatched username paths, e.g. C:/Users/sajan/Desktop/chhut when real user is ab429
+    if re.match(r'^(?:[a-zA-Z]:)?[/\\]users[/\\][^/\\]+(?:[/\\](.*))?$', text, re.IGNORECASE):
+        m = re.match(r'^(?:[a-zA-Z]:)?[/\\]users[/\\][^/\\]+(?:[/\\](.*))?$', text, re.IGNORECASE)
+        tail = m.group(1) if m else ''
+        substituted = Path.home()
+        if tail:
+            for part in tail.replace('\\', '/').strip('/').split('/'):
+                if part:
+                    substituted = substituted / part
+        candidate = Path(text).expanduser()
+        if not candidate.is_dir() and substituted.is_dir():
+            return substituted.resolve()
+
+    candidate = Path(text).expanduser()
+    if candidate.is_absolute():
+        if not candidate.is_dir():
+            # Check if substituting user home matches
+            parts = candidate.parts
+            if len(parts) >= 3 and parts[1].lower() == 'users':
+                sub = Path.home().joinpath(*parts[3:])
+                if sub.is_dir():
+                    return sub.resolve()
+        return candidate.resolve()
+
+    # Relative path resolution: check base first
+    resolved_base = (base / candidate).resolve()
+    if resolved_base.is_dir():
+        return resolved_base
+
+    # Check relative to home
+    resolved_home = (Path.home() / candidate).resolve()
+    if resolved_home.is_dir():
+        return resolved_home
+
+    # Check relative to desktop (e.g. "chhut" or "Desktop/chhut")
+    resolved_desktop = (Path.home() / 'Desktop' / candidate).resolve()
+    if resolved_desktop.is_dir():
+        return resolved_desktop
+
+    # Check relative to documents
+    resolved_documents = (Path.home() / 'Documents' / candidate).resolve()
+    if resolved_documents.is_dir():
+        return resolved_documents
+
+    return resolved_base
 
 
 def split_command(command: str) -> list[str]:
@@ -88,8 +201,8 @@ class ShellSessions:
 
     def cwd(self, session_id: str, cwd: str | None = None) -> Path:
         with self._lock:
-            base = self.sessions.get(session_id, Path.cwd())
-            path = (base / Path(cwd).expanduser()).resolve() if cwd else base
+            base = self.sessions.get(session_id, default_working_dir())
+            path = resolve_shell_path(cwd, base) if cwd else base
             if not path.is_dir():
                 raise ValueError(f'Working directory does not exist: {path}')
             self.sessions[session_id] = path

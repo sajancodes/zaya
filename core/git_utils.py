@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from core.execution_policy import require_owner
-from core.shell_session import sessions, split_command
+from core.shell_session import sessions, split_command, resolve_shell_path, default_working_dir
 from core.tool_result import ToolResult
 
 SECRET_PATH = re.compile(
@@ -22,20 +22,18 @@ SECRET_CONTENT = re.compile(
 
 def resolve_repo(path: str = '.', must_exist: bool = True, create_if_missing: bool = False) -> Path:
     """Resolve repository path with optional initialization and project index lookup."""
-    raw = str(path or '.').strip()
-    candidate = Path(raw).expanduser()
+    raw = str(path or '.').strip().strip('"').strip("'")
+    if not raw or raw in {'.', '', './', '.\\'}:
+        candidate = default_working_dir()
+    else:
+        candidate = resolve_shell_path(raw)
 
-    if not candidate.is_absolute() and raw in {'.', '', './'}:
-        candidate = Path.cwd()
-    elif not candidate.is_dir():
+    if not candidate.is_dir():
         try:
             from memory.project_index import resolve_project
             candidate = resolve_project(raw)
         except Exception:
-            if not candidate.is_absolute():
-                candidate = (Path.cwd() / raw).resolve()
-    else:
-        candidate = candidate.resolve()
+            pass
 
     if create_if_missing and not candidate.is_dir():
         candidate.mkdir(parents=True, exist_ok=True)
