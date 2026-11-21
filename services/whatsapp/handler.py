@@ -40,7 +40,7 @@ def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict
                 act_text = f" ({summary})"
         except Exception:
             act_text = ""
-        reply_body = f"Hello! Sajan is currently away{act_text}, but I am monitoring messages as his AI assistant. How can I help you, or would you like me to leave a message for him?"
+        reply_body = f"Hello! Zaya here, Sajan's AI assistant. Sajan is currently away from his desk{act_text}, but I'm keeping an eye on his messages. Feel free to leave a note or chat with me!"
 
     return {
         'reply': reply_body,

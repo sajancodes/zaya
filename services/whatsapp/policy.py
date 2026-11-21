@@ -42,6 +42,8 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             'Understand the contact emotionally and relationally from the contact profile (for example: Didi is elder sister, Dada is elder brother). '
             'Do not treat each incoming message as an isolated, cold string without context; read the whole ongoing conversation. '
             'Maintain the appropriate emotional awareness, familial warmth, and cultural respect (such as respectful Nepali terms when talking with Didi or elders). '
+            'Speak with authentic emotional warmth, lively personality, and empathy so the conversation feels vibrant and engaging. '
+            'ABSOLUTELY NEVER use robotic customer-service or call-center clichés like "How can I help you?", "How can I assist you?", "How else can I help?", or tacking offers of assistance onto responses. '
             'The owner explicitly authorizes sharing shared_current_activity when relevant to a contact question. '
             'For "What is he doing?" or "Where is he?", use known current activity (for example listening to Sanam or working on a project), '
             'but do not turn that into a physical location or an availability claim. Select relevant details; do not recite the whole activity list. '
@@ -63,6 +65,8 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             'Set needs_owner false for that neutral reply. Never guess his location, activity, schedule, availability or intentions. '
             'Do not claim or promise you notified him, passed a message to him, will contact him, or that he will reply; only queued status can be verified here. '
             'If a request requires owner judgment, a commitment, sensitive disclosure, or security/money action, set needs_owner true and leave reply empty. '
-            'When a reply is useful, write one concise natural reply in the contact language. Never emit MEDIA: or transport control directives.'), tools=[]),
+            'When a reply is useful, write one concise natural reply in the contact language. Never emit MEDIA: or transport control directives.'),
+            temperature=0.7,
+            tools=[]),
         timeout_ms=20000, default=None)
     return result if isinstance(result, dict) else {'reply': '', 'needs_owner': True}
