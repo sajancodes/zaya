@@ -2760,8 +2760,6 @@ class MainWindow(QMainWindow):
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
     _wake_dl_sig    = pyqtSignal(bool, str)  # wake-word install finished (ok, message)
-    _voice_enroll_sig = pyqtSignal(bool, str)  # voice enrollment finished (ok, message)
-    _voice_filter_sig = pyqtSignal()
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
@@ -2804,9 +2802,6 @@ class MainWindow(QMainWindow):
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
-        self.on_voice_filter_toggle = None  # callable: (enable: bool) -> str
-        self.on_voice_enroll        = None  # callable: () -> tuple[bool, str]
-        self.voice_filter_get_state = None  # callable: () -> dict
         self._muted            = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
@@ -3057,8 +3052,6 @@ class MainWindow(QMainWindow):
         self._video_mute_sig.connect(self._on_video_mute)
         self._clipboard_sig.connect(self._show_clipboard_panel)
         self._wake_dl_sig.connect(self._on_wake_install_done)
-        self._voice_enroll_sig.connect(self._on_voice_enroll_done)
-        self._voice_filter_sig.connect(self._refresh_voice_filter_btns)
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
@@ -4234,17 +4227,6 @@ class MainWindow(QMainWindow):
         self._wake_btn.setStyleSheet(self._BTN_DIM)
         self._wake_sleep_btn.hide()
 
-        self._voice_filter_btn = _row(QPushButton())
-        self._voice_filter_btn.clicked.connect(self._toggle_voice_filter)
-        self._voice_filter_btn.setText("🛡️  VOICE FILTER: OFF")
-        self._voice_filter_btn.setStyleSheet(self._BTN_DIM)
-
-        self._voice_enroll_btn = _row(QPushButton())
-        self._voice_enroll_btn.clicked.connect(self._tap_voice_enroll)
-        self._voice_enroll_btn.setText("🎙️  ENROLL VOICE")
-        self._voice_enroll_btn.setStyleSheet(self._BTN_DIM)
-        self._refresh_voice_filter_btns()
-
         self._ptt_btn = _row(QPushButton())
         self._ptt_btn.clicked.connect(self._toggle_ptt)
         self._refresh_talk_btns()
@@ -5093,95 +5075,6 @@ class MainWindow(QMainWindow):
             self._wake_btn.setStyleSheet(_off)
             self._wake_sleep_btn.hide()
 
-    # ── Smart Voice Filter settings ──────────────────────────────────────────
-    def _voice_filter_state(self) -> dict:
-        if self.voice_filter_get_state:
-            try:
-                return self.voice_filter_get_state()
-            except Exception:
-                pass
-        from memory.config_manager import get_voice_filter_enabled
-        from core.voice_biometrics import get_voiceprint_manager
-        enabled = get_voice_filter_enabled()
-        st = get_voiceprint_manager().status()
-        return {
-            "enabled": enabled,
-            "enrolled": st.get("enrolled", False),
-            "samples_count": st.get("samples_count", 0),
-            "owner_name": st.get("owner_name", "Sajan Rai"),
-        }
-
-    def _refresh_voice_filter_btns(self):
-        if not hasattr(self, '_voice_filter_btn'):
-            return
-        st = self._voice_filter_state()
-        _on = f"""
-            QPushButton {{ background: #001a08; color: {C.GREEN};
-                border: 1px solid {C.GREEN_D}; border-radius: 3px;
-                text-align: left; padding: 0 8px; }}
-            QPushButton:hover {{ background: #002010; }}"""
-        _off = f"""
-            QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
-                text-align: left; padding: 0 8px; }}
-            QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}"""
-
-        self._voice_filter_btn.setEnabled(True)
-        if st["enabled"]:
-            if st["enrolled"]:
-                self._voice_filter_btn.setText(f"🛡️  VOICE FILTER: ON  ({st['samples_count']} samples)")
-            else:
-                self._voice_filter_btn.setText("🛡️  VOICE FILTER: ON  (not enrolled)")
-            self._voice_filter_btn.setStyleSheet(_on)
-        else:
-            self._voice_filter_btn.setText("🛡️  VOICE FILTER: OFF")
-            self._voice_filter_btn.setStyleSheet(_off)
-
-        if hasattr(self, '_voice_enroll_btn'):
-            self._voice_enroll_btn.setEnabled(True)
-            if st["enrolled"]:
-                self._voice_enroll_btn.setText("🎙️  RE-CALIBRATE VOICE")
-            else:
-                self._voice_enroll_btn.setText("🎙️  ENROLL VOICE (5s)")
-            self._voice_enroll_btn.setStyleSheet(_off)
-
-    def _toggle_voice_filter(self):
-        st = self._voice_filter_state()
-        new_val = not st["enabled"]
-        if self.on_voice_filter_toggle:
-            try:
-                self.on_voice_filter_toggle(new_val)
-            except Exception:
-                pass
-        self._refresh_voice_filter_btns()
-
-    def _tap_voice_enroll(self):
-        if not hasattr(self, '_voice_enroll_btn'):
-            return
-        self._voice_enroll_btn.setText("🎙️  CALIBRATING… (speak now)")
-        self._voice_enroll_btn.setEnabled(False)
-
-        def _work():
-            ok, msg = False, "Enrollment handler unavailable"
-            if self.on_voice_enroll:
-                try:
-                    ok, msg = self.on_voice_enroll()
-                except Exception as exc:
-                    ok, msg = False, str(exc)
-            else:
-                try:
-                    from core.voice_biometrics import get_voiceprint_manager
-                    ok, msg = get_voiceprint_manager().enroll_from_microphone(duration_sec=4.0)
-                except Exception as exc:
-                    ok, msg = False, str(exc)
-            self._voice_enroll_sig.emit(ok, msg)
-
-        threading.Thread(target=_work, daemon=True, name="voice-enroll").start()
-
-    def _on_voice_enroll_done(self, ok: bool, msg: str):
-        self._log_sig.emit(f"SYS: {'Voice calibration saved.' if ok else 'Voice calibration error: ' + msg}")
-        self._refresh_voice_filter_btns()
-
     def _refresh_talk_btns(self):
         """Repaint the push-to-talk row from the saved setting."""
         if not hasattr(self, "_ptt_btn"):
@@ -5956,30 +5849,6 @@ class ZayaUI:
     @wake_get_state.setter
     def wake_get_state(self, cb):
         self._win.wake_get_state = cb
-
-    @property
-    def on_voice_filter_toggle(self):
-        return self._win.on_voice_filter_toggle
-
-    @on_voice_filter_toggle.setter
-    def on_voice_filter_toggle(self, cb):
-        self._win.on_voice_filter_toggle = cb
-
-    @property
-    def on_voice_enroll(self):
-        return self._win.on_voice_enroll
-
-    @on_voice_enroll.setter
-    def on_voice_enroll(self, cb):
-        self._win.on_voice_enroll = cb
-
-    @property
-    def voice_filter_get_state(self):
-        return self._win.voice_filter_get_state
-
-    @voice_filter_get_state.setter
-    def voice_filter_get_state(self, cb):
-        self._win.voice_filter_get_state = cb
 
     def set_audio_level(self, level: float) -> None:
         """Thread-safe: feed a 0.0–1.0 live audio level to the HUD waveform.

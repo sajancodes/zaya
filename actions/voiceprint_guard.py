@@ -22,41 +22,20 @@ def voiceprint_guard(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 
     if action == "status":
         info = mgr.status()
-        from memory.config_manager import get_voice_filter_enabled
-        info["filter_enabled"] = get_voice_filter_enabled()
         summary = (
-            f"Voiceprint guard status: {'Enrolled (' + str(info['samples_count']) + ' samples)' if info['enrolled'] else 'Not enrolled (permissive mode)'}. "
-            f"Voice filter: {'ON' if info['filter_enabled'] else 'OFF'}."
+            f"Voiceprint guard status: {'Enrolled (' + str(info['samples_count']) + ' samples)' if info['enrolled'] else 'Not enrolled (permissive mode)'}."
         )
         return ToolResult("success", summary, info)
 
-    elif action in ("toggle_filter", "filter_toggle"):
-        from memory.config_manager import get_voice_filter_enabled, save_voice_filter_enabled
-        cur = get_voice_filter_enabled()
-        target = parameters.get("enabled")
-        new_val = not cur if target is None else bool(target)
-        save_voice_filter_enabled(new_val)
-        return ToolResult("success", f"Smart voice filter set to {'ON' if new_val else 'OFF'}.", {"filter_enabled": new_val}, side_effect=True)
-
     elif action == "enroll":
         audio_b64 = str(parameters.get("audio_b64", "")).strip()
-        pcm_bytes = b""
-        if audio_b64:
-            try:
-                pcm_bytes = base64.b64decode(audio_b64)
-            except Exception as exc:
-                return ToolResult("failed", f"Failed to decode base64 audio: {exc}", {})
-        else:
-            # Verbal enrollment intent: use recent speech audio or record from microphone
-            from core.voice_biometrics import get_recent_audio
-            recent_pcm = get_recent_audio()
-            if recent_pcm and len(recent_pcm) >= 16000:  # >= 0.5s of speech
-                pcm_bytes = recent_pcm
-            else:
-                success, msg = mgr.enroll_from_microphone(duration_sec=4.0)
-                if success:
-                    return ToolResult("success", f"Owner voiceprint calibrated from microphone: {msg}", mgr.status(), side_effect=True)
-                return ToolResult("failed", f"No recent speech captured to enroll: {msg}", {})
+        if not audio_b64:
+            return ToolResult("failed", "Parameter 'audio_b64' (base64 encoded 16-bit PCM) is required for enrollment.", {})
+
+        try:
+            pcm_bytes = base64.b64decode(audio_b64)
+        except Exception as exc:
+            return ToolResult("failed", f"Failed to decode base64 audio: {exc}", {})
 
         sample_rate = int(parameters.get("sample_rate", 16000))
         success, msg = mgr.enroll(pcm_bytes, sample_rate=sample_rate)

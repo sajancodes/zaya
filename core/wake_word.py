@@ -17,7 +17,6 @@ CPU. The pretrained wake phrase used here is "Hey Zaya".
 """
 from __future__ import annotations
 
-import collections
 import queue
 import subprocess
 import sys
@@ -128,7 +127,6 @@ class WakeWordDetector:
         # `notify` is the activity log and gets only what the user must act on.
         self._notify    = notify or (lambda _msg: None)
         self._queue: queue.Queue = queue.Queue(maxsize=50)
-        self._history_frames: collections.deque = collections.deque(maxlen=32)
         self._thread: threading.Thread | None = None
         self._running = False
         self._model = None
@@ -189,9 +187,7 @@ class WakeWordDetector:
                 frame = self._queue.get()
                 if frame is None or not self._running:
                     break
-                arr_frame = np.asarray(frame, dtype=np.int16)
-                self._history_frames.append(arr_frame)
-                scores = self._model.predict(arr_frame)
+                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
                 score = 0.0
                 if isinstance(scores, dict):
                     # match the jarvis model regardless of exact key suffix
@@ -201,37 +197,12 @@ class WakeWordDetector:
                     if score == 0.0 and scores:
                         score = max(float(v) for v in scores.values())
                 if score >= self._threshold:
-                    # Smart Voice Filter: verify speaker identity if enabled and enrolled
-                    verified = True
-                    try:
-                        from memory.config_manager import get_voice_filter_enabled, get_voice_filter_threshold
-                        from core.voice_biometrics import get_voiceprint_manager
-                        if get_voice_filter_enabled():
-                            vp_mgr = get_voiceprint_manager()
-                            status = vp_mgr.status()
-                            if status.get("enrolled", False) and self._history_frames:
-                                audio_arr = np.concatenate(list(self._history_frames), axis=0).astype(np.int16)
-                                pcm_bytes = audio_arr.tobytes()
-                                thresh = get_voice_filter_threshold()
-                                res = vp_mgr.verify(pcm_bytes, sample_rate=SAMPLE_RATE, threshold=thresh, check_liveness=True)
-                                if not res.match:
-                                    verified = False
-                                    self._logger(f"Wake word: ignored unrecognized speaker (confidence: {res.confidence:.2f}, distance: {res.distance:.2f})")
-                                    self._notify(f"Wake word ignored — speaker did not match enrolled owner (confidence: {int(res.confidence * 100)}%).")
-                                else:
-                                    self._logger(f"Wake word: owner voice verified (confidence: {res.confidence:.2f})")
-                    except Exception as vf_err:
-                        self._logger(f"Wake word: voice filter notice: {vf_err}")
-
-                    # drain backlog and clear rolling buffer
+                    # drain any backlog so we don't double-fire on the same utterance
                     self._drain()
-                    self._history_frames.clear()
-
-                    if verified:
-                        try:
-                            self._on_detect()
-                        except Exception as e:
-                            self._logger(f"Wake word: on_detect error — {e}")
+                    try:
+                        self._on_detect()
+                    except Exception as e:
+                        self._logger(f"Wake word: on_detect error — {e}")
             except Exception as e:
                 self._logger(f"Wake word: inference error — {e}")
 
