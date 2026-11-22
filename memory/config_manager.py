@@ -181,6 +181,31 @@ def save_double_clap_enabled(enabled: bool) -> None:
     _save_flag("double_clap_enabled", bool(enabled))
 
 
+def get_voice_filter_enabled() -> bool:
+    """Whether smart voice filtering is on (only respond to enrolled owner voice)."""
+    return load_api_keys().get("voice_filter_enabled", False) is True
+
+
+def save_voice_filter_enabled(enabled: bool) -> None:
+    """Persist the voice filtering preference."""
+    _save_flag("voice_filter_enabled", bool(enabled))
+
+
+def get_voice_filter_threshold() -> float:
+    """Speaker verification distance threshold (lower is stricter). Default: 0.55."""
+    try:
+        val = float(load_api_keys().get("voice_filter_threshold", 0.55))
+        return max(0.1, min(1.0, val))
+    except (ValueError, TypeError):
+        return 0.55
+
+
+def save_voice_filter_threshold(threshold: float) -> None:
+    """Persist speaker verification threshold."""
+    val = max(0.1, min(1.0, float(threshold)))
+    _save_flag("voice_filter_threshold", round(val, 2))
+
+
 def get_auto_execute_enabled() -> bool:
     """Only a saved boolean opt-in enables automatic owner operations."""
     return load_api_keys().get('auto_execute_owner', False) is True

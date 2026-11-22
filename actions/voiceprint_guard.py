@@ -22,10 +22,21 @@ def voiceprint_guard(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 
     if action == "status":
         info = mgr.status()
+        from memory.config_manager import get_voice_filter_enabled
+        info["filter_enabled"] = get_voice_filter_enabled()
         summary = (
-            f"Voiceprint guard status: {'Enrolled (' + str(info['samples_count']) + ' samples)' if info['enrolled'] else 'Not enrolled (permissive mode)'}."
+            f"Voiceprint guard status: {'Enrolled (' + str(info['samples_count']) + ' samples)' if info['enrolled'] else 'Not enrolled (permissive mode)'}. "
+            f"Voice filter: {'ON' if info['filter_enabled'] else 'OFF'}."
         )
         return ToolResult("success", summary, info)
+
+    elif action in ("toggle_filter", "filter_toggle"):
+        from memory.config_manager import get_voice_filter_enabled, save_voice_filter_enabled
+        cur = get_voice_filter_enabled()
+        target = parameters.get("enabled")
+        new_val = not cur if target is None else bool(target)
+        save_voice_filter_enabled(new_val)
+        return ToolResult("success", f"Smart voice filter set to {'ON' if new_val else 'OFF'}.", {"filter_enabled": new_val}, side_effect=True)
 
     elif action == "enroll":
         audio_b64 = str(parameters.get("audio_b64", "")).strip()
