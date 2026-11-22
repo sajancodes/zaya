@@ -88,7 +88,8 @@ class WhatsAppStore:
                     self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (saved_n, jid))
             # Seed known kinship terms for contacts where title clearly identifies them
             self.db.execute("UPDATE wa_contacts SET kinship='didi', relationship='elder sister', emotional_tone='warm, familial, loving sibling kinship' WHERE (display_name LIKE '%Arpana%' OR display_name LIKE '%Didi%') AND (kinship IS NULL OR kinship='')")
-            self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND (kinship IS NULL OR kinship='')")
+            self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND display_name NOT LIKE '%dairy%' AND (kinship IS NULL OR kinship='')")
+            self.db.execute("UPDATE wa_contacts SET kinship='', relationship='', emotional_tone='' WHERE display_name LIKE '%dairy%'")
             if self.global_mode() == 'auto':
                 self.db.execute("UPDATE wa_chats SET mode='auto', ai_active=1 WHERE chat_type='dm' AND mode='manual'")
 

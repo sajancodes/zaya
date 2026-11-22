@@ -120,6 +120,13 @@ def whatsapp(parameters: dict, player=None, **_kwargs) -> ToolResult:
                 sim_limit = 50
             res = service.simulator.simulate_all(limit_per_chat=sim_limit, mark_as_seen=False)
             return ToolResult('success', res['combined_simulation'], res)
+        if action in {'contacts', 'list_contacts', 'chats', 'list_chats'}:
+            raw_limit = parameters.get('limit', 100)
+            try:
+                sim_limit = int(raw_limit) if raw_limit is not None else 100
+            except (ValueError, TypeError):
+                sim_limit = 100
+            return service.query(action, parameters.get('chat', ''), parameters.get('query', ''), sim_limit)
         if action in {'simulate_chat', 'simulate', 'chat_simulation', 'chat_context'}:
             chat_id = service.resolve_chat(parameters.get('chat', ''))
             mark_seen = parameters.get('mark_seen', True)
@@ -163,6 +170,7 @@ TOOL = {
     'name': 'whatsapp',
     'description': (
         'WhatsApp messaging, file/picture/folder delivery, background monitoring, querying, chat simulation, and calling service. '
+        'LISTING CONTACTS & CHATS: To list all known contacts and available chats you can message right now, use action="contacts" (or "list_contacts"). '
         'SENDING FILES, PICTURES, SCREENSHOTS & FOLDERS: Use action="send" (or "send_file") with chat="..." and file_path="...". '
         'You can send ANY picture (PNG, JPG, etc.), file/document (PDF, DOCX, TXT, code, etc.), video, audio, or entire folder '
         '(folders are automatically compressed into a .zip archive before delivery). '
@@ -180,6 +188,7 @@ TOOL = {
                 'type': 'STRING',
                 'enum': [
                     'connect', 'pairing_status', 'status', 'recent', 'unread', 'unseen', 'seen', 'unreplied',
+                    'contacts', 'list_contacts', 'chats', 'list_chats',
                     'simulate_chat', 'simulate_all', 'all_chats', 'contact_profile', 'update_contact',
                     'mark_seen', 'sync_seen', 'important', 'search', 'conversation',
                     'send', 'send_file', 'send_media', 'send_document', 'send_image', 'send_picture', 'send_folder',

@@ -236,7 +236,7 @@ class WhatsAppService:
         raise ValueError(f'No chat matches "{value}".')
 
     def query(self, action: str, chat: str = '', query: str = '', limit: int = 10) -> ToolResult:
-        limit = max(1, min(int(limit), 100))
+        limit = max(1, min(int(limit), 300))
         if action == 'status':
             native_ready = bool(self.native_bridge and self.native_bridge.ready)
             data = {'hermes_cli_available': bool(shutil.which('hermes')),
@@ -271,6 +271,101 @@ class WhatsAppService:
                 ORDER BY last_message_at DESC
                 LIMIT ?
             """, (limit,))
+        elif action in {'contacts', 'chats', 'list_contacts', 'list_chats', 'all_contacts'}:
+            limit = max(1, min(int(limit), 300)) if limit else 100
+            filter_query = (query or chat or '').strip()
+            where_clauses = ["co.contact_id NOT IN ('zaya', 'me', 'owner')"]
+            params = []
+            if filter_query:
+                escaped = filter_query[:200].replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                p = f'%{escaped}%'
+                where_clauses.append(
+                    "(co.display_name LIKE ? ESCAPE '\\' OR co.saved_name LIKE ? ESCAPE '\\' "
+                    "OR co.push_name LIKE ? ESCAPE '\\' OR co.kinship LIKE ? ESCAPE '\\' "
+                    "OR co.relationship LIKE ? ESCAPE '\\' OR c.title LIKE ? ESCAPE '\\' "
+                    "OR co.contact_id LIKE ? ESCAPE '\\')"
+                )
+                params.extend([p, p, p, p, p, p, p])
+
+            where_sql = ' AND '.join(where_clauses)
+            sql = f"""
+                SELECT 
+                    co.contact_id AS id,
+                    COALESCE(NULLIF(co.display_name, ''), NULLIF(co.saved_name, ''), NULLIF(c.title, ''), NULLIF(co.push_name, ''), co.contact_id) AS name,
+                    co.display_name,
+                    co.saved_name,
+                    co.push_name,
+                    co.kinship,
+                    co.relationship,
+                    co.emotional_tone,
+                    COALESCE(c.chat_type, 'dm') AS chat_type,
+                    c.mode,
+                    c.last_message_at
+                FROM wa_contacts co
+                LEFT JOIN wa_chats c ON c.chat_id = co.contact_id
+                WHERE {where_sql}
+                UNION
+                SELECT 
+                    c.chat_id AS id,
+                    COALESCE(NULLIF(c.title, ''), c.chat_id) AS name,
+                    '' AS display_name,
+                    '' AS saved_name,
+                    '' AS push_name,
+                    '' AS kinship,
+                    '' AS relationship,
+                    '' AS emotional_tone,
+                    c.chat_type,
+                    c.mode,
+                    c.last_message_at
+                FROM wa_chats c
+                WHERE c.chat_id NOT IN (SELECT contact_id FROM wa_contacts)
+                  AND c.chat_id NOT IN ('zaya', 'me', 'owner')
+            """
+            if filter_query:
+                sql += " AND (c.title LIKE ? ESCAPE '\\' OR c.chat_id LIKE ? ESCAPE '\\')"
+                params.extend([p, p])
+            sql += ' ORDER BY last_message_at DESC NULLS LAST LIMIT ?'
+            params.append(limit)
+
+            raw_records = self.store.rows(sql, tuple(params))
+            clean_contacts = []
+            for r in raw_records:
+                name = r.get('name') or r.get('id')
+                if not filter_query and (not name or (name.endswith('@lid') and not r.get('display_name')) or (name.endswith('@g.us') and not r.get('display_name') and not r.get('title'))):
+                    continue
+                clean_contacts.append({
+                    'name': name,
+                    'chat_id': r['id'],
+                    'display_name': r.get('display_name') or '',
+                    'saved_name': r.get('saved_name') or '',
+                    'push_name': r.get('push_name') or '',
+                    'kinship': r.get('kinship') or '',
+                    'relationship': r.get('relationship') or '',
+                    'chat_type': r.get('chat_type') or 'dm',
+                    'mode': r.get('mode') or 'auto',
+                    'last_message_at': r.get('last_message_at')
+                })
+
+            sample_names = []
+            for c in clean_contacts[:25]:
+                label = c['name']
+                if c.get('kinship'):
+                    label += f" ({c['kinship']})"
+                sample_names.append(label)
+
+            names_str = ', '.join(sample_names)
+            total_count = len(clean_contacts)
+            ready = bool(self.native_bridge and self.native_bridge.ready)
+            summary = (
+                f"Found {total_count} WhatsApp contact(s) available to message. "
+                f"Available contacts include: {names_str}."
+            )
+            return ToolResult(
+                'success' if ready else 'partial',
+                summary,
+                {'contacts': clean_contacts, 'count': total_count, 'live_connected': ready},
+                [{'source': 'local WhatsApp store', 'count': total_count}]
+            )
         elif action in {'unread', 'unseen'}:
             # Genuinely unseen incoming messages
             data = self.store.rows("""

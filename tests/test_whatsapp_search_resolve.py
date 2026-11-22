@@ -93,5 +93,25 @@ class WhatsAppSearchResolveTests(unittest.TestCase):
             self.service.resolve_chat('Zebra')
         self.assertIn('No chat matches "Zebra"', str(ctx.exception))
 
+    def test_contacts_query_lists_available_contacts(self):
+        # Insert contacts in wa_contacts
+        self.store.db.execute("INSERT OR REPLACE INTO wa_contacts (contact_id, display_name, kinship) VALUES ('101@s.whatsapp.net', 'Subash Rai', 'dada')")
+        self.store.db.execute("INSERT OR REPLACE INTO wa_contacts (contact_id, display_name, kinship) VALUES ('105@s.whatsapp.net', 'Arpana Didi', 'didi')")
+
+        res = self.service.query('contacts', limit=10)
+        self.assertIn(res.status, {'success', 'partial'})
+        self.assertGreaterEqual(res.data['count'], 3)
+        names = [c['name'] for c in res.data['contacts']]
+        self.assertIn('Subash Rai', names)
+        self.assertIn('Arpana Didi', names)
+        self.assertIn('Available contacts include:', res.summary)
+
+    def test_contacts_query_filters_by_name_or_kinship(self):
+        self.store.db.execute("INSERT OR REPLACE INTO wa_contacts (contact_id, display_name, kinship) VALUES ('105@s.whatsapp.net', 'Arpana Didi', 'didi')")
+        res = self.service.query('contacts', query='didi')
+        self.assertGreaterEqual(res.data['count'], 1)
+        self.assertEqual(res.data['contacts'][0]['name'], 'Arpana Didi')
+        self.assertEqual(res.data['contacts'][0]['kinship'], 'didi')
+
 if __name__ == '__main__':
     unittest.main()
