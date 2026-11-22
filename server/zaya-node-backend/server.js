@@ -17,8 +17,15 @@ function requireAuth(req, res, next) {
   next();
 }
 
+const router = express.Router();
+
+// Root route: redirect to QR view
+router.get('/', (req, res) => {
+  res.redirect('./qr');
+});
+
 // 1. Health check
-app.get('/health', (req, res) => {
+router.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: Math.floor(Date.now() / 1000),
@@ -27,7 +34,7 @@ app.get('/health', (req, res) => {
 });
 
 // 2. View QR Code in Browser (useful for VPS setup)
-app.get('/qr', (req, res) => {
+router.get('/qr', (req, res) => {
   const status = getStatus();
   if (status.connectionStatus === 'connected') {
     return res.send(`
@@ -76,7 +83,7 @@ app.get('/qr', (req, res) => {
 });
 
 // 3. Status dashboard endpoint
-app.get('/status', (req, res) => {
+router.get('/status', (req, res) => {
   res.json({
     status: 'ok',
     ownerOnline: store.isOwnerOnline(),
@@ -87,7 +94,7 @@ app.get('/status', (req, res) => {
 });
 
 // 4. Desktop Heartbeat ping
-app.post('/api/presence/heartbeat', requireAuth, (req, res) => {
+router.post('/api/presence/heartbeat', requireAuth, (req, res) => {
   const { deviceId = 'desktop_main', activity = [], status = 'online' } = req.body;
   store.recordHeartbeat(deviceId, activity, status);
   res.json({
@@ -98,7 +105,7 @@ app.post('/api/presence/heartbeat', requireAuth, (req, res) => {
 });
 
 // 5. Fetch offline messages & alerts for desktop sync
-app.get('/api/sync/offline-messages', requireAuth, (req, res) => {
+router.get('/api/sync/offline-messages', requireAuth, (req, res) => {
   const limit = parseInt(req.query.limit || '100', 10);
   const messages = store.getUnsyncedMessages(limit);
   const alerts = store.getUnacknowledgedAlerts(limit);
@@ -110,7 +117,7 @@ app.get('/api/sync/offline-messages', requireAuth, (req, res) => {
 });
 
 // 6. Acknowledge synced messages & alerts
-app.post('/api/sync/ack', requireAuth, (req, res) => {
+router.post('/api/sync/ack', requireAuth, (req, res) => {
   const { messageIds = [], alertIds = [] } = req.body;
   store.markMessagesSynced(messageIds);
   store.acknowledgeAlerts(alertIds);
@@ -122,7 +129,7 @@ app.post('/api/sync/ack', requireAuth, (req, res) => {
 });
 
 // 7. Sync contact profiles from desktop
-app.post('/api/contacts/sync', requireAuth, (req, res) => {
+router.post('/api/contacts/sync', requireAuth, (req, res) => {
   const { contacts = [] } = req.body;
   for (const c of contacts) {
     if (c.contactId) {
@@ -136,7 +143,7 @@ app.post('/api/contacts/sync', requireAuth, (req, res) => {
 });
 
 // 8. Send WhatsApp message remotely
-app.post('/api/send', requireAuth, async (req, res) => {
+router.post('/api/send', requireAuth, async (req, res) => {
   const { chatId, text } = req.body;
   if (!chatId || !text) {
     return res.status(400).json({ error: 'chatId and text are required' });
@@ -149,6 +156,10 @@ app.post('/api/send', requireAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Mount router on root and on subpaths (e.g. /zaya) for cPanel Passenger flexibility
+app.use('/', router);
+app.use('/zaya', router);
 
 let server = null;
 if (process.env.NODE_ENV !== 'test' && (!process.argv[1] || process.argv[1].endsWith('server.js'))) {
