@@ -327,6 +327,43 @@ class GhostOperatorEngine:
             pass
         return False
 
+    def resolve_step_coordinates(self, step: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+        """Resolves target pixel coordinates from step dict, handling both pixel coordinates
+        and normalized 0-1000 vision coordinates / bounding boxes."""
+        coords = step.get("coordinates") or step.get("box") or step.get("bbox")
+        if coords and isinstance(coords, (list, tuple)) and len(coords) == 4:
+            # [ymin, xmin, ymax, xmax] from vision perception / robotics_screen_monitor
+            ymin, xmin, ymax, xmax = coords
+            center_x = (xmin + xmax) / 2.0
+            center_y = (ymin + ymax) / 2.0
+            return self.map_vision_coordinate(center_x, center_y)
+
+        norm_x = step.get("normalized_x", step.get("norm_x"))
+        norm_y = step.get("normalized_y", step.get("norm_y"))
+        if norm_x is not None and norm_y is not None:
+            return self.map_vision_coordinate(norm_x, norm_y)
+
+        raw_x = step.get("x")
+        raw_y = step.get("y")
+        if raw_x is None or raw_y is None:
+            return None, None
+
+        try:
+            fx = float(raw_x)
+            fy = float(raw_y)
+        except (ValueError, TypeError):
+            return None, None
+
+        # Check explicit normalized flag
+        if step.get("normalized", False) or step.get("is_normalized", False):
+            return self.map_vision_coordinate(fx, fy)
+
+        # 0.0-1.0 float normalization auto-detection
+        if 0.0 < fx <= 1.0 and 0.0 < fy <= 1.0:
+            return self.map_vision_coordinate(fx * 1000.0, fy * 1000.0)
+
+        return int(round(fx)), int(round(fy))
+
     def execute_workflow(self, steps: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Executes a multi-step UI automation sequence with safety bounds."""
         logs = []
@@ -336,47 +373,52 @@ class GhostOperatorEngine:
             action_type = str(step.get("action") or "").lower().strip()
             logs.append(f"Step {i+1}: {action_type}")
 
-            if action_type == "click":
-                x = step.get("x")
-                y = step.get("y")
-                btn = step.get("button", "left")
-                ok = self.click(button=btn, x=x, y=y)
+            if action_type in ("click", "double_click", "right_click"):
+                x, y = self.resolve_step_coordinates(step)
+                btn = step.get("button", "right" if action_type == "right_click" else "left")
+                double = (action_type == "double_click")
+                ok = self.click(button=btn, double=double, x=x, y=y)
                 if not ok:
-                    return {"status": "failed", "step": i + 1, "error": f"Click failed at {x}, {y}", "logs": logs}
-
-            elif action_type == "double_click":
-                x = step.get("x")
-                y = step.get("y")
-                ok = self.click(button="left", double=True, x=x, y=y)
-                if not ok:
-                    return {"status": "failed", "step": i + 1, "error": f"Double click failed at {x}, {y}", "logs": logs}
-
-            elif action_type == "right_click":
-                x = step.get("x")
-                y = step.get("y")
-                ok = self.click(button="right", x=x, y=y)
-                if not ok:
-                    return {"status": "failed", "step": i + 1, "error": f"Right click failed at {x}, {y}", "logs": logs}
+                    return {"status": "failed", "step": i + 1, "error": f"{action_type} failed at {x}, {y}", "logs": logs}
 
             elif action_type == "move":
-                x = int(step.get("x", 0))
-                y = int(step.get("y", 0))
-                smooth = bool(step.get("smooth", False))
-                self.move_cursor(x, y, smooth=smooth)
+                x, y = self.resolve_step_coordinates(step)
+                if x is not None and y is not None:
+                    smooth = bool(step.get("smooth", False))
+                    self.move_cursor(x, y, smooth=smooth)
 
             elif action_type == "drag":
-                from_x = int(step.get("from_x", 0))
-                from_y = int(step.get("from_y", 0))
-                to_x = int(step.get("to_x", 0))
-                to_y = int(step.get("to_y", 0))
+                from_coords = step.get("from_coordinates") or step.get("from_box")
+                if from_coords and len(from_coords) == 4:
+                    from_x, from_y = self.map_vision_coordinate((from_coords[1] + from_coords[3]) / 2.0, (from_coords[0] + from_coords[2]) / 2.0)
+                else:
+                    fn_x = step.get("from_norm_x", step.get("from_normalized_x"))
+                    fn_y = step.get("from_norm_y", step.get("from_normalized_y"))
+                    if fn_x is not None and fn_y is not None:
+                        from_x, from_y = self.map_vision_coordinate(fn_x, fn_y)
+                    else:
+                        from_x = int(step.get("from_x", 0))
+                        from_y = int(step.get("from_y", 0))
+
+                to_coords = step.get("to_coordinates") or step.get("to_box")
+                if to_coords and len(to_coords) == 4:
+                    to_x, to_y = self.map_vision_coordinate((to_coords[1] + to_coords[3]) / 2.0, (to_coords[0] + to_coords[2]) / 2.0)
+                else:
+                    tn_x = step.get("to_norm_x", step.get("to_normalized_x"))
+                    tn_y = step.get("to_norm_y", step.get("to_normalized_y"))
+                    if tn_x is not None and tn_y is not None:
+                        to_x, to_y = self.map_vision_coordinate(tn_x, tn_y)
+                    else:
+                        to_x = int(step.get("to_x", 0))
+                        to_y = int(step.get("to_y", 0))
+
                 ok = self.drag(from_x, from_y, to_x, to_y)
                 if not ok:
                     return {"status": "failed", "step": i + 1, "error": f"Drag failed to {to_x}, {to_y}", "logs": logs}
 
             elif action_type == "scroll":
                 clicks = int(step.get("clicks", -3))
-                x = step.get("x")
-                y = step.get("y")
+                x, y = self.resolve_step_coordinates(step)
                 self.scroll(clicks, x=x, y=y)
 
             elif action_type == "type":

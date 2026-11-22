@@ -59,9 +59,9 @@ _CATEGORY_WORDS: dict[str, set[str]] = {
     "computer": {"click", "double", "right", "type", "typing", "write", "writing", "prompt", "press", "key", "hotkey", "keyboard",
                  "mouse", "cursor", "scroll", "drag", "window", "minimize", "maximize",
                  "focus", "foreground", "desktop", "screen", "snap", "tile", "center",
-                 "bluetooth", "wireless", "airpods", "earbuds", "headset"},
+                 "bluetooth", "wireless", "airpods", "earbuds", "headset", "agent", "snapshot", "ref", "uia", "element", "button", "automation"},
     "browser": {"browser", "tab", "website", "url", "page", "navigate", "reload",
-                "playwright", "dom", "download", "bookmark"},
+                "playwright", "dom", "download", "bookmark", "facebook", "post", "feed", "instagram"},
     "files": {"file", "files", "folder", "directory", "path", "read", "create",
               "delete", "remove", "move", "copy", "rename", "list", "find", "zip",
               "pdf", "document", "excel", "csv", "word", "storage", "disk", "clean"},
@@ -119,14 +119,15 @@ _FALLBACK = (
     "conversation_history",
     "open_app",
     "computer_control",
+    "desktop_control",
     "web_search",
 )
 
 # Extra names that map to an area even when the tool name has no shared token.
 _CATEGORY_TOOLS: dict[str, set[str]] = {
-    "app": {"open_app", "computer_control", "exit_app", "window_manager", "startup_sentinel", "software_sentinel", "protocol_sentinel", "file_assoc_sentinel"},
-    "computer": {"computer_control", "computer_settings", "ghost_keyboard", "window_manager", "audio_switcher", "bluetooth_sentinel", "driver_sentinel", "usb_sentinel", "mic_sentinel", "night_light_sentinel", "power_plan_sentinel"},
-    "browser": {"browser_control", "web_customizer"},
+    "app": {"open_app", "computer_control", "desktop_control", "exit_app", "window_manager", "startup_sentinel", "software_sentinel", "protocol_sentinel", "file_assoc_sentinel"},
+    "computer": {"computer_control", "desktop_control", "ghost_operator", "computer_settings", "ghost_keyboard", "window_manager", "audio_switcher", "bluetooth_sentinel", "driver_sentinel", "usb_sentinel", "mic_sentinel", "night_light_sentinel", "power_plan_sentinel"},
+    "browser": {"browser_control", "desktop_control", "computer_control", "web_customizer"},
     "files": {"file_controller", "file_processor", "doc_generator", "screen_peeler", "storage_sentinel", "usb_sentinel", "recycle_bin_sentinel", "file_assoc_sentinel"},
     "terminal": {"terminal_exec", "process_terminate", "runtime_logs", "coding_job", "process_sentinel", "port_sentinel", "service_sentinel", "event_log_sentinel", "task_scheduler_sentinel", "firewall_sentinel", "memory_sentinel"},
     "git": {"git_control", "repo_sentinel", "github_control"},

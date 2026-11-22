@@ -40,13 +40,8 @@ def _attach_to_default_desktop() -> bool:
 
 # ── Executable Discovery ──────────────────────────────────────────────────────
 def _find_agent_desktop_exe() -> Optional[str]:
-    """Find installed agent-desktop CLI binary."""
-    # Check standard npm global path
-    npm_bin = shutil.which("agent-desktop")
-    if npm_bin and os.path.exists(npm_bin):
-        return npm_bin
-
-    # Check direct node_modules bin location on Windows
+    """Find installed agent-desktop CLI binary, prioritizing native executable on Windows."""
+    # Priority 1: Check direct node_modules bin location on Windows
     appdata = os.environ.get("APPDATA", "")
     if appdata:
         direct_exe = os.path.join(
@@ -59,6 +54,16 @@ def _find_agent_desktop_exe() -> Optional[str]:
         )
         if os.path.exists(direct_exe):
             return direct_exe
+
+    # Priority 2: Check standard npm global path
+    npm_bin = shutil.which("agent-desktop")
+    if npm_bin and os.path.exists(npm_bin):
+        if npm_bin.lower().endswith(".cmd") or npm_bin.lower().endswith(".ps1"):
+            # Check sibling node_modules binary first to bypass shell wrapper overhead
+            candidate = os.path.join(os.path.dirname(npm_bin), "node_modules", "agent-desktop", "bin", "agent-desktop-win32-x64.exe")
+            if os.path.exists(candidate):
+                return candidate
+        return npm_bin
 
     return None
 
@@ -79,8 +84,13 @@ def _run_cli(args: List[str], timeout: float = 15.0) -> Dict[str, Any]:
     cmd = [exe] + args
     try:
         creationflags = 0
+        startupinfo = None
         if platform.system() == "Windows":
             creationflags = subprocess.CREATE_NO_WINDOW
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+            startupinfo.lpDesktop = r"WinSta0\Default"
 
         proc = subprocess.run(
             cmd,
@@ -88,6 +98,7 @@ def _run_cli(args: List[str], timeout: float = 15.0) -> Dict[str, Any]:
             text=True,
             timeout=timeout,
             creationflags=creationflags,
+            startupinfo=startupinfo,
         )
         stdout = proc.stdout.strip()
         if stdout:
@@ -144,6 +155,8 @@ def _build_inprocess_snapshot(app_name: Optional[str] = None) -> Dict[str, Any]:
                                 "ref_id": ref_id,
                                 "hwnd": hwnd,
                                 "title": title,
+                                "name": title,
+                                "role": "window",
                                 "bounds": {
                                     "x": rect.left,
                                     "y": rect.top,
@@ -154,6 +167,44 @@ def _build_inprocess_snapshot(app_name: Optional[str] = None) -> Dict[str, Any]:
                             if not app_name or app_name.lower() in title.lower():
                                 windows_list.append(item)
                                 _LAST_SNAPSHOT_REFS[ref_id] = item
+
+                                # Also enumerate child controls inside this window
+                                def enum_child_cb(child_hwnd, _lparam2):
+                                    if user32.IsWindowVisible(child_hwnd):
+                                        c_len = user32.GetWindowTextLengthW(child_hwnd)
+                                        c_buf = ctypes.create_unicode_buffer(c_len + 1)
+                                        if c_len > 0:
+                                            user32.GetWindowTextW(child_hwnd, c_buf, c_len + 1)
+                                        c_text = c_buf.value.strip()
+
+                                        cls_buf = ctypes.create_unicode_buffer(128)
+                                        user32.GetClassNameW(child_hwnd, cls_buf, 128)
+                                        cls_name = cls_buf.value.strip().lower()
+
+                                        c_rect = wintypes.RECT()
+                                        user32.GetWindowRect(child_hwnd, ctypes.byref(c_rect))
+                                        cw = c_rect.right - c_rect.left
+                                        ch = c_rect.bottom - c_rect.top
+                                        if cw > 4 and ch > 4:
+                                            role = "button" if "button" in cls_name else ("textfield" if "edit" in cls_name else "control")
+                                            c_ref = f"@{snapshot_id}:c{child_hwnd}"
+                                            child_item = {
+                                                "ref_id": c_ref,
+                                                "hwnd": child_hwnd,
+                                                "parent_hwnd": hwnd,
+                                                "title": c_text or cls_name,
+                                                "name": c_text,
+                                                "class": cls_name,
+                                                "role": role,
+                                                "bounds": {"x": c_rect.left, "y": c_rect.top, "w": cw, "h": ch},
+                                            }
+                                            _LAST_SNAPSHOT_REFS[c_ref] = child_item
+                                    return True
+
+                                try:
+                                    user32.EnumChildWindows(hwnd, WNDENUMPROC(enum_child_cb), 0)
+                                except Exception:
+                                    pass
                 return True
 
             user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
@@ -167,6 +218,7 @@ def _build_inprocess_snapshot(app_name: Optional[str] = None) -> Dict[str, Any]:
         "data": {
             "snapshot_id": snapshot_id,
             "windows": windows_list,
+            "elements_indexed": len(_LAST_SNAPSHOT_REFS),
             "count": len(windows_list),
         },
     }
@@ -194,19 +246,23 @@ def desktop_snapshot(
     skeleton: bool = False,
     root: Optional[str] = None,
     surface: str = "window",
-    timeout_ms: int = 3000,
+    timeout_ms: int = 10000,
 ) -> Dict[str, Any]:
     """Capture application accessibility tree as structured JSON with unique @ref IDs.
 
     Args:
-        app: Application name or process image (e.g. 'notepad', 'calc')
+        app: Application name or process image (e.g. 'notepad', 'calc', 'brave')
         interactive_only: Only return actionable controls (buttons, fields, menus)
         compact: Collapse single-child unnamed wrappers
         skeleton: Shallow tree preview with child counts
         root: Starting element reference ID
         surface: Surface type ('window', 'menu', 'desktop', 'taskbar')
-        timeout_ms: Observation deadline in milliseconds
+        timeout_ms: Observation deadline in milliseconds (defaults to 10s; 15s for browsers)
     """
+    # Chromium/Brave apps need ample settle budget to dynamically build the UIA tree
+    if app and any(b in app.lower() for b in ("brave", "chrome", "edge", "electron")):
+        timeout_ms = max(timeout_ms, 15000)
+
     args = ["snapshot"]
     if app:
         args.extend(["--app", app])
@@ -248,7 +304,22 @@ def desktop_find(
         args.extend(["--app", app])
     if window_id:
         args.extend(["--window-id", window_id])
-    return _run_cli(args)
+    res = _run_cli(args)
+    if not res.get("ok") or not res.get("data", {}).get("matches"):
+        # Check in cached in-process snapshot refs
+        matches = []
+        for ref_id, item in _LAST_SNAPSHOT_REFS.items():
+            t = (item.get("title") or item.get("name") or "").lower()
+            r = (item.get("role") or "").lower()
+            v = str(item.get("value") or "").lower()
+            match_name = not name or name.lower() in t
+            match_role = not role or role.lower() in r
+            match_val = not value or value.lower() in v
+            if match_name and match_role and match_val:
+                matches.append(item)
+        if matches:
+            return {"ok": True, "command": "find", "data": {"matches": matches, "count": len(matches)}}
+    return res
 
 
 def desktop_click(ref: str, headed: bool = False) -> Dict[str, Any]:
@@ -271,17 +342,29 @@ def desktop_click(ref: str, headed: bool = False) -> Dict[str, Any]:
 
 def desktop_type(ref: str, text: str, headed: bool = True) -> Dict[str, Any]:
     """Type text into a target field."""
-    # On Windows, typing keystrokes via SendInput uses --headed
-    args = ["type", ref]
+    # On Windows, typing keystrokes via SendInput uses --headed.
+    # agent-desktop CLI syntax is: type [OPTIONS] <REF> [TEXT]
+    args = ["type"]
     if headed:
         args.append("--headed")
-    args.extend(["--text", text])
-    return _run_cli(args)
+    args.extend([ref, text])
+    res = _run_cli(args)
+    if not res.get("ok") and ref in _LAST_SNAPSHOT_REFS:
+        # In-process fallback: click target then type via ghost_keyboard
+        desktop_click(ref, headed=True)
+        time.sleep(0.04)
+        from actions.ghost_keyboard import inject_text
+        if inject_text(text):
+            return {"ok": True, "disposition": {"delivery": "delivered_inprocess_fallback"}}
+    return res
 
 
 def desktop_set_value(ref: str, value: str) -> Dict[str, Any]:
     """Directly set field value headlessly via UIA ValuePattern (instant, no typing)."""
-    return _run_cli(["set-value", ref, value])
+    res = _run_cli(["set-value", ref, value])
+    if not res.get("ok"):
+        return desktop_type(ref, value, headed=True)
+    return res
 
 
 def desktop_clear(ref: str) -> Dict[str, Any]:

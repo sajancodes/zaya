@@ -35,16 +35,34 @@ def ghost_operator(parameters: dict, **_kwargs) -> ToolResult:
             data={"window": win, "cursor": pos, "metrics": metrics},
         )
 
-    # Coordinate normalization resolution if 0-1000 scale is given
+    # Coordinate normalization resolution if 0-1000 scale or bounding box is given
     norm_x = parameters.get("normalized_x", parameters.get("norm_x"))
     norm_y = parameters.get("normalized_y", parameters.get("norm_y"))
+    coords = parameters.get("coordinates") or parameters.get("box") or parameters.get("bbox")
+
+    def _resolve_coords() -> tuple[int | None, int | None]:
+        if coords and isinstance(coords, (list, tuple)) and len(coords) == 4:
+            ymin, xmin, ymax, xmax = coords
+            return engine.map_vision_coordinate((xmin + xmax) / 2.0, (ymin + ymax) / 2.0)
+        if norm_x is not None and norm_y is not None:
+            return engine.map_vision_coordinate(norm_x, norm_y)
+        raw_x = parameters.get("x")
+        raw_y = parameters.get("y")
+        if raw_x is None or raw_y is None:
+            return None, None
+        try:
+            fx, fy = float(raw_x), float(raw_y)
+            if parameters.get("normalized", False) or (0.0 < fx <= 1.0 and 0.0 < fy <= 1.0):
+                scale = 1000.0 if (fx <= 1.0 and fy <= 1.0) else 1.0
+                return engine.map_vision_coordinate(fx * scale, fy * scale)
+            return int(round(fx)), int(round(fy))
+        except (ValueError, TypeError):
+            return None, None
 
     if action == "move":
-        if norm_x is not None and norm_y is not None:
-            x, y = engine.map_vision_coordinate(norm_x, norm_y)
-        else:
-            x = int(parameters.get("x", 0))
-            y = int(parameters.get("y", 0))
+        x, y = _resolve_coords()
+        if x is None or y is None:
+            return ToolResult("failed", "Move requires coordinates (x/y, norm_x/norm_y, or coordinates box).")
         smooth = bool(parameters.get("smooth", True))
         bezier = bool(parameters.get("bezier", True))
         ok = engine.move_cursor(x, y, smooth=smooth, bezier=bezier)
@@ -53,11 +71,7 @@ def ghost_operator(parameters: dict, **_kwargs) -> ToolResult:
         return ToolResult("failed", f"Failed to move cursor to ({x}, {y})")
 
     if action in ("click", "double_click", "right_click"):
-        if norm_x is not None and norm_y is not None:
-            x, y = engine.map_vision_coordinate(norm_x, norm_y)
-        else:
-            x = parameters.get("x")
-            y = parameters.get("y")
+        x, y = _resolve_coords()
         btn = "right" if action == "right_click" else str(parameters.get("button", "left"))
         double = action == "double_click"
         ok = engine.click(button=btn, double=double, x=x, y=y)
@@ -67,10 +81,30 @@ def ghost_operator(parameters: dict, **_kwargs) -> ToolResult:
         return ToolResult("failed", f"Failed to perform {action}")
 
     if action == "drag":
-        from_x = int(parameters.get("from_x", 0))
-        from_y = int(parameters.get("from_y", 0))
-        to_x = int(parameters.get("to_x", 0))
-        to_y = int(parameters.get("to_y", 0))
+        from_coords = parameters.get("from_coordinates") or parameters.get("from_box")
+        if from_coords and len(from_coords) == 4:
+            from_x, from_y = engine.map_vision_coordinate((from_coords[1] + from_coords[3]) / 2.0, (from_coords[0] + from_coords[2]) / 2.0)
+        else:
+            fn_x = parameters.get("from_norm_x", parameters.get("from_normalized_x"))
+            fn_y = parameters.get("from_norm_y", parameters.get("from_normalized_y"))
+            if fn_x is not None and fn_y is not None:
+                from_x, from_y = engine.map_vision_coordinate(fn_x, fn_y)
+            else:
+                from_x = int(parameters.get("from_x", 0))
+                from_y = int(parameters.get("from_y", 0))
+
+        to_coords = parameters.get("to_coordinates") or parameters.get("to_box")
+        if to_coords and len(to_coords) == 4:
+            to_x, to_y = engine.map_vision_coordinate((to_coords[1] + to_coords[3]) / 2.0, (to_coords[0] + to_coords[2]) / 2.0)
+        else:
+            tn_x = parameters.get("to_norm_x", parameters.get("to_normalized_x"))
+            tn_y = parameters.get("to_norm_y", parameters.get("to_normalized_y"))
+            if tn_x is not None and tn_y is not None:
+                to_x, to_y = engine.map_vision_coordinate(tn_x, tn_y)
+            else:
+                to_x = int(parameters.get("to_x", 0))
+                to_y = int(parameters.get("to_y", 0))
+
         ok = engine.drag(from_x, from_y, to_x, to_y)
         if ok:
             return ToolResult("success", f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})", side_effect=True)
@@ -78,8 +112,7 @@ def ghost_operator(parameters: dict, **_kwargs) -> ToolResult:
 
     if action == "scroll":
         clicks = int(parameters.get("clicks", -3))
-        x = parameters.get("x")
-        y = parameters.get("y")
+        x, y = _resolve_coords()
         ok = engine.scroll(clicks, x=x, y=y)
         if ok:
             return ToolResult("success", f"Scrolled {clicks} clicks", data={"clicks": clicks}, side_effect=True)
@@ -154,7 +187,24 @@ TOOL = {
                 "items": {
                     "type": "OBJECT"
                 },
-                "description": "Sequence of workflow step objects (each with 'action', coordinates, etc.) for automated execution."
+                "description": "Sequence of workflow step objects (each with 'action', and coordinates/normalized/text/title) for automated execution."
+            },
+            "coordinates": {
+                "type": "ARRAY",
+                "items": {"type": "NUMBER"},
+                "description": "Normalized bounding box [ymin, xmin, ymax, xmax] in 0-1000 scale from screen perception/vision monitor."
+            },
+            "normalized": {
+                "type": "BOOLEAN",
+                "description": "Whether x and y are given in normalized 0-1000 vision coordinates."
+            },
+            "norm_x": {
+                "type": "NUMBER",
+                "description": "Normalized X coordinate (0-1000 scale) for DPI-safe click/move."
+            },
+            "norm_y": {
+                "type": "NUMBER",
+                "description": "Normalized Y coordinate (0-1000 scale) for DPI-safe click/move."
             }
         }
     },
