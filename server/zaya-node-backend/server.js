@@ -162,12 +162,14 @@ app.use('/', router);
 app.use('/zaya', router);
 
 let server = null;
-if (process.env.NODE_ENV !== 'test' && (!process.argv[1] || process.argv[1].endsWith('server.js'))) {
-  server = app.listen(config.port, () => {
+const isTest = process.env.NODE_ENV === 'test' || process.argv.some(a => a.includes('test'));
+if (!isTest) {
+  const listenPort = process.env.PORT || config.port;
+  server = app.listen(listenPort, () => {
     console.log(`\n======================================================`);
-    console.log(`Zaya 24/7 Node.js Backend listening on port ${config.port}`);
-    console.log(`Health check: http://localhost:${config.port}/health`);
-    console.log(`Web QR scan:  http://localhost:${config.port}/qr`);
+    console.log(`Zaya 24/7 Node.js Backend listening on port ${listenPort}`);
+    console.log(`Health check: http://localhost:${listenPort}/health`);
+    console.log(`Web QR scan:  http://localhost:${listenPort}/qr`);
     console.log(`======================================================\n`);
 
     // Initialize WhatsApp connection
