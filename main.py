@@ -359,10 +359,32 @@ def _is_repeat_chunk(txt: str, buf: list) -> bool:
     joined = " ".join(buf)
     return txt in joined
 
+_META_COMMENT_RE = re.compile(
+    r"<!--[\s\S]*?-->|<[^>]+>|\[(?:no speech|silent|no output|system)[\s\S]*?\]",
+    re.IGNORECASE
+)
+_NO_SPEECH_TEXT_RE = re.compile(
+    r"^\s*(?:<!--\s*)?(?:no\s+speech(?:\s+output)?(?:\s+required|\s+needed)?|silent|no\s+response(?:\s+needed|\s+required)?|nothing\s+to\s+say|no\s+announcement(?:\s+needed)?|no\s+output\s+required)(?:\s*-->)?\s*[\.!]?\s*$",
+    re.IGNORECASE
+)
+
+def _is_meta_transcript(text: str) -> bool:
+    if not text:
+        return True
+    t = str(text or "").strip()
+    if _NO_SPEECH_TEXT_RE.match(t):
+        return True
+    cleaned = _META_COMMENT_RE.sub("", t).strip()
+    return len(cleaned) == 0
+
 def _clean_transcript(text: str) -> str:
     text = _CTRL_RE.sub("", text)
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
-    return text.strip()
+    text = _META_COMMENT_RE.sub("", text)
+    text = text.strip()
+    if _NO_SPEECH_TEXT_RE.match(text):
+        return ""
+    return text
 
 from core.live_tools import INLINE_TOOL_DECLARATIONS, compact_tool_declarations
 TOOL_DECLARATIONS = INLINE_TOOL_DECLARATIONS
@@ -1206,20 +1228,26 @@ class ZayaLive:
             f"Shell: PowerShell (default working directory is {Path.home()}). You can pass cwd directly or use 'cd <path> && <command>'.\n\n"
         )
 
-        silent_task_ctx = (
-            "[SILENT TASK EXECUTION — STRICT OWNER DIRECTIVE]\n"
-            "1. When the owner instructs you to perform a specific action or computer task (such as opening apps via open_app, "
-            "opening websites/URLs like Instagram or YouTube in the browser via browser_control, typing text via computer_settings/computer_control, "
-            "clicking, pressing keys, changing settings, adjusting volume, or closing windows):\n"
-            "   - Execute the appropriate tool immediately.\n"
-            "   - DO NOT SPEAK AFTER COMPLETING THE TASK. Do NOT say 'I have opened...', '...is open, sir', "
-            "'I have typed that into the active window, sir', 'Done, sir', 'Consider it handled, sir', or any verbal completion acknowledgment.\n"
-            "   - Remain completely silent once the task is executed. Do not output spoken words or audio.\n"
-            "2. ONLY speak if the task encountered a genuine failure/error, or if the owner explicitly asked a question or asked for spoken information.\n\n"
+        task_voice_policy_ctx = (
+            "[TASK COMPLETION & VOICE POLICY — WHEN TO SPEAK VS WHEN TO BE SILENT]\n"
+            "Differentiate clearly between tasks that require spoken status and tasks that must be silent:\n"
+            "1. SILENT TASKS (DO NOT SPEAK AFTER EXECUTION):\n"
+            "   For direct visible UI and desktop actions: opening apps (open_app), opening websites/URLs in the browser (browser_control go_to/open), "
+            "playing media (video_player), typing text into windows (computer_settings type_text), hotkeys, volume/brightness/toggles, and closing windows.\n"
+            "   - Execute immediately and remain completely silent. Do NOT say 'I have opened...', '...is open, sir', 'I have typed that into the active window, sir', or 'Done, sir'.\n"
+            "   - NEVER output meta-comments like '<!-- No speech output required -->'. Produce no speech at all.\n"
+            "2. COMPLEX & LONG TASKS (ALWAYS SPEAK CONCISE STATUS):\n"
+            "   For operations where the owner cannot see the outcome on screen:\n"
+            "   - Git & GitHub (git_control/github_control): ALWAYS speak the concrete status upon completing pull, push, commit, merge, or checkout (e.g. 'Pull completed: repository up to date, sir', 'Changes pushed to main, sir').\n"
+            "   - Shell commands (terminal_exec): speak the execution result.\n"
+            "   - Coding jobs (coding_job): speak completion and milestone progress.\n"
+            "   - File operations (file_controller): answer file questions or speak status of file actions.\n"
+            "   - Questions and research: always speak the answer.\n"
+            "   - Errors: always speak the failure so the owner knows what went wrong.\n\n"
         )
 
         from core.security.untrusted_content import boundary_prompt
-        parts = [time_ctx, identity_ctx, environment_ctx, lang_policy_ctx, silent_task_ctx, boundary_prompt()]
+        parts = [time_ctx, identity_ctx, environment_ctx, lang_policy_ctx, task_voice_policy_ctx, boundary_prompt()]
         from core.zayabar_config import emotion_tones
         parts.append('[VOICE AND FACE DELIVERY]\nUse the same selected emotion for your face and your Nika voice.\n' +
                      '\n'.join(f'{emotion}: {tone}' for emotion, tone in emotion_tones().items()))
@@ -1506,7 +1534,6 @@ class ZayaLive:
         response.response["result"] = mark_tool_result(result.to_dict(), fc.name)
         if self._is_silent_action_tool(fc.name, dict(fc.args or {}), result.status, getattr(result, 'summary', '')):
             response.response["silent"] = True
-            response.response["instruction"] = "Action executed successfully. Do NOT speak, announce, or confirm this action aloud. Remain completely silent."
         if result.status in {'started', 'partial'}:
             from core.event_bus import bus as _bus
             _bus.publish('tool.progress', tool=fc.name, status=result.status,
@@ -2354,7 +2381,6 @@ class ZayaLive:
                 for r in responses:
                     if isinstance(getattr(r, "response", None), dict):
                         r.response["silent"] = True
-                        r.response["instruction"] = "Action completed. Do NOT speak or announce completion. Remain completely silent."
             await session.send_tool_response(function_responses=responses)
             await self._flush_pending_vision()
 
@@ -2432,9 +2458,24 @@ class ZayaLive:
                         sc = response.server_content
 
                         if sc.output_transcription and sc.output_transcription.text:
-                            if getattr(self, '_suppress_turn_speech', False):
+                            raw_txt = sc.output_transcription.text
+                            if getattr(self, '_suppress_turn_speech', False) or _is_meta_transcript(raw_txt):
+                                while not self.audio_in_queue.empty():
+                                    try:
+                                        self.audio_in_queue.get_nowait()
+                                    except Exception:
+                                        break
+                                self.set_speaking(False)
                                 continue
-                            txt = _clean_transcript(sc.output_transcription.text)
+                            txt = _clean_transcript(raw_txt)
+                            if not txt:
+                                while not self.audio_in_queue.empty():
+                                    try:
+                                        self.audio_in_queue.get_nowait()
+                                    except Exception:
+                                        break
+                                self.set_speaking(False)
+                                continue
                             # A turn that involves a tool call passes through
                             # several turn_completes, and the API re-sends the
                             # tail of the transcript across them. Comparing only
@@ -2442,7 +2483,7 @@ class ZayaLive:
                             # out_buf had been flushed and emptied, the repeat
                             # sailed straight back in, which logged the answer
                             # twice AND made the avatar mouth it twice.
-                            if txt and not _is_repeat_chunk(txt, out_buf):
+                            if not _is_repeat_chunk(txt, out_buf):
                                 out_buf.append(txt)
                                 from core.event_bus import bus
                                 bus.publish('avatar.caption', text=' '.join(out_buf))
@@ -2547,6 +2588,8 @@ class ZayaLive:
                             input_scope = None
 
                             full_out = " ".join(out_buf).strip()
+                            if _is_meta_transcript(full_out):
+                                full_out = ""
                             # Second line of defence: even if a repeat slips
                             # into a *fresh* buffer after a flush, never log the
                             # same answer (or a tail of it) twice in a row.
