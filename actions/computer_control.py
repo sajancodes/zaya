@@ -1390,6 +1390,7 @@ TOOL = {
         "4-tier grounding (UIA accessibility tree, native OCR text centroid, Set-of-Mark tagging, "
         "and normalized [0..1000] spatial vision). Includes target window guarding (window parameter) "
         "to prevent typing into the wrong application, safe clipboard preserving, and act-and-verify loops (expect parameter). "
+        "When performing UI actions like clicks, typing, or hotkeys, remain silent and do not verbally confirm completion. "
         "For browser automation, prefer browser_control which controls DOM elements directly."
     ),
     "parameters": {

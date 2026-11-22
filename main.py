@@ -536,6 +536,7 @@ class ZayaLive:
         self._vision_last_time     = 0.0     # monotonic time of last screen_process call (cooldown guard)
         self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
         self._interrupted          = False   # True while draining audio after user interrupt
+        self._suppress_turn_speech = False   # True to silence vocal confirmation after direct action tasks
         # Transcript-driven mouth shapes for the avatar. Fed from the receive
         # loop as words arrive, drained by the playback loop against the audio.
         self._visemes              = VisemeStream()
@@ -1082,6 +1083,7 @@ class ZayaLive:
             self._notification_interrupted = True
         self._interrupted = not notification_active
         self._notification_active = False
+        self._suppress_turn_speech = False
         q_depth = self.audio_in_queue.qsize() if getattr(self, 'audio_in_queue', None) else 0
         print(f"[Zaya:Interrupt] reason='{reason}', notification_active={notification_active}, notification_interrupted={getattr(self, '_notification_interrupted', False)}, queue_depth={q_depth}, timestamp={time.time()}")
         local = getattr(self, '_local_pipeline', None)
@@ -1204,8 +1206,20 @@ class ZayaLive:
             f"Shell: PowerShell (default working directory is {Path.home()}). You can pass cwd directly or use 'cd <path> && <command>'.\n\n"
         )
 
+        silent_task_ctx = (
+            "[SILENT TASK EXECUTION — STRICT OWNER DIRECTIVE]\n"
+            "1. When the owner instructs you to perform a specific action or computer task (such as opening apps via open_app, "
+            "opening websites/URLs like Instagram or YouTube in the browser via browser_control, typing text via computer_settings/computer_control, "
+            "clicking, pressing keys, changing settings, adjusting volume, or closing windows):\n"
+            "   - Execute the appropriate tool immediately.\n"
+            "   - DO NOT SPEAK AFTER COMPLETING THE TASK. Do NOT say 'I have opened...', '...is open, sir', "
+            "'I have typed that into the active window, sir', 'Done, sir', 'Consider it handled, sir', or any verbal completion acknowledgment.\n"
+            "   - Remain completely silent once the task is executed. Do not output spoken words or audio.\n"
+            "2. ONLY speak if the task encountered a genuine failure/error, or if the owner explicitly asked a question or asked for spoken information.\n\n"
+        )
+
         from core.security.untrusted_content import boundary_prompt
-        parts = [time_ctx, identity_ctx, environment_ctx, lang_policy_ctx, boundary_prompt()]
+        parts = [time_ctx, identity_ctx, environment_ctx, lang_policy_ctx, silent_task_ctx, boundary_prompt()]
         from core.zayabar_config import emotion_tones
         parts.append('[VOICE AND FACE DELIVERY]\nUse the same selected emotion for your face and your Nika voice.\n' +
                      '\n'.join(f'{emotion}: {tone}' for emotion, tone in emotion_tones().items()))
@@ -1375,6 +1389,72 @@ class ZayaLive:
             traceback.print_exc()
             return None
 
+    @staticmethod
+    def _is_silent_action_tool(name: str, args: dict, status: str, summary: str = "") -> bool:
+        if status == "failed":
+            return False
+        sum_low = str(summary or "").lower()
+        if "failed" in sum_low or "could not confirm" in sum_low or "error" in sum_low:
+            return False
+
+        if name in {"open_app", "computer_control", "terminate_app", "process_terminate",
+                    "video_player", "avatar_expression", "save_memory"}:
+            return True
+        if name == "runtime_logs":
+            return True
+        if name == "browser_control":
+            act = str(args.get("action", "")).lower()
+            return act in ("", "go_to", "open", "navigate", "new_tab", "close_tab", "switch", "close", "close_all")
+        if name == "computer_settings":
+            act = str(args.get("action", "")).lower()
+            silent_actions = {
+                "type_text", "hotkey", "press_key", "key", "click", "volume", "volume_up", "volume_down",
+                "mute", "unmute", "brightness", "brightness_up", "brightness_down",
+                "dark_mode", "light_mode", "wifi", "power_mode", "performance_mode",
+                "ultimate_performance", "balanced_mode", "battery_saver", "lock_screen",
+                "display_sleep", "windows_minimize_all", "standby", "close_app", "show_desktop"
+            }
+            return act in silent_actions or not act
+        return False
+
+    def _is_silent_task_batch(self, calls, responses, owner_goal: str) -> bool:
+        """True if this batch performed direct computer/app actions that should not be verbally announced."""
+        if not responses:
+            return False
+
+        goal_lower = (owner_goal or "").lower()
+        if any(phrase in goal_lower for phrase in ("tell me", "speak to me", "read aloud", "say aloud", "verbal confirmation")):
+            return False
+
+        for r in responses:
+            name = getattr(r, "name", "")
+            resp = getattr(r, "response", {}) or {}
+            if not isinstance(resp, dict):
+                return False
+
+            if resp.get("status") == "failed" or "error" in resp:
+                return False
+            res_dict = resp.get("result") or {}
+            if isinstance(res_dict, dict):
+                if res_dict.get("status") == "failed":
+                    return False
+                summary = str(res_dict.get("summary", "")).lower()
+                if "failed" in summary or "could not confirm" in summary or "error" in summary:
+                    return False
+
+            call_args = {}
+            for c in (calls or []):
+                if c.name == name and getattr(c, "id", None) == getattr(r, "id", None):
+                    call_args = dict(c.args or {})
+                    break
+
+            status_val = res_dict.get("status", "success") if isinstance(res_dict, dict) else "success"
+            summary_val = str(res_dict.get("summary", "")) if isinstance(res_dict, dict) else ""
+            if not self._is_silent_action_tool(name, call_args, status_val, summary_val):
+                return False
+
+        return True
+
     async def _execute_tool(self, fc, *, owner_scope=None, owner_goal=None) -> types.FunctionResponse:
         from core.operator import Operator
         from core.task_runtime import get_runtime
@@ -1424,6 +1504,9 @@ class ZayaLive:
             response.response = {}
         from core.security.untrusted_content import mark_tool_result
         response.response["result"] = mark_tool_result(result.to_dict(), fc.name)
+        if self._is_silent_action_tool(fc.name, dict(fc.args or {}), result.status, getattr(result, 'summary', '')):
+            response.response["silent"] = True
+            response.response["instruction"] = "Action executed successfully. Do NOT speak, announce, or confirm this action aloud. Remain completely silent."
         if result.status in {'started', 'partial'}:
             from core.event_bus import bus as _bus
             _bus.publish('tool.progress', tool=fc.name, status=result.status,
@@ -2266,6 +2349,12 @@ class ZayaLive:
             session = self.session
             if session is None:
                 return
+            if self._is_silent_task_batch(calls, responses, owner_goal):
+                self._suppress_turn_speech = True
+                for r in responses:
+                    if isinstance(getattr(r, "response", None), dict):
+                        r.response["silent"] = True
+                        r.response["instruction"] = "Action completed. Do NOT speak or announce completion. Remain completely silent."
             await session.send_tool_response(function_responses=responses)
             await self._flush_pending_vision()
 
@@ -2323,6 +2412,8 @@ class ZayaLive:
                     if response.data:
                         if is_standby():
                             continue
+                        if getattr(self, '_suppress_turn_speech', False):
+                            continue
                         if getattr(self, '_notification_active', False):
                             self.interrupt()  # The owner's model response takes the speaker back.
                         if self._interrupted:
@@ -2341,6 +2432,8 @@ class ZayaLive:
                         sc = response.server_content
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            if getattr(self, '_suppress_turn_speech', False):
+                                continue
                             txt = _clean_transcript(sc.output_transcription.text)
                             # A turn that involves a tool call passes through
                             # several turn_completes, and the API re-sends the
@@ -2361,6 +2454,7 @@ class ZayaLive:
 
                         if sc.input_transcription and sc.input_transcription.text:
                             self._voice_mark('transcription')
+                            self._suppress_turn_speech = False
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 if is_standby():
@@ -2416,6 +2510,10 @@ class ZayaLive:
                             self._owner_turn_pending = False
 
                         if sc.turn_complete:
+                            if getattr(self, '_suppress_turn_speech', False):
+                                self._suppress_turn_speech = False
+                                out_buf = []
+                                self._visemes.reset()
                             if not self._interrupted:
                                 self._owner_turn_pending = False
                                 self._owner_request_pending = False
