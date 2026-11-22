@@ -420,3 +420,30 @@ class TestInstagramToolAction:
             assert res.status == "success"
             chat = mem_store.get_chat("user_tool")
             assert chat["mode"] == "paused"
+
+    @patch("actions.instagram.require_owner")
+    def test_action_send_owner_blocked(self, mock_require, mem_store, dummy_config):
+        service = InstagramService(config=dummy_config, store=mem_store)
+        with patch("actions.instagram.get_service", return_value=service):
+            res = instagram({"action": "send", "chat": "sajancodes", "message": "hello"})
+            assert res.status == "failed"
+            assert "Sajan's own account" in res.summary
+
+    @patch("actions.instagram.require_owner")
+    def test_action_send_uncontacted_handle_guidance(self, mock_require, mem_store, dummy_config):
+        service = InstagramService(config=dummy_config, store=mem_store)
+        with patch("actions.instagram.get_service", return_value=service):
+            res = instagram({"action": "send", "chat": "sargenofffry", "message": "hey"})
+            assert res.status == "failed"
+            assert "Instagram Business Graph API cannot message public username '@sargenofffry'" in res.summary
+            assert "browser_control" in res.summary
+            assert "desktop_control" in res.summary
+
+    @patch("actions.instagram.require_owner")
+    def test_action_send_numeric_contact_success(self, mock_require, mem_store, dummy_config):
+        service = InstagramService(config=dummy_config, store=mem_store)
+        with patch("actions.instagram.get_service", return_value=service), \
+             patch.object(service.client, "send_message", return_value={"success": True, "message_id": "mid_123"}):
+            res = instagram({"action": "send", "chat": "178414000123", "message": "hello there"})
+            assert res.status == "success"
+            assert "Sent message to Instagram user 178414000123" in res.summary

@@ -95,6 +95,22 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
             if not chat_id or not text:
                 return ToolResult("failed", "Both 'chat' (user IGSID or @username) and 'message' are required to send an Instagram DM.")
 
+            clean_handle = chat_id.lstrip("@").strip().lower()
+            if clean_handle in {"sajancodes", "sajan", "sajanrai", "me", "owner", "myself"}:
+                return ToolResult(
+                    "failed",
+                    f"Cannot send Instagram message to '{chat_id}': that is Sajan's own account. To message another person on Instagram, provide their username or open Instagram in Brave.",
+                )
+
+            # Check if chat_id can be resolved to a known Instagram Business contact ID (IGSID)
+            resolved_id = service.store.resolve_contact(chat_id)
+            if not resolved_id and not chat_id.isdigit():
+                return ToolResult(
+                    "failed",
+                    f"Instagram Business Graph API cannot message public username '@{clean_handle}' directly: Meta requires an Instagram-Scoped ID (IGSID) from a user who has previously messaged your business page. "
+                    f"To message @{clean_handle}, open Instagram in Brave using browser_control(action='go_to', url='https://instagram.com/{clean_handle}/', browser='brave') and send the message via desktop_control.",
+                )
+
             res = service.send(chat_id, text)
             if res.get("success"):
                 return ToolResult(
@@ -103,9 +119,19 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
                     res,
                     side_effect=True,
                 )
+
+            err_msg = str(res.get("error", ""))
+            if "Param recipient[id] must be a valid ID string" in err_msg or res.get("code") == 100:
+                return ToolResult(
+                    "failed",
+                    f"Instagram Graph API rejected recipient '{chat_id}' (IGSID required). Meta Graph API cannot message users who haven't messaged your business account first. "
+                    f"To message @{clean_handle}, open Instagram in Brave using browser_control(action='go_to', url='https://instagram.com/{clean_handle}/', browser='brave') and interact via desktop_control.",
+                    res,
+                )
+
             return ToolResult(
                 "failed",
-                f"Failed to send Instagram DM: {res.get('error')}",
+                f"Failed to send Instagram DM: {err_msg}",
                 res,
             )
 
@@ -227,10 +253,13 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
 TOOL = {
     "name": "instagram",
     "description": (
-        "Manage Zaya's Instagram Business messaging integration, inbox queries, chat simulation, and contact profiles. "
+        "Manage Zaya's Instagram Business messaging integration, inbox queries, chat simulation, and contact profiles via Meta Graph API. "
         "Allows checking webhook status, listing inbox conversations, simulating full chat screens with past conversation "
         "history, emotional context, and live seen/unseen state, updating relationship profiles, toggling auto-reply modes, "
-        "and sending direct replies. "
+        "and sending direct replies to users who have previously messaged your account. "
+        "IMPORTANT: Meta Graph API can only message existing contacts who have an IGSID (Instagram-Scoped ID) and have messaged your business page first. "
+        "It CANNOT search public Instagram, visit profiles, or message new uncontacted users. "
+        "For general Instagram web actions ('open Instagram', 'find @user', send message to a new user), use browser_control to open https://instagram.com in Brave and use desktop_control (Vercel agent-desktop) to navigate and type. "
         "To check genuinely UNREAD messages arriving after being marked seen, use action='unread' or action='unseen'. "
         "To check messages already seen manually on Instagram that are still awaiting reply, use action='seen' or action='unreplied'. "
         "To mark all chats as seen so future queries only track messages arriving afterwards, use action='mark_seen' with chat='all'."

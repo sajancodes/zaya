@@ -378,7 +378,11 @@ class InstagramStore:
                 except Exception:
                     pass
 
-        return cleaned
+        # If already an all-numeric IGSID, return it as the canonical contact_id
+        if cleaned.isdigit():
+            return cleaned
+
+        return ""
 
     def update_contact(self, contact_id: str, **kwargs) -> Dict[str, Any]:
         with self.lock, self.db:
