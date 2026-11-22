@@ -29,4 +29,4 @@ def classify(message, context: list[dict], contact: dict | None = None) -> dict:
     return {'score': score, 'category': 'urgent' if score >= 85 else 'important' if score >= 70 else 'normal',
             'reason': str(result.get('reason', 'Owner review requested.'))[:300],
             'notify_owner': result.get('notify_owner') is True or score >= 70,
-            'needs_owner': result.get('needs_owner') is not False}
+            'needs_owner': result.get('needs_owner') is True or score >= 70}

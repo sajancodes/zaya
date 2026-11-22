@@ -89,6 +89,8 @@ class WhatsAppStore:
             # Seed known kinship terms for contacts where title clearly identifies them
             self.db.execute("UPDATE wa_contacts SET kinship='didi', relationship='elder sister', emotional_tone='warm, familial, loving sibling kinship' WHERE (display_name LIKE '%Arpana%' OR display_name LIKE '%Didi%') AND (kinship IS NULL OR kinship='')")
             self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND (kinship IS NULL OR kinship='')")
+            if self.global_mode() == 'auto':
+                self.db.execute("UPDATE wa_chats SET mode='auto', ai_active=1 WHERE chat_type='dm' AND mode='manual'")
 
     def canonical_chat(self, chat_id: str) -> str:
         validate_chat_id(chat_id)
@@ -279,7 +281,7 @@ class WhatsAppStore:
                 if message.ai_generated:
                     self.db.execute('UPDATE wa_chats SET last_ai_message_at=? WHERE chat_id=?', (message.timestamp, message.chat_id))
                 else:
-                    self.db.execute("UPDATE wa_chats SET mode='manual',ai_active=0,last_manual_owner_message_at=MAX(COALESCE(last_manual_owner_message_at,0),?) WHERE chat_id=?", (message.timestamp, message.chat_id))
+                    self.db.execute("UPDATE wa_chats SET last_manual_owner_message_at=MAX(COALESCE(last_manual_owner_message_at,0),?) WHERE chat_id=?", (message.timestamp, message.chat_id))
                     self._mark_read_through(message.chat_id, message.timestamp)
             return True
 

@@ -88,6 +88,11 @@ class HermesAdapter:
             return ToolResult('partial', 'Transport outcome is unknown; message will not be resent automatically.',
                               {'transport_status': 'unknown'}, side_effect=True)
 
+    def typing(self, chat_id: str) -> bool:
+        if self.transport is not None and hasattr(self.transport, 'typing'):
+            return bool(self.transport.typing(chat_id))
+        return False
+
     def send_media(self, chat_id: str, file_path: str | Path, caption: str = '', request_id: str = '',
                    media_type: str | None = None, file_name: str | None = None, reply_to_id: str | None = None) -> ToolResult:
         validate_chat_id(chat_id)

@@ -83,18 +83,23 @@ class ReplyWorker:
             pending['updated'] = time.monotonic()
             self._condition.notify_all()
 
+    def _is_auto_mode(self, chat_row: dict) -> bool:
+        if not isinstance(chat_row, dict):
+            return False
+        mode = chat_row.get('mode', 'observe')
+        if mode == 'auto':
+            return True
+        if chat_row.get('chat_type') == 'dm' and mode not in {'paused', 'observe'}:
+            if hasattr(self.store, 'global_mode') and self.store.global_mode() == 'auto':
+                return True
+        return False
+
     def _effective_quiet_delay(self, chat_id: str) -> float:
         try:
             chat_row = self.store.chat(chat_id)
             if not isinstance(chat_row, dict):
                 return self.quiet_seconds
-            is_auto = (chat_row.get('mode') == 'auto') or (
-                chat_row.get('chat_type') == 'dm'
-                and chat_row.get('mode') not in {'paused', 'manual'}
-                and hasattr(self.store, 'global_mode')
-                and self.store.global_mode() == 'auto'
-            )
-            if is_auto:
+            if self._is_auto_mode(chat_row):
                 is_new_chat = (not chat_row.get('last_manual_owner_message_at') and not chat_row.get('last_ai_message_at'))
                 if is_new_chat:
                     return 0.0
@@ -174,7 +179,7 @@ class ReplyWorker:
         for attempt in range(3):
             try:
                 filtered_messages = [m for m in messages if m.direction == 'incoming' and self.store.rows(
-                    'SELECT m.message_id FROM wa_messages m JOIN wa_chats c ON c.chat_id=m.chat_id WHERE m.message_id=? AND m.handled=0 AND m.timestamp>c.read_through', (m.message_id,))]
+                    'SELECT message_id FROM wa_messages WHERE message_id=? AND handled=0', (m.message_id,))]
                 break
             except sqlite3.OperationalError as db_err:
                 if attempt == 2:
@@ -191,13 +196,23 @@ class ReplyWorker:
             history = list(reversed(self.store.conversation(message.chat_id, 60)))
             visible_ids = {row['message_id'] for row in history}
             state = self.store.chat(message.chat_id)
+
+            # Critical Turn Rule: Never reply if the last message in the thread is already mine (outgoing)
+            if history:
+                last_row = history[-1]
+                if last_row.get('direction') == 'outgoing' or last_row.get('sender_id') in {'me', 'owner', 'zaya'}:
+                    logger.info("Last message in WhatsApp chat %s is already mine (outgoing). Skipping auto-reply.", message.chat_id)
+                    for m in messages:
+                        self.store.claim_message(m.message_id)
+                    return True
+
             from services.whatsapp.chat_simulation import ChatSimulator
             simulator = getattr(self.store, 'simulator', None) or ChatSimulator(self.store)
             contact_profile = simulator.get_contact_profile(message.chat_id)
 
             is_new_chat = (not state.get('last_manual_owner_message_at') and not state.get('last_ai_message_at'))
             fast_reply = None
-            if state.get('mode') == 'auto' and is_new_chat and messages[-1].complete and messages[-1].source != 'hermes_hook':
+            if self._is_auto_mode(state) and is_new_chat and messages[-1].complete and messages[-1].source != 'hermes_hook':
                 if all(_GREETING_REGEX.match((m.text or '').strip()) for m in messages):
                     fast_reply = fast_greeting_reflex(messages[-1].text, contact_profile)
 
@@ -215,6 +230,12 @@ class ReplyWorker:
                 held_ids = set()
                 generated = fast_reply
             else:
+                try:
+                    if hasattr(self.adapter, 'typing'):
+                        self.adapter.typing(message.chat_id)
+                except Exception:
+                    pass
+
                 eligible, relay, score = [], False, 0
                 for incoming in messages:
                     try:
@@ -240,10 +261,10 @@ class ReplyWorker:
                                         category=str(importance.get('category', 'normal')),
                                         reason=str(importance.get('reason', ''))[:300],
                                         needs_owner=bool(importance.get('needs_owner')))
-                    if (incoming.message_id in visible_ids and state['mode'] in {'draft', 'auto'} and incoming.complete and incoming.source != 'hermes_hook'
-                            and (state['mode'] == 'draft' or may_reply(incoming, state['mode'], importance))):
+                    if (incoming.message_id in visible_ids and (self._is_auto_mode(state) or state.get('mode') == 'draft') and incoming.complete and incoming.source != 'hermes_hook'
+                            and (state.get('mode') == 'draft' or may_reply(incoming, 'auto', importance))):
                         eligible.append(incoming)
-                        relay = relay or notify
+                        relay = relay or notify or bool(importance.get('needs_owner')) or incoming_score >= 70
                         score = max(score, incoming_score)
                 if not eligible:
                     return True
@@ -258,7 +279,7 @@ class ReplyWorker:
                 except TypeError:
                     generated = self.generator(message, reply_context)
             latest = self.store.chat(message.chat_id)
-            if (self.closed or latest['mode'] != state['mode'] or latest['started_at'] != state['started_at']
+            if (self.closed or not self._is_auto_mode(latest) or latest['started_at'] != state['started_at']
                     or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
                 return True
             if self._incoming_version(message.chat_id) != watermark:
@@ -267,10 +288,13 @@ class ReplyWorker:
                 if not self.store.claim_message(incoming.message_id):
                     return True
             reply = str(generated.get('reply', '')).strip()
-            if generated.get('needs_owner') is not False:
-                self.store.alert(message, max(score, 70), 'important', 'Reply requires owner judgment or unavailable facts.')
-                bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=max(score, 70))
-                return True
+            needs_owner = generated.get('needs_owner') is True or (generated.get('needs_owner') is not False and not reply)
+            if needs_owner:
+                alert_reason = str(generated.get('owner_alert_reason') or 'Reply requires owner judgment or unavailable facts.')
+                self.store.alert(message, max(score, 70), 'important', alert_reason)
+                bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=max(score, 70),
+                            title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
+                            category='important', reason=alert_reason, needs_owner=True)
             # Silence is a deliberate conversational outcome, not a failure.
             if generated.get('should_reply') is False or not reply:
                 return True
@@ -280,13 +304,13 @@ class ReplyWorker:
             valid_targets = {row['message_id'] for row in history if row['direction'] == 'incoming'
                              and row['complete'] and row['source'] != 'hermes_hook' and row['message_id'] not in held_ids}
             if reply_to is not None and (not isinstance(reply_to, str) or reply_to not in valid_targets):
-                raise ValueError('Reply target must be an incoming message in this chat context.')
+                reply_to = None
             reply = 'Zaya · Sajan Rai’s AI assistant:\n' + reply
             self.store.save_draft(message.message_id, reply)
             # Owner may pause or reply while the model is generating. Re-read
             # authoritative mode immediately before any transport side effect.
             latest = self.store.chat(message.chat_id)
-            if self.closed or latest['mode'] != 'auto' or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']:
+            if self.closed or not self._is_auto_mode(latest) or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']:
                 return True
             result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
             bus.publish('whatsapp.message.sent' if result.status == 'success' else 'tool.failed',

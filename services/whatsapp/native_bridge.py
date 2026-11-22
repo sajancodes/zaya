@@ -294,6 +294,16 @@ class NativeBridge:
             result['message_id'] = result['messageId']
         return subprocess.CompletedProcess([], 0 if response.ok else 1, json.dumps(result), '')
 
+    def typing(self, chat_id: str) -> bool:
+        validate_chat_id(chat_id)
+        if not self.ready:
+            return False
+        try:
+            res = self.http.post(self.url + '/typing', json={'chatId': chat_id}, timeout=3)
+            return res.ok
+        except Exception:
+            return False
+
     def close(self) -> None:
         self.closed.set()
         self.ready = False
