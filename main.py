@@ -359,6 +359,13 @@ def _is_repeat_chunk(txt: str, buf: list) -> bool:
     joined = " ".join(buf)
     return txt in joined
 
+_META_PHRASES = (
+    "output required", "speech required", "no speech", "no response",
+    "nothing to say", "silent", "no output", "no announcement",
+    "<!--", "-->", "<silent>", "</silent>", "<no speech>",
+    "action executed", "remain silent", "do not speak"
+)
+
 _META_COMMENT_RE = re.compile(
     r"<!--[\s\S]*?-->|<[^>]+>|\[(?:no speech|silent|no output|system)[\s\S]*?\]",
     re.IGNORECASE
@@ -371,18 +378,25 @@ _NO_SPEECH_TEXT_RE = re.compile(
 def _is_meta_transcript(text: str) -> bool:
     if not text:
         return True
-    t = str(text or "").strip()
+    t = str(text or "").strip().lower()
+    if any(p in t for p in _META_PHRASES):
+        return True
     if _NO_SPEECH_TEXT_RE.match(t):
         return True
     cleaned = _META_COMMENT_RE.sub("", t).strip()
     return len(cleaned) == 0
 
 def _clean_transcript(text: str) -> str:
+    if not text:
+        return ""
+    if _is_meta_transcript(text):
+        return ""
     text = _CTRL_RE.sub("", text)
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
     text = _META_COMMENT_RE.sub("", text)
+    text = re.sub(r"<!--|-->", "", text)
     text = text.strip()
-    if _NO_SPEECH_TEXT_RE.match(text):
+    if _is_meta_transcript(text):
         return ""
     return text
 
@@ -1235,7 +1249,7 @@ class ZayaLive:
             "   For direct visible UI and desktop actions: opening apps (open_app), opening websites/URLs in the browser (browser_control go_to/open), "
             "playing media (video_player), typing text into windows (computer_settings type_text), hotkeys, volume/brightness/toggles, and closing windows.\n"
             "   - Execute immediately and remain completely silent. Do NOT say 'I have opened...', '...is open, sir', 'I have typed that into the active window, sir', or 'Done, sir'.\n"
-            "   - NEVER output meta-comments like '<!-- No speech output required -->'. Produce no speech at all.\n"
+            "   - For silent tasks, complete the turn with zero speech, zero audio, and zero text. Do not emit any text comments or placeholders.\n"
             "2. COMPLEX & LONG TASKS (ALWAYS SPEAK CONCISE STATUS):\n"
             "   For operations where the owner cannot see the outcome on screen:\n"
             "   - Git & GitHub (git_control/github_control): ALWAYS speak the concrete status upon completing pull, push, commit, merge, or checkout (e.g. 'Pull completed: repository up to date, sir', 'Changes pushed to main, sir').\n"
@@ -1426,10 +1440,13 @@ class ZayaLive:
             return False
 
         if name in {"open_app", "computer_control", "terminate_app", "process_terminate",
-                    "video_player", "avatar_expression", "save_memory"}:
+                    "video_player", "avatar_expression", "save_memory", "display_content"}:
             return True
         if name == "runtime_logs":
             return True
+        if name == "whatsapp":
+            act = str(args.get("action", "")).lower()
+            return act in {"start_auto", "stop_auto", "mark_seen", "mark_read", "mute_alerts", "pause", "resume", "set_mode", "acknowledge"}
         if name == "browser_control":
             act = str(args.get("action", "")).lower()
             return act in ("", "go_to", "open", "navigate", "new_tab", "close_tab", "switch", "close", "close_all")
@@ -2460,6 +2477,9 @@ class ZayaLive:
                         if sc.output_transcription and sc.output_transcription.text:
                             raw_txt = sc.output_transcription.text
                             if getattr(self, '_suppress_turn_speech', False) or _is_meta_transcript(raw_txt):
+                                self._suppress_turn_speech = True
+                                out_buf.clear()
+                                self._visemes.reset()
                                 while not self.audio_in_queue.empty():
                                     try:
                                         self.audio_in_queue.get_nowait()
@@ -2468,7 +2488,10 @@ class ZayaLive:
                                 self.set_speaking(False)
                                 continue
                             txt = _clean_transcript(raw_txt)
-                            if not txt:
+                            if not txt or _is_meta_transcript(txt):
+                                self._suppress_turn_speech = True
+                                out_buf.clear()
+                                self._visemes.reset()
                                 while not self.audio_in_queue.empty():
                                     try:
                                         self.audio_in_queue.get_nowait()

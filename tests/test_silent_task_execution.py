@@ -6,16 +6,22 @@ from main import ZayaLive, _clean_transcript, _is_meta_transcript
 
 
 def test_meta_transcript_filtering():
-    # Meta comments and no-speech tokens must be detected and cleaned to empty string
+    # Meta comments, partial comment chunks, and no-speech tokens must be detected and cleaned to empty string
     meta_cases = [
         "<!-- No speech output required -->",
         "<!--No speech output required-->",
         "<!-- No speech needed -->",
+        "<!-- No speech",
+        "output required -->",
+        "-->",
+        "<!--",
         "<!-- silent -->",
         "<no speech>",
         "[no speech output]",
         "No speech output required.",
         "No speech required",
+        "output required",
+        "speech required",
         "silent",
         "no response needed",
         "",
@@ -49,6 +55,10 @@ def test_silent_vs_status_task_classification():
     assert ZayaLive._is_silent_action_tool("runtime_logs", {"action": "show"}, "success", "Opened log terminal") is True
     assert ZayaLive._is_silent_action_tool("video_player", {"action": "play"}, "success", "Playing video") is True
     assert ZayaLive._is_silent_action_tool("avatar_expression", {"emotion": "neutral"}, "success", "Face updated") is True
+    assert ZayaLive._is_silent_action_tool("display_content", {"action": "show", "title": "Contacts"}, "success", "Displayed content") is True
+    assert ZayaLive._is_silent_action_tool("whatsapp", {"action": "start_auto"}, "success", "WhatsApp auto is on") is True
+    assert ZayaLive._is_silent_action_tool("whatsapp", {"action": "stop_auto"}, "success", "WhatsApp auto is off") is True
+    assert ZayaLive._is_silent_action_tool("whatsapp", {"action": "contacts"}, "success", "Found 83 contacts") is False
 
     # Category B: Complex & long tasks that REQUIRE speech / status reporting
     assert ZayaLive._is_silent_action_tool("git_control", {"action": "pull"}, "success", "Updating e5e33a9..367023e") is False
@@ -115,7 +125,7 @@ def test_prompt_rules_contain_differentiated_policy():
     assert "SILENT TASKS" in prompt_text
     assert "Brave browser is open" in prompt_text
     assert "I have opened Instagram" in prompt_text
-    assert "<!-- No speech output required -->" in prompt_text
+    assert "NEVER emit meta-comments" in prompt_text
 
     # Complex tasks section with Git operations
     assert "COMPLEX & LONG TASKS THAT REQUIRE SPOKEN STATUS" in prompt_text
