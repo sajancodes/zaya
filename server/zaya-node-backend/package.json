@@ -1,0 +1,23 @@
+{
+  "name": "zaya-node-backend",
+  "version": "1.0.0",
+  "description": "Zaya 24/7 standalone WhatsApp auto-reply and presence backend",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0-rc13",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "overrides": {
+    "protobufjs": "^7.5.5",
+    "body-parser": "1.20.8"
+  }
+}
