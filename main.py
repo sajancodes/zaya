@@ -715,6 +715,9 @@ class ZayaLive:
         self._turn_speaker_verified: bool = False
         self._turn_speaker_rejected: bool = False
         self._last_speech_time: float = 0.0
+        self._recent_mic_buffer: deque[bytes] = deque(maxlen=64)
+        from core.voice_biometrics import set_recent_audio_provider
+        set_recent_audio_provider(lambda: b"".join(self._recent_mic_buffer))
 
         self.ui.voice_filter_get_state = self._voice_filter_state
         self.ui.on_voice_filter_toggle = self._ui_voice_filter_toggle
@@ -2215,10 +2218,13 @@ class ZayaLive:
             self._block_barge_input(loop)
             return
         self._barge_input_blocked = False
+        raw_bytes = indata.tobytes()
+        if hasattr(self, '_recent_mic_buffer'):
+            self._recent_mic_buffer.append(raw_bytes)
         queue = self.out_queue
         try:
             loop.call_soon_threadsafe(
-                self._process_microphone_block, indata.tobytes(), queue
+                self._process_microphone_block, raw_bytes, queue
             )
         except RuntimeError:
             pass  # The session closed while PortAudio was finishing its callback.
@@ -2280,7 +2286,7 @@ class ZayaLive:
             if self._voice_filter_enabled and self._voiceprint_mgr.status().get("enrolled", False):
                 barge_pcm = b"".join(confirmed_audio)
                 res = self._voiceprint_mgr.verify(
-                    barge_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold
+                    barge_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold, check_liveness=True
                 )
                 if not res.match:
                     self._voice_mark('blocked', gate='foreign_barge_in')
@@ -2302,40 +2308,67 @@ class ZayaLive:
         if self._ptt_enabled and not self._ptt_held:
             return
 
-        # Smart Voice Filter: verify speaker identity during conversational listening
+        # Smart Voice Filter: strictly gate speech to the enrolled owner voice
         if self._voice_filter_enabled and self._voiceprint_mgr.status().get("enrolled", False):
             now = time.monotonic()
             detector = getattr(self, '_owner_detector', None)
-            is_voiced = (detector is not None and detector.feed(data)) or (level > 0.08)
+            is_voiced = (detector is not None and detector.feed(data)) or (level > 0.07)
 
             if is_voiced:
                 self._last_speech_time = now
                 self._turn_speech_buffer.append(data)
 
+                # If current utterance was rejected as foreign speaker or noise: drop immediately
                 if self._turn_speaker_rejected:
                     self._voice_mark('blocked', gate='foreign_speaker')
                     return
 
                 if not self._turn_speaker_verified:
-                    if len(self._turn_speech_buffer) < 4:
-                        return  # buffer onset frames before deciding
+                    # Accumulate 5 frames (~320ms) of voiced speech to verify speaker profile
+                    if len(self._turn_speech_buffer) < 5:
+                        self._voice_mark('buffering_onset', count=len(self._turn_speech_buffer))
+                        return
                     buffered_pcm = b"".join(self._turn_speech_buffer)
                     res = self._voiceprint_mgr.verify(
-                        buffered_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold
+                        buffered_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold, check_liveness=True
                     )
                     if not res.match:
                         self._turn_speaker_rejected = True
                         self._voice_mark('blocked', gate='foreign_speaker')
-                        self.ui.write_log(f"SYS: Voice Filter: Ignored unrecognized speaker (confidence: {int(res.confidence * 100)}%).")
+                        self.ui.write_log(f"SYS: Voice Filter: Ignored unrecognized speaker / noise (confidence: {int(res.confidence * 100)}%).")
                         return
                     else:
                         self._turn_speaker_verified = True
                         packets = list(self._turn_speech_buffer)
+                else:
+                    # Periodically re-verify ongoing speech (every 12 blocks ~ 768ms)
+                    if len(self._turn_speech_buffer) >= 12:
+                        buffered_pcm = b"".join(list(self._turn_speech_buffer)[-8:])
+                        res = self._voiceprint_mgr.verify(
+                            buffered_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold, check_liveness=True
+                        )
+                        if not res.match:
+                            self._turn_speaker_verified = False
+                            self._turn_speaker_rejected = True
+                            self._voice_mark('blocked', gate='speaker_mismatch_midturn')
+                            return
             else:
-                if now - self._last_speech_time > 0.5:
-                    self._turn_speaker_verified = False
+                # Silence / unvoiced / ambient room noise:
+                if self._turn_speaker_verified:
+                    if now - self._last_speech_time > 0.35:
+                        # Owner finished speaking: immediately close gate!
+                        self._turn_speaker_verified = False
+                        self._turn_speaker_rejected = False
+                        self._turn_speech_buffer.clear()
+                        # Gate closed
+                        return
+                    # Brief inter-syllable gap (<0.35s) within verified owner turn: let packet through
+                else:
+                    # Unverified ambient sound/silence: DEFAULT CLOSED, never send background noise/TV to Gemini
                     self._turn_speaker_rejected = False
                     self._turn_speech_buffer.clear()
+                    self._voice_mark('blocked', gate='ambient_closed')
+                    return
         if barge_in:
             self._reset_barge_gate()
             self.interrupt()

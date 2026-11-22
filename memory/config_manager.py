@@ -192,12 +192,12 @@ def save_voice_filter_enabled(enabled: bool) -> None:
 
 
 def get_voice_filter_threshold() -> float:
-    """Speaker verification distance threshold (lower is stricter). Default: 0.55."""
+    """Speaker verification distance threshold (lower is stricter). Default: 0.32 (strict)."""
     try:
-        val = float(load_api_keys().get("voice_filter_threshold", 0.55))
+        val = float(load_api_keys().get("voice_filter_threshold", 0.32))
         return max(0.1, min(1.0, val))
     except (ValueError, TypeError):
-        return 0.55
+        return 0.32
 
 
 def save_voice_filter_threshold(threshold: float) -> None:

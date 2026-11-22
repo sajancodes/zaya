@@ -140,8 +140,24 @@ def test_voice_filter_config_manager_helpers():
     assert get_voice_filter_enabled() is False
 
     # Save & get threshold
-    save_voice_filter_threshold(0.68)
-    assert abs(get_voice_filter_threshold() - 0.68) < 0.01
+    save_voice_filter_threshold(0.32)
+    assert abs(get_voice_filter_threshold() - 0.32) < 0.01
+
+
+def test_voiceprint_guard_verbal_enroll_fallback(temp_voiceprint_mgr, monkeypatch):
+    from core.voice_biometrics import set_recent_audio_provider
+    monkeypatch.setattr("actions.voiceprint_guard.get_voiceprint_manager", lambda: temp_voiceprint_mgr)
+
+    # Provide synthetic recent speech
+    pcm = generate_synthetic_voice(f0=145.0, formants=[600.0, 1500.0, 2400.0], duration_sec=1.5)
+    set_recent_audio_provider(lambda: pcm)
+
+    with with_trust(TRUST_LOCAL_OWNER):
+        # Verbal intent without audio_b64 must automatically use recent audio!
+        res = voiceprint_guard({"action": "enroll"})
+        assert res.status == "success"
+        assert temp_voiceprint_mgr.status()["enrolled"] is True
+        assert temp_voiceprint_mgr.status()["samples_count"] >= 1
 
 
 def test_voiceprint_guard_action_filter_toggle(temp_voiceprint_mgr, monkeypatch):

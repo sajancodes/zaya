@@ -302,15 +302,41 @@ class VoiceprintManager:
 
             target = self._profile.get("features", {})
 
-            # 1. Pitch distance (weight 0.30 when MFCC present, 0.40 otherwise)
-            t_pitch = target.get("pitch_hz", 150.0)
-            p_dist = abs(feat.pitch_hz - t_pitch) / max(t_pitch, 50.0) if t_pitch > 0 else 0.0
+            # Minimum energy check to reject faint room noises, whispering, or distant TV
+            if feat.energy_rms < 0.008:
+                return VerificationResult(
+                    match=False,
+                    confidence=0.0,
+                    distance=1.0,
+                    metrics={"error": "Audio energy too low; likely background noise."},
+                    enrolled=True,
+                )
 
-            # 2. Centroid distance (weight 0.15 when MFCC present, 0.35 otherwise)
+            # 1. Pitch distance (weight 0.28 when MFCC present, 0.45 otherwise)
+            t_pitch = target.get("pitch_hz", 150.0)
+            if t_pitch > 0 and feat.pitch_hz > 0:
+                p_err_base = abs(feat.pitch_hz - t_pitch) / t_pitch
+                # Allow subharmonic halving/doubling artifact only within a tight 6% window
+                if abs(feat.pitch_hz * 2.0 - t_pitch) / t_pitch < 0.06:
+                    p_err = abs(feat.pitch_hz * 2.0 - t_pitch) / t_pitch
+                elif abs(feat.pitch_hz / 2.0 - t_pitch) / t_pitch < 0.06:
+                    p_err = abs(feat.pitch_hz / 2.0 - t_pitch) / t_pitch
+                else:
+                    p_err = p_err_base
+
+                if p_err > 0.16:
+                    # Steep non-linear penalty for mismatched voice pitch
+                    p_dist = min(2.0, (p_err / 0.16) ** 1.8 * 0.40)
+                else:
+                    p_dist = p_err
+            else:
+                p_dist = 0.50
+
+            # 2. Centroid distance
             t_centroid = target.get("spectral_centroid_hz", 1200.0)
             c_dist = abs(feat.spectral_centroid_hz - t_centroid) / max(t_centroid, 100.0)
 
-            # 3. ZCR distance (weight 0.05 when MFCC present, 0.25 otherwise)
+            # 3. ZCR distance
             t_zcr = target.get("zero_crossing_rate", 0.05)
             z_dist = abs(feat.zero_crossing_rate - t_zcr) / max(t_zcr, 0.01)
 
@@ -319,15 +345,15 @@ class VoiceprintManager:
             has_mfcc = bool(target_mfcc and feat.mfcc_embedding and len(target_mfcc) == len(feat.mfcc_embedding))
             if has_mfcc:
                 mfcc_sim = _cosine_similarity(feat.mfcc_embedding, target_mfcc)
-                if mfcc_sim >= 0.80:
+                if mfcc_sim >= 0.82:
                     mfcc_dist = max(0.0, 1.0 - mfcc_sim)
                 else:
-                    # Non-linear penalty when vocal tract resonance does not match
-                    mfcc_dist = max(0.0, (1.0 - mfcc_sim) + (0.80 - mfcc_sim) * 1.5)
+                    # Steep non-linear penalty when vocal tract resonance does not match
+                    mfcc_dist = min(2.0, (1.0 - mfcc_sim) * 2.2)
 
-                weighted_dist = (0.60 * min(mfcc_dist, 2.0)) + (0.25 * min(p_dist, 2.0)) + (0.10 * min(c_dist, 2.0)) + (0.05 * min(z_dist, 2.0))
+                weighted_dist = (0.60 * min(mfcc_dist, 2.0)) + (0.28 * min(p_dist, 2.0)) + (0.08 * min(c_dist, 2.0)) + (0.04 * min(z_dist, 2.0))
             else:
-                weighted_dist = (0.40 * min(p_dist, 2.0)) + (0.35 * min(c_dist, 2.0)) + (0.25 * min(z_dist, 2.0))
+                weighted_dist = (0.45 * min(p_dist, 2.0)) + (0.35 * min(c_dist, 2.0)) + (0.20 * min(z_dist, 2.0))
                 mfcc_sim = max(0.0, 1.0 - weighted_dist)
 
             # 5. Optional physical acoustic liveness check
@@ -425,6 +451,21 @@ class VoiceprintManager:
 
 _voiceprint_mgr: Optional[VoiceprintManager] = None
 _vp_lock = threading.Lock()
+_recent_audio_provider: Optional[Any] = None
+
+
+def set_recent_audio_provider(fn: Any) -> None:
+    global _recent_audio_provider
+    _recent_audio_provider = fn
+
+
+def get_recent_audio() -> bytes:
+    if _recent_audio_provider is not None:
+        try:
+            return _recent_audio_provider() or b""
+        except Exception:
+            pass
+    return b""
 
 
 def get_voiceprint_manager() -> VoiceprintManager:

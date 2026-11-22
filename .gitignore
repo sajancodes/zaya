@@ -26,6 +26,7 @@ server/**/data/
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
+memory/voiceprint_profile.json
 memory/*.db
 
 # ── Python build noise ────────────────────────────────────────────────────────

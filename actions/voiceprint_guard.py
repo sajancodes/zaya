@@ -40,13 +40,23 @@ def voiceprint_guard(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 
     elif action == "enroll":
         audio_b64 = str(parameters.get("audio_b64", "")).strip()
-        if not audio_b64:
-            return ToolResult("failed", "Parameter 'audio_b64' (base64 encoded 16-bit PCM) is required for enrollment.", {})
-
-        try:
-            pcm_bytes = base64.b64decode(audio_b64)
-        except Exception as exc:
-            return ToolResult("failed", f"Failed to decode base64 audio: {exc}", {})
+        pcm_bytes = b""
+        if audio_b64:
+            try:
+                pcm_bytes = base64.b64decode(audio_b64)
+            except Exception as exc:
+                return ToolResult("failed", f"Failed to decode base64 audio: {exc}", {})
+        else:
+            # Verbal enrollment intent: use recent speech audio or record from microphone
+            from core.voice_biometrics import get_recent_audio
+            recent_pcm = get_recent_audio()
+            if recent_pcm and len(recent_pcm) >= 16000:  # >= 0.5s of speech
+                pcm_bytes = recent_pcm
+            else:
+                success, msg = mgr.enroll_from_microphone(duration_sec=4.0)
+                if success:
+                    return ToolResult("success", f"Owner voiceprint calibrated from microphone: {msg}", mgr.status(), side_effect=True)
+                return ToolResult("failed", f"No recent speech captured to enroll: {msg}", {})
 
         sample_rate = int(parameters.get("sample_rate", 16000))
         success, msg = mgr.enroll(pcm_bytes, sample_rate=sample_rate)
