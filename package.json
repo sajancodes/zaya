@@ -1,0 +1,22 @@
+{
+  "name": "zaya",
+  "version": "1.0.0",
+  "description": "Zaya AI Assistant - 24/7 Production Backend",
+  "main": "app.js",
+  "type": "module",
+  "scripts": {
+    "start": "node app.js",
+    "test": "cd server/zaya-node-backend && npm test"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0-rc13",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "overrides": {
+    "protobufjs": "^7.5.5",
+    "body-parser": "1.20.8"
+  }
+}
