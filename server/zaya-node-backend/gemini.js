@@ -35,7 +35,11 @@ const MODEL_LADDER = [
 ];
 
 export async function generateContent({ prompt, timeoutMs = 20000 }) {
-  if (!config.geminiApiKey) {
+  const keysToTry = config.geminiApiKeys && config.geminiApiKeys.length > 0 
+    ? config.geminiApiKeys 
+    : [config.geminiApiKey].filter(Boolean);
+
+  if (keysToTry.length === 0) {
     console.warn('[gemini] GEMINI_API_KEY is not set.');
     return null;
   }
@@ -56,51 +60,53 @@ export async function generateContent({ prompt, timeoutMs = 20000 }) {
     }
   };
 
-  const triedModels = new Set();
-  for (const model of MODEL_LADDER) {
-    if (triedModels.has(model)) continue;
-    triedModels.add(model);
+  for (const currentKey of keysToTry) {
+    const triedModels = new Set();
+    for (const model of MODEL_LADDER) {
+      if (triedModels.has(model)) continue;
+      triedModels.add(model);
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${config.geminiApiKey}`;
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeout);
-
-      if (res.status === 429) {
-        console.warn(`[gemini] Model ${model} rate-limited (429), trying next ladder model...`);
-        continue;
-      }
-
-      if (!res.ok) {
-        const errorText = await res.text();
-        console.warn(`[gemini] Model ${model} returned error ${res.status}: ${errorText}`);
-        continue;
-      }
-
-      const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (!rawText) continue;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
-        const parsed = JSON.parse(rawText.trim());
-        if (parsed && typeof parsed.reply === 'string') {
-          return parsed;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        clearTimeout(timeout);
+
+        if (res.status === 429) {
+          console.warn(`[gemini] Key ${currentKey.slice(0, 8)}... rate-limited on ${model} (429), trying next ladder option...`);
+          continue;
         }
-      } catch (e) {
-        console.warn('[gemini] Failed to parse JSON response:', rawText, e.message);
+
+        if (!res.ok) {
+          const errorText = await res.text();
+          console.warn(`[gemini] Model ${model} returned error ${res.status}: ${errorText}`);
+          continue;
+        }
+
+        const data = await res.json();
+        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!rawText) continue;
+
+        try {
+          const parsed = JSON.parse(rawText.trim());
+          if (parsed && typeof parsed.reply === 'string') {
+            return parsed;
+          }
+        } catch (e) {
+          console.warn('[gemini] Failed to parse JSON response:', rawText, e.message);
+        }
+      } catch (err) {
+        clearTimeout(timeout);
+        console.warn(`[gemini] Error calling model ${model}:`, err.message);
       }
-    } catch (err) {
-      clearTimeout(timeout);
-      console.warn(`[gemini] Error calling model ${model}:`, err.message);
     }
   }
 
