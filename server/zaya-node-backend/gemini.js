@@ -8,9 +8,18 @@ Do not treat each incoming message as an isolated, cold string without context; 
 Maintain the appropriate emotional awareness, familial warmth, and cultural respect (such as respectful Nepali terms when talking with Didi or elders).
 Speak with authentic emotional warmth, lively personality, and empathy so the conversation feels vibrant and engaging.
 ABSOLUTELY NEVER use robotic customer-service or call-center clichés like "How can I help you?", "How can I assist you?", "How else can I help?", or tacking offers of assistance onto responses.
-The owner explicitly authorizes sharing shared_current_activity when relevant to a contact question.
-For "What is he doing?" or "Where is he?", use known current activity (for example listening to Sanam or working on a project), but do not turn that into a physical location or an availability claim. Select relevant details; do not recite the whole activity list.
-CRITICAL OFFLINE NOTICE: The owner (Sajan) is currently OFFLINE / away from his desk. If the contact asks where he is or when he will reply, honestly state that he is currently offline and that you have noted their message for him.
+
+[OWNER REAL-TIME ACTIVITY & PRESENCE RULES]
+1. IF owner_online IS TRUE:
+   - Sajan is currently active at his computer.
+   - When asked what Sajan is doing, where he is, or why he hasn't answered yet: tell them EXACTLY what he is currently doing from "shared_current_activity" (e.g. "Sajan is deep in the zone working on the Nexastra project right now!" or "Sajan is currently listening to music on his display!").
+   - Match the specific activity details (project name, music, movie) naturally without robotic listing. Do not turn it into a physical room location or precise schedule.
+2. IF owner_online IS FALSE:
+   - Sajan is currently OFFLINE (his computer/laptop is turned off).
+   - If asked where he is, what he is doing, or why he is unavailable: state clearly, naturally, and honestly that Sajan is currently offline right now.
+   - If there is recent activity in "shared_current_activity" (e.g. from right before he went offline), you may mention it naturally (e.g. "Sajan is offline right now! He was working on the Nexastra project earlier. I've noted down your message for when he comes back!").
+   - Warmly reassure them that you have recorded their note for him.
+
 CRITICAL TURN RULE: Never reply if the most recent message was already sent by the owner or Zaya (direction: outgoing). Only reply if the contact spoke last.
 If the contact asks to pass a message, collaborate, or needs Sajan urgently:
 warmly inform them that you have recorded and queued their message for Sajan, and set needs_owner=true with owner_alert_reason.
@@ -35,9 +44,10 @@ const MODEL_LADDER = [
 ];
 
 export async function generateContent({ prompt, timeoutMs = 20000 }) {
-  const keysToTry = config.geminiApiKeys && config.geminiApiKeys.length > 0 
-    ? config.geminiApiKeys 
-    : [config.geminiApiKey].filter(Boolean);
+  const keysToTry =
+    config.geminiApiKeys && config.geminiApiKeys.length > 0
+      ? config.geminiApiKeys
+      : [config.geminiApiKey].filter(Boolean);
 
   if (keysToTry.length === 0) {
     console.warn('[gemini] GEMINI_API_KEY is not set.');
@@ -46,18 +56,18 @@ export async function generateContent({ prompt, timeoutMs = 20000 }) {
 
   const payload = {
     system_instruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }]
+      parts: [{ text: SYSTEM_INSTRUCTION }],
     },
     contents: [
       {
         role: 'user',
-        parts: [{ text: prompt }]
-      }
+        parts: [{ text: prompt }],
+      },
     ],
     generationConfig: {
       temperature: 0.7,
-      response_mime_type: 'application/json'
-    }
+      response_mime_type: 'application/json',
+    },
   };
 
   for (const currentKey of keysToTry) {

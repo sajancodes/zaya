@@ -2,6 +2,7 @@ import express from 'express';
 import { config } from './config.js';
 import { store } from './db.js';
 import { initWhatsApp, getStatus, getCurrentQr, sendMessage } from './baileys.js';
+import { handleInstagramVerify, handleInstagramEvent } from './instagram.js';
 
 const app = express();
 app.use(express.json({ limit: '5mb' }));
@@ -156,6 +157,10 @@ router.post('/api/send', requireAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// 9. Meta Instagram Webhook verification & events
+router.get('/webhook/instagram', handleInstagramVerify);
+router.post('/webhook/instagram', handleInstagramEvent);
 
 // Mount router on root and on subpaths (e.g. /zaya) for cPanel Passenger flexibility
 app.use('/', router);
