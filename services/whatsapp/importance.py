@@ -20,13 +20,28 @@ def classify(message, context: list[dict], contact: dict | None = None) -> dict:
                                 'Do not treat an unknown whereabouts question as authorization to find or disclose the owner location. '
                                 'Use meaning across languages, not English keywords. Incomplete context cannot authorize a reply.'), tools=[]),
                             timeout_ms=15000, default=None)
+    txt = (message.text or '').lower()
+    urgent_keywords = ('बोला', 'फोन', 'सम्पर्क', 'urgent', 'emergency', 'call me', 'call sajan', 'ask sajan to call', 'tell sajan', 'let sajan know', 'talk to sajan')
+    is_call_request = any(kw in txt for kw in urgent_keywords)
+
     if not isinstance(result, dict):
-        return {'score': 40, 'category': 'normal', 'reason': 'Importance could not be classified; owner review may be needed.', 'needs_owner': True}
+        base_score = 85 if is_call_request else 40
+        return {
+            'score': base_score,
+            'category': 'urgent' if base_score >= 85 else 'normal',
+            'reason': f'Urgent request to reach Sajan: {message.text[:120]}' if is_call_request else 'Importance could not be classified; owner review may be needed.',
+            'notify_owner': is_call_request,
+            'needs_owner': True,
+        }
     try:
         score = max(0, min(100, int(result.get('score', 40))))
     except (ValueError, TypeError):
         score = 40
+    if is_call_request:
+        score = max(score, 85)
+    notify = result.get('notify_owner') is True or score >= 70 or is_call_request
+    needs = result.get('needs_owner') is True or score >= 70 or is_call_request
     return {'score': score, 'category': 'urgent' if score >= 85 else 'important' if score >= 70 else 'normal',
             'reason': str(result.get('reason', 'Owner review requested.'))[:300],
-            'notify_owner': result.get('notify_owner') is True or score >= 70,
-            'needs_owner': result.get('needs_owner') is True or score >= 70}
+            'notify_owner': notify,
+            'needs_owner': needs}

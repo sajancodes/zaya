@@ -189,6 +189,106 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         self.store.db.execute("UPDATE wa_chats SET mode='auto', ai_active=1 WHERE chat_type='dm' AND mode='manual'")
         self.assertEqual(self.store.chat(chat_id)['mode'], 'auto')
 
+    def test_call_request_creates_relay_alert_and_proactive_manager_finds_it(self):
+        """When someone asks to call Sajan (e.g. साजनलाई बोला), it creates a relay alert that ProactiveManager finds."""
+        from core.proactive_manager import ProactiveManager
+        chat_id = '9779815090003@s.whatsapp.net'
+        msg = Message('m_call_1', chat_id, chat_id, 'साजनलाई बोला', 6000.0, 'incoming', 'native_bridge')
+        self.store.ingest(msg)
+        self.store.identify_contact(chat_id, 'Seeta Sapkota')
+
+        # 1. Classification detects call request
+        with patch('core.gemini.as_json', return_value={'score': 85, 'category': 'urgent', 'reason': 'The sender requested to call Sajan (साजनलाई बोला).', 'notify_owner': True, 'needs_owner': True}):
+            from services.whatsapp.importance import classify
+            importance = classify(msg, [])
+            self.assertTrue(importance['notify_owner'])
+            self.assertGreaterEqual(importance['score'], 85)
+            self.assertEqual(importance['category'], 'urgent')
+
+        # 2. Worker processes message
+        generator = MagicMock(return_value={
+            'reply': 'मैले तपाईंको सन्देश साजनका लागि रेकर्ड गरेर सुरक्षित राखेको छु।',
+            'needs_owner': True,
+            'should_reply': True,
+            'reply_to_id': None,
+            'owner_alert_reason': 'The sender requested to call Sajan (साजनलाई बोला).'
+        })
+        worker = ReplyWorker(self.store, self.adapter, classifier=lambda m, ctx: importance, generator=generator)
+        worker.process(msg)
+        worker.close()
+
+        # 3. Alert is created in store with notify_owner=1
+        alerts = self.store.rows('SELECT * FROM wa_alerts WHERE message_id=?', ('m_call_1',))
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]['notify_owner'], 1)
+        self.assertGreaterEqual(alerts[0]['score'], 85)
+
+        # 4. ProactiveManager finds it as a relay notice
+        pm = ProactiveManager(self.store)
+        relay_item = pm.next_relay()
+        self.assertIsNotNone(relay_item)
+        self.assertEqual(relay_item['kind'], 'relay')
+        self.assertIn('Seeta Sapkota', relay_item['announcement'])
+        self.assertIn('साजनलाई बोला', relay_item['announcement'])
+
+        # 5. Delivery marks it delivered
+        pm.delivered(relay_item)
+        after_alerts = self.store.rows('SELECT * FROM wa_alerts WHERE message_id=?', ('m_call_1',))
+        self.assertIsNotNone(after_alerts[0]['delivered_at'])
+
+    def test_relay_voice_delivery_allowed_while_sleeping(self):
+        """Relay announcements must be allowed to speak even when Zaya is in wake-word sleeping mode."""
+        from main import ZayaLive
+        # Check _notifications_busy logic:
+        # allow_sleep=False returns True (blocked) when sleeping,
+        # but allow_sleep=True returns False (allowed) when sleeping.
+        class FakeApp:
+            _wake_enabled = True
+            _awake = False
+            _owner_request_pending = False
+            _is_speaking = False
+            _tools_active = 0
+            _input_turn_active = False
+            _last_user_speech = 0.0
+            _owner_epoch = 1
+
+            def __init__(self):
+                import asyncio
+                self.audio_in_queue = asyncio.Queue()
+
+        fake = FakeApp()
+        # Bind the real method from ZayaLive
+        fake._notifications_busy = ZayaLive._notifications_busy.__get__(fake, FakeApp)
+        fake._can_announce = ZayaLive._can_announce.__get__(fake, FakeApp)
+
+        # Normal notifications are blocked while sleeping
+        self.assertTrue(fake._notifications_busy(allow_sleep=False))
+        self.assertFalse(fake._can_announce(1, allow_sleep=False))
+
+        # But relay and reminder notices (allow_sleep=True) are permitted!
+        self.assertFalse(fake._notifications_busy(allow_sleep=True))
+        self.assertTrue(fake._can_announce(1, allow_sleep=True))
+
+    def test_store_alert_conflict_updates_notify_owner(self):
+        """Updating an existing alert with higher score or notify_owner must overwrite using ON CONFLICT."""
+        chat_id = '9779800000008@s.whatsapp.net'
+        msg = Message('m_conflict_1', chat_id, chat_id, 'Can you help?', 7000.0, 'incoming', 'native_bridge')
+        self.store.ingest(msg)
+
+        # Initial lower alert: score=40, notify_owner=False
+        self.store.alert(msg, 40, 'normal', 'Initial low score', notify_owner=False)
+        alert = self.store.rows('SELECT * FROM wa_alerts WHERE message_id=?', ('m_conflict_1',))[0]
+        self.assertEqual(alert['score'], 40)
+        self.assertEqual(alert['notify_owner'], 0)
+
+        # Second alert: score=85, notify_owner=True
+        self.store.alert(msg, 85, 'urgent', 'Escalated: contact wants to speak to Sajan', notify_owner=True)
+        alert_upgraded = self.store.rows('SELECT * FROM wa_alerts WHERE message_id=?', ('m_conflict_1',))[0]
+        self.assertEqual(alert_upgraded['score'], 85)
+        self.assertEqual(alert_upgraded['notify_owner'], 1)
+        self.assertEqual(alert_upgraded['category'], 'urgent')
+        self.assertEqual(alert_upgraded['reason'], 'Escalated: contact wants to speak to Sajan')
+
 
 if __name__ == '__main__':
     unittest.main()

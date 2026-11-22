@@ -92,8 +92,11 @@ from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled,    get_input_device,
+    get_wake_word_enabled, save_wake_word_enabled, get_input_device,
+    get_voice_filter_enabled, save_voice_filter_enabled,
+    get_voice_filter_threshold, save_voice_filter_threshold,
 )
+from core.voice_biometrics     import get_voiceprint_manager
 from core                     import gemini as _gemini
 from core.gemini_keys import pool as gemini_keys, KeysCooling, quota_failure, error_text
 from core.plugin_loader        import discover_plugins
@@ -704,6 +707,19 @@ class ZayaLive:
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
 
+        # ── Smart Voice Filtering (Speaker Verification / Voice ID) ──────────
+        self._voice_filter_enabled = get_voice_filter_enabled()
+        self._voice_filter_threshold = get_voice_filter_threshold()
+        self._voiceprint_mgr = get_voiceprint_manager()
+        self._turn_speech_buffer: deque[bytes] = deque(maxlen=24)
+        self._turn_speaker_verified: bool = False
+        self._turn_speaker_rejected: bool = False
+        self._last_speech_time: float = 0.0
+
+        self.ui.voice_filter_get_state = self._voice_filter_state
+        self.ui.on_voice_filter_toggle = self._ui_voice_filter_toggle
+        self.ui.on_voice_enroll        = self._ui_voice_enroll
+
         # Standby mode integration
         def _on_standby_enter(reason: str):
             self.interrupt()
@@ -827,6 +843,45 @@ class ZayaLive:
         # what they are waiting to see.
         return wake_install(logger=lambda m: print(f"[Wake] {m}"),
                             notify=lambda m: self.ui.write_log(f"SYS: {m}"))
+
+    # ── Voice Filter: state machine & UI callbacks ───────────────────────────
+    def _voice_filter_state(self) -> dict:
+        status = self._voiceprint_mgr.status()
+        return {
+            "enabled": self._voice_filter_enabled,
+            "enrolled": status.get("enrolled", False),
+            "samples_count": status.get("samples_count", 0),
+            "owner_name": status.get("owner_name", "Sajan Rai"),
+            "threshold": self._voice_filter_threshold,
+        }
+
+    def _ui_voice_filter_toggle(self, enable: bool) -> str:
+        self._voice_filter_enabled = bool(enable)
+        save_voice_filter_enabled(self._voice_filter_enabled)
+        st = self._voice_filter_state()
+        if self._voice_filter_enabled:
+            if not st["enrolled"]:
+                self.ui.write_log("SYS: Voice Filter active (permissive mode) — enroll your voice so Zaya can learn it.")
+                return "enabled_not_enrolled"
+            self.ui.write_log("SYS: Voice Filter active — listening exclusively for your voice.")
+            return "enabled"
+        else:
+            self.ui.write_log("SYS: Voice Filter disabled — responding to all speakers.")
+            return "disabled"
+
+    def _ui_voice_enroll(self) -> tuple[bool, str]:
+        def progress(_pct, msg):
+            self.ui.write_log(f"SYS: Voice enrollment: {msg}")
+        _mic_name = get_input_device()
+        _mic_dev = audio_devices.resolve(_mic_name, "input")
+        ok, msg = self._voiceprint_mgr.enroll_from_microphone(
+            duration_sec=4.0, sample_rate=SEND_SAMPLE_RATE, progress_callback=progress, device=_mic_dev
+        )
+        if ok:
+            self.ui.write_log(f"SYS: Voice enrollment complete! {msg}")
+        else:
+            self.ui.write_log(f"ERR: Voice enrollment failed: {msg}")
+        return ok, msg
 
     def plugin_say(self, instruction: str) -> None:
         """
@@ -1898,9 +1953,24 @@ class ZayaLive:
             self.ui.write_log(f"ERR: Instagram service unavailable: {error}")
         manager = ProactiveManager(service.store)
         last_voice_error = 0.0
+        notify_event = asyncio.Event()
+        from core.event_bus import bus
+        def _on_notify_signal(event=None):
+            loop = getattr(self, '_loop', None)
+            if loop and loop.is_running():
+                loop.call_soon_threadsafe(notify_event.set)
+            else:
+                notify_event.set()
+
+        unsub_wa = bus.subscribe('whatsapp.alert.created', _on_notify_signal)
+        unsub_rem = bus.subscribe('reminder.created', _on_notify_signal)
         try:
             while True:
-                await asyncio.sleep(2)
+                try:
+                    await asyncio.wait_for(notify_event.wait(), timeout=2.0)
+                    notify_event.clear()
+                except asyncio.TimeoutError:
+                    pass
                 # Timed phone calls must not become laptop reminder speech or
                 # wait for the desktop microphone/announcement quiet period.
                 from core.mobile_calls import get_call_manager
@@ -1908,10 +1978,14 @@ class ZayaLive:
                 if not self.session or self.ui.muted:
                     continue
                 busy = self._notifications_busy()
+                busy_sleep = self._notifications_busy(allow_sleep=True)
                 reminders = get_reminders()
-                item = reminders.next_due() if not self._notifications_busy(allow_sleep=True) else None
+                item = reminders.next_due() if not busy_sleep else None
                 reminder_notice = item is not None
-                if not item:
+                if not item and not busy_sleep:
+                    item = manager.next_relay()
+                relay_notice = item is not None and item.get('kind') == 'relay'
+                if not item and not busy:
                     item = manager.next(busy=busy)
                 coding = False
                 if not item and not busy:
@@ -1924,7 +1998,7 @@ class ZayaLive:
                     sentinel_notice = item is not None
                 if item:
                     try:
-                        delivery_mode = 'reminder' if reminder_notice else ('sentinel' if sentinel_notice else '')
+                        delivery_mode = 'reminder' if reminder_notice else ('relay' if relay_notice or (item and item.get('kind') == 'relay') else ('sentinel' if sentinel_notice else ''))
                         self._notification_interrupted = False
                         q_depth = self.audio_in_queue.qsize() if getattr(self, 'audio_in_queue', None) else 0
                         print(f"[Zaya:Notification] Attempting delivery: item_id='{item.get('id', '')}', mode='{delivery_mode}', queue_depth={q_depth}, timestamp={time.time()}")
@@ -1962,6 +2036,14 @@ class ZayaLive:
                             last_voice_error = time.monotonic()
                         continue  # retain notification until a live session accepts it
         finally:
+            try:
+                unsub_wa()
+            except Exception:
+                pass
+            try:
+                unsub_rem()
+            except Exception:
+                pass
             manager.close()
             service.close()
 
@@ -1981,7 +2063,7 @@ class ZayaLive:
             audio, transcript = await synthesize_notice(text)
         # Owner speech wins if it arrived while synthesis ran. The notice is
         # acknowledged by its queue only after it actually reaches playback.
-        if not self._can_announce(epoch, allow_sleep=mode == 'reminder'):
+        if not self._can_announce(epoch, allow_sleep=mode in {'reminder', 'relay'}):
             return False
         if coding and item.get('id') and not get_jobs().notice_current(item):
             return False
@@ -2193,6 +2275,17 @@ class ZayaLive:
             if confirmed_audio is None:
                 self._voice_mark('blocked', gate='speaking/confirming')
                 return
+
+            # Smart Voice Filter: Only allow the enrolled owner to interrupt Zaya
+            if self._voice_filter_enabled and self._voiceprint_mgr.status().get("enrolled", False):
+                barge_pcm = b"".join(confirmed_audio)
+                res = self._voiceprint_mgr.verify(
+                    barge_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold
+                )
+                if not res.match:
+                    self._voice_mark('blocked', gate='foreign_barge_in')
+                    return
+
             packets = confirmed_audio
             barge_in = True
         else:
@@ -2208,6 +2301,41 @@ class ZayaLive:
             return
         if self._ptt_enabled and not self._ptt_held:
             return
+
+        # Smart Voice Filter: verify speaker identity during conversational listening
+        if self._voice_filter_enabled and self._voiceprint_mgr.status().get("enrolled", False):
+            now = time.monotonic()
+            detector = getattr(self, '_owner_detector', None)
+            is_voiced = (detector is not None and detector.feed(data)) or (level > 0.08)
+
+            if is_voiced:
+                self._last_speech_time = now
+                self._turn_speech_buffer.append(data)
+
+                if self._turn_speaker_rejected:
+                    self._voice_mark('blocked', gate='foreign_speaker')
+                    return
+
+                if not self._turn_speaker_verified:
+                    if len(self._turn_speech_buffer) < 4:
+                        return  # buffer onset frames before deciding
+                    buffered_pcm = b"".join(self._turn_speech_buffer)
+                    res = self._voiceprint_mgr.verify(
+                        buffered_pcm, sample_rate=SEND_SAMPLE_RATE, threshold=self._voice_filter_threshold
+                    )
+                    if not res.match:
+                        self._turn_speaker_rejected = True
+                        self._voice_mark('blocked', gate='foreign_speaker')
+                        self.ui.write_log(f"SYS: Voice Filter: Ignored unrecognized speaker (confidence: {int(res.confidence * 100)}%).")
+                        return
+                    else:
+                        self._turn_speaker_verified = True
+                        packets = list(self._turn_speech_buffer)
+            else:
+                if now - self._last_speech_time > 0.5:
+                    self._turn_speaker_verified = False
+                    self._turn_speaker_rejected = False
+                    self._turn_speech_buffer.clear()
         if barge_in:
             self._reset_barge_gate()
             self.interrupt()

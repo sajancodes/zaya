@@ -18,17 +18,41 @@ class ProactiveManager:
             self.store.db.execute('INSERT OR REPLACE INTO wa_settings VALUES(?,?)',
                                   ('alerts_muted_until', str(self.clock() + max(0, min(seconds, 86400)))))
 
+    def next_relay(self, busy: bool = False) -> dict | None:
+        now = self.clock()
+        if busy or now - self.last_spoken < 5:
+            return None
+        muted = self.store.rows('SELECT value FROM wa_settings WHERE key=?', ('alerts_muted_until',))
+        if muted and float(muted[0]['value']) > now:
+            return None
+        relays = self.store.rows(
+            "SELECT a.alert_id,m.text,c.title,a.score,a.reason FROM wa_alerts a "
+            "JOIN wa_messages m ON m.message_id=a.message_id "
+            "JOIN wa_chats c ON c.chat_id=a.chat_id "
+            "WHERE (a.notify_owner=1 OR a.score>=85) AND a.delivered_at IS NULL AND a.acknowledged_at IS NULL AND c.mode!='paused' "
+            "ORDER BY a.score DESC,a.created_at LIMIT 5"
+        )
+        if relays:
+            count = len(relays)
+            summary = f"Sir, you have {count} urgent WhatsApp message{'s' if count != 1 else ''} requiring your attention."
+            announcements = []
+            for row in relays:
+                ctx = f" - {row['reason']}" if row.get('reason') else ""
+                announcements.append(f"{row['title']} (Urgent request for Sajan{ctx}): {row['text'][:900]}")
+            return {'kind': 'relay', 'ids': [row['alert_id'] for row in relays],
+                    'summary': summary,
+                    'announcement': '\n'.join(announcements)}
+        return None
+
     def next(self, busy: bool = False) -> dict | None:
+        relay = self.next_relay(busy=busy)
+        if relay:
+            return relay
         now = self.clock()
         if busy or now - self.last_spoken < 5:
             return None
         muted = self.store.rows('SELECT value FROM wa_settings WHERE key=?', ('alerts_muted_until',))
         if not muted or float(muted[0]['value']) <= now:
-            relays = self.store.rows("SELECT a.alert_id,m.text,c.title FROM wa_alerts a JOIN wa_messages m ON m.message_id=a.message_id JOIN wa_chats c ON c.chat_id=a.chat_id WHERE a.notify_owner=1 AND a.delivered_at IS NULL AND a.acknowledged_at IS NULL AND c.mode!='paused' ORDER BY a.score DESC,a.created_at LIMIT 5")
-            if relays:
-                return {'kind': 'relay', 'ids': [row['alert_id'] for row in relays],
-                        'summary': f"You have {len(relays)} WhatsApp messages to pass along or urgent updates.",
-                        'announcement': '\n'.join(f"{row['title']} sent a message for Sajan or an urgent update: {row['text'][:900]}" for row in relays)}
             # Global auto is quiet even if the owner manually took over one chat.
             # Only explicit pass-along requests and urgency reach the voice path.
             if self.store.global_mode() == 'auto':

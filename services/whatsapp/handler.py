@@ -291,10 +291,10 @@ class ReplyWorker:
             needs_owner = generated.get('needs_owner') is True or (generated.get('needs_owner') is not False and not reply)
             if needs_owner:
                 alert_reason = str(generated.get('owner_alert_reason') or 'Reply requires owner judgment or unavailable facts.')
-                self.store.alert(message, max(score, 70), 'important', alert_reason)
+                self.store.alert(message, max(score, 70), 'important', alert_reason, notify_owner=True)
                 bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=max(score, 70),
                             title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
-                            category='important', reason=alert_reason, needs_owner=True)
+                            category='important', reason=alert_reason, needs_owner=True, notify_owner=True)
             # Silence is a deliberate conversational outcome, not a failure.
             if generated.get('should_reply') is False or not reply:
                 return True

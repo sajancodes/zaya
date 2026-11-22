@@ -423,9 +423,17 @@ class WhatsAppStore:
             state = self.db.execute('SELECT read_through FROM wa_chats WHERE chat_id=?', (self.canonical_chat(message.chat_id),)).fetchone()
             if state and message.timestamp <= state['read_through']:
                 return False  # The owner read/replied while classification ran.
-            cursor = self.db.execute('INSERT OR IGNORE INTO wa_alerts(alert_id,chat_id,message_id,score,category,reason,created_at,notify_owner) VALUES(?,?,?,?,?,?,?,?)',
-                                     ('alert-' + message.message_id, message.chat_id, message.message_id, score, category, reason, time.time(), int(notify_owner)))
-            return cursor.rowcount == 1
+            alert_id = 'alert-' + message.message_id
+            cursor = self.db.execute('''
+                INSERT INTO wa_alerts(alert_id, chat_id, message_id, score, category, reason, created_at, notify_owner)
+                VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(alert_id) DO UPDATE SET
+                    score = MAX(wa_alerts.score, excluded.score),
+                    category = CASE WHEN excluded.score >= wa_alerts.score THEN excluded.category ELSE wa_alerts.category END,
+                    reason = CASE WHEN excluded.notify_owner > wa_alerts.notify_owner THEN excluded.reason ELSE wa_alerts.reason END,
+                    notify_owner = MAX(wa_alerts.notify_owner, excluded.notify_owner)
+            ''', (alert_id, message.chat_id, message.message_id, score, category, reason, time.time(), int(notify_owner)))
+            return cursor.rowcount > 0
 
     def reserve_send(self, request_id: str, chat_id: str, text: str) -> bool:
         with self.lock, self.db:
