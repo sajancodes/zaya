@@ -1203,7 +1203,7 @@ def _log(player, text: str):
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "browser_control",
-    "description": "Controls browsers. Opens and navigates the user's real installed browser with their regular logged-in profile and existing sign-ins (default mode: native). Supports actions: go_to (or open), search, new_tab, close_tab, switch, list_browsers, close. Zaya never launches sandboxed or separate blank browser profiles. For interacting with pages where the user is already logged in (such as Instagram DMs, Facebook, Twitter, WhatsApp Web), navigate using browser_control and use computer_control (clicks, typing, screen perception, monitor mode) directly on the active browser window. When navigating or opening pages, do not verbally announce completion; remain silent.",
+    "description": "Controls browsers. Opens and navigates the user's real installed browser with their regular logged-in profile and existing sign-ins (default mode: native). Supports actions: go_to (or open), search, new_tab, close_tab, switch, list_browsers, close. Zaya never launches sandboxed or separate blank browser profiles. For interacting with pages where the user is already logged in (such as Instagram DMs, Facebook, Twitter, WhatsApp Web), navigate using browser_control and use computer_control (clicks, typing, screen perception, monitor mode) directly on the active browser window.",
     "parameters": {
         "type": "OBJECT",
         "properties": {

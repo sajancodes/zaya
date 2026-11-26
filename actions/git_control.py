@@ -27,8 +27,7 @@ TOOL = {
     'description': (
         'Execute full Git commands and GitHub actions. Initialize repositories, create public or private GitHub repos '
         'using gh CLI, clone, inspect status and diffs, stage files safely, commit, push, pull, switch branches, '
-        'manage remotes, stash, tag, merge, rebase, open on GitHub, and run arbitrary git or gh commands. '
-        'Always speak a concise status report upon completing Git actions (pull, push, commit, merge, checkout) so the owner knows the outcome.'
+        'manage remotes, stash, tag, merge, rebase, open on GitHub, and run arbitrary git or gh commands.'
     ),
     'parameters': {
         'type': 'OBJECT',

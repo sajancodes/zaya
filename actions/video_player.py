@@ -343,7 +343,9 @@ TOOL = {
         "sound on', 'sesi aç', 'mute it'. Accepts a local file path, a direct "
         "video URL, a YouTube link, or a description to search YouTube for. "
         "Video always starts UNMUTED. Do not automatically mute media or the microphone. "
-        "When opening media playback on the browser or display, remain silent and do not speak over the music or announce playback completion."
+        "This returns the moment it is asked, before the picture appears: when "
+        "it answers 'status=opening', say in one short sentence that you are "
+        "putting it on the display, and do not wait or call it again."
     ),
     "parameters": {
         "type": "OBJECT",
