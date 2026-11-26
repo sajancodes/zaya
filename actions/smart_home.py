@@ -139,13 +139,43 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             return ToolResult("failed", f"Tuya Cloud control failed: {exc}", {"code": exc.code})
 
         display_name = res.get("name") or res["entity_id"]
-        summary = f"Device '{display_name}' ({res['entity_id']}) is now {res['state'].upper()}."
+        ch_label = res.get("channel_label")
+        ch_num = res.get("channel")
+        if ch_label and ch_num is not None:
+            target_desc = f"{display_name} ({ch_label}, channel {ch_num})"
+        elif ch_num is not None:
+            target_desc = f"{display_name} (channel {ch_num})"
+        else:
+            target_desc = f"{display_name} ({res['entity_id']})"
+        summary = f"{target_desc} is now {res['state'].upper()}."
         evidence = [{
             "source": "tuya_cloud" if res.get("tuya_dispatched") else "smart_home",
             "entity_id": res["entity_id"],
             "state": res["state"],
+            "channel": ch_num,
+            "channel_label": ch_label,
         }]
         return ToolResult("success", summary, res, evidence=evidence, side_effect=True)
+
+    elif action == "set_aliases":
+        entity_id = str(parameters.get("entity_id", "")).strip()
+        aliases = parameters.get("channel_aliases") or parameters.get("attributes") or {}
+        if not entity_id or not isinstance(aliases, dict) or not aliases:
+            return ToolResult(
+                "failed",
+                "Parameters 'entity_id' and 'channel_aliases' (e.g. {'1': 'lights', '2': 'fan'}) are required.",
+                {},
+            )
+        try:
+            dev = bridge.set_channel_aliases(entity_id, aliases)
+        except KeyError as exc:
+            return ToolResult("failed", str(exc), {})
+        return ToolResult(
+            "success",
+            f"Updated channel aliases for '{dev.name}' ({dev.entity_id}).",
+            asdict(dev),
+            side_effect=True,
+        )
 
     elif action == "register":
         entity_id = str(parameters.get("entity_id", "")).strip()
@@ -203,6 +233,7 @@ TOOL = {
                     "toggle",
                     "set",
                     "register",
+                    "set_aliases",
                     "configure_tuya",
                 ],
                 "description": (
@@ -242,6 +273,10 @@ TOOL = {
             "attributes": {
                 "type": "OBJECT",
                 "description": "Additional device attributes or state payload.",
+            },
+            "channel_aliases": {
+                "type": "OBJECT",
+                "description": "Map of channel numbers to appliance names (e.g. {'1': 'lights', '2': 'fan'}).",
             },
             "client_id": {
                 "type": "STRING",

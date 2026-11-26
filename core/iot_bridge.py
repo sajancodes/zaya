@@ -119,6 +119,65 @@ class IoTBridge:
             self._save_devices()
             return dev
 
+    @staticmethod
+    def _alias_matches(query: str, alias: str) -> bool:
+        """Flexible match between a user query (e.g. 'light', 'wifi') and a channel alias (e.g. 'lights', 'wifi/internet')."""
+        q = query.strip().lower()
+        a = alias.strip().lower()
+        if not q or not a or a in {"nothing", "none", "empty", "unused"}:
+            return False
+        if q == a:
+            return True
+        tokens = [t.strip() for t in re.split(r"[/,]+", a) if t.strip()]
+        for tok in tokens:
+            if q == tok or q.rstrip("s") == tok.rstrip("s"):
+                return True
+        return q in tokens
+
+    def resolve_target(
+        self,
+        target: str,
+        channel: Optional[int] = None,
+    ) -> tuple[Optional[SmartDevice], Optional[int]]:
+        """Resolve an identifier (entity_id, Tuya ID, name, or channel alias) to (device, channel)."""
+        dev = self.get_device(target)
+        if dev is not None:
+            return dev, channel
+
+        clean = target.strip().lower()
+        with self._lock:
+            for d in self._devices.values():
+                aliases = d.attributes.get("channel_aliases") or {}
+                if isinstance(aliases, dict):
+                    for ch_key, alias_val in aliases.items():
+                        if self._alias_matches(clean, str(alias_val)):
+                            try:
+                                resolved_ch = channel if channel is not None else int(ch_key)
+                            except (TypeError, ValueError):
+                                resolved_ch = channel
+                            return d, resolved_ch
+        return None, channel
+
+    def set_channel_aliases(
+        self,
+        entity_id: str,
+        aliases: dict[Any, str],
+    ) -> SmartDevice:
+        """Persist human-friendly channel labels (e.g. {1: 'lights', 2: 'fan'}) on a device."""
+        dev = self.get_device(entity_id)
+        if not dev:
+            raise KeyError(f"Unknown smart device '{entity_id}'.")
+        with self._lock:
+            existing = dict(dev.attributes.get("channel_aliases") or {})
+            for ch_key, label in aliases.items():
+                clean_label = str(label).strip()
+                if clean_label:
+                    existing[str(ch_key).strip()] = clean_label
+            dev.attributes["channel_aliases"] = existing
+            dev.updated_at = time.time()
+            self._save_devices()
+            return dev
+
     def get_device(self, entity_id: str) -> Optional[SmartDevice]:
         clean = entity_id.strip().lower()
         with self._lock:
@@ -286,23 +345,42 @@ class IoTBridge:
         attributes: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Dispatch control command to Tuya Cloud, Home Assistant, or simulated local state."""
-        clean_id = entity_id.strip().lower()
-        dev = self.get_device(clean_id)
+        attrs = dict(attributes or {})
+        raw_channel = attrs.get("channel")
+        explicit_channel = int(raw_channel) if raw_channel is not None else None
+
+        dev, resolved_channel = self.resolve_target(entity_id, channel=explicit_channel)
         if not dev:
             # Auto-register device if unknown
+            clean_id = entity_id.strip().lower()
             dev = self.register_device(clean_id)
         else:
             clean_id = dev.entity_id
 
-        attrs = dict(attributes or {})
-        new_state = dev.state
+        if resolved_channel is not None:
+            attrs["channel"] = resolved_channel
 
+        channel_label = ""
+        if resolved_channel is not None:
+            aliases = dev.attributes.get("channel_aliases") or {}
+            if isinstance(aliases, dict):
+                channel_label = str(aliases.get(str(resolved_channel)) or "").strip()
+
+        new_state = dev.state
         if action == "turn_on":
             new_state = "on"
         elif action == "turn_off":
             new_state = "off"
         elif action == "toggle":
-            new_state = "off" if dev.state == "on" else "on"
+            if resolved_channel is not None:
+                dps = dev.attributes.get("tuya_dps") or {}
+                dp_key = f"switch_{resolved_channel}"
+                if dp_key in dps and isinstance(dps[dp_key], bool):
+                    new_state = "off" if dps[dp_key] else "on"
+                else:
+                    new_state = "off" if dev.state == "on" else "on"
+            else:
+                new_state = "off" if dev.state == "on" else "on"
         elif action == "set_state":
             if "state" in attrs:
                 new_state = str(attrs.pop("state"))
@@ -319,6 +397,8 @@ class IoTBridge:
 
         # Update local device state representation
         with self._lock:
+            if resolved_channel is not None and isinstance(dev.attributes.get("tuya_dps"), dict):
+                dev.attributes["tuya_dps"][f"switch_{resolved_channel}"] = (new_state == "on")
             dev.state = new_state
             dev.attributes.update(attrs)
             dev.updated_at = time.time()
@@ -329,6 +409,8 @@ class IoTBridge:
             "name": dev.name,
             "action": action,
             "state": dev.state,
+            "channel": resolved_channel,
+            "channel_label": channel_label,
             "attributes": dev.attributes,
             "tuya_dispatched": tuya_success,
             "ha_dispatched": ha_success,

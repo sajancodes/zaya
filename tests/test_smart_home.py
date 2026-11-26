@@ -265,3 +265,62 @@ def test_tool_router_routes_lights_to_smart_home():
     result = router.route("turn on my bedroom smart light switch", decls)
     names = [d["name"] for d in result.declarations]
     assert "smart_home" in names
+
+
+def test_channel_aliases_resolution_and_action(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        storage_path = Path(td) / "iot_devices.json"
+        client = TuyaCloudClient(config=TuyaConfig(client_id="cid", client_secret="sec", region="eu"))
+        sent_commands = []
+        monkeypatch.setattr(client, "list_devices", lambda: [
+            {
+                "id": "bff_4ch",
+                "name": "Wi-Fi 4CH Switch",
+                "category": "kg",
+                "online": True,
+                "status": [
+                    {"code": "switch_1", "value": False},
+                    {"code": "switch_2", "value": False},
+                    {"code": "switch_3", "value": False},
+                    {"code": "switch_4", "value": True},
+                ],
+            }
+        ])
+        monkeypatch.setattr(
+            client,
+            "send_commands",
+            lambda dev_id, cmds: sent_commands.append((dev_id, cmds)) or True,
+        )
+
+        bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
+        bridge.sync_tuya_devices()
+        monkeypatch.setattr("actions.smart_home.get_iot_bridge", lambda: bridge)
+
+        alias_res = smart_home({
+            "action": "set_aliases",
+            "entity_id": "switch.wi_fi_4ch_switch",
+            "channel_aliases": {
+                "1": "lights",
+                "2": "fan",
+                "3": "nothing",
+                "4": "wifi/internet",
+            },
+        })
+        assert alias_res.status == "success"
+
+        # Control by appliance name ("fan" -> switch_2, "wifi" -> switch_4, "lights" -> switch_1)
+        fan_res = smart_home({"action": "turn_on", "entity_id": "fan"})
+        assert fan_res.status == "success"
+        assert fan_res.data["channel"] == 2
+        assert fan_res.data["channel_label"] == "fan"
+        assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_2", "value": True}])
+
+        wifi_res = smart_home({"action": "turn_off", "entity_id": "wifi"})
+        assert wifi_res.status == "success"
+        assert wifi_res.data["channel"] == 4
+        assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_4", "value": False}])
+
+        light_res = smart_home({"action": "turn_on", "entity_id": "light"})
+        assert light_res.status == "success"
+        assert light_res.data["channel"] == 1
+        assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
