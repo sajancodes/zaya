@@ -294,7 +294,7 @@ class TuyaCloudClient:
     def list_devices(self) -> list[dict[str, Any]]:
         """List devices linked to the Tuya Cloud project / Smart Life account."""
         self.get_token()
-        uid = self.config.uid or self._token_uid
+        uid = self.config.uid
         if uid:
             result = self._request("GET", f"/v1.0/users/{uid}/devices")
             if isinstance(result, list):
@@ -303,7 +303,7 @@ class TuyaCloudClient:
                 return result["list"]
             return []
 
-        # Fallback for Cloud projects without explicit UID
+        # Default: Cloud Thing Device list (works without explicit App UID)
         result = self._request("GET", "/v2.0/cloud/thing/device", params={"page_size": 20})
         if isinstance(result, list):
             return result
