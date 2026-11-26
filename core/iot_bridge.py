@@ -1,26 +1,37 @@
 """Smart Home IoT Automation Bridge for Zaya.
 Created and developed by Sajan Rai.
 
-Provides unified device control across Home Assistant, MQTT, and local smart devices
-(lights, switches, climate, media players, sensors) with simulated fallback support.
+Provides unified device control across Tuya Cloud (Smart Life), Home Assistant,
+MQTT, and local smart devices (lights, switches, climate, media players, sensors)
+with simulated fallback support.
 """
 from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 import urllib.request
 import urllib.error
 
 from core.runtime_paths import mutable_path
+from core.tuya_cloud import TuyaCloudClient, get_tuya_client
 
 logger = logging.getLogger(__name__)
 
 _DEVICES_PATH = mutable_path(Path(__file__).resolve().parent.parent / "memory" / "iot_devices.json")
+
+_TUYA_LIGHT_CATEGORIES = {"dj", "dd", "fwd", "dc", "xdd", "fsd", "tgq", "tgkg"}
+_TUYA_SWITCH_DP_PRIORITY = ("switch_led", "switch_1", "switch", "switch_usb1")
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug or "device"
 
 
 @dataclass
@@ -41,13 +52,21 @@ class IoTBridge:
         ha_url: Optional[str] = None,
         ha_token: Optional[str] = None,
         storage_path: Optional[Path] = None,
+        tuya_client: Optional[TuyaCloudClient] = None,
     ) -> None:
         self.ha_url = (ha_url or "").rstrip("/")
         self.ha_token = ha_token or ""
         self.storage_path = storage_path or _DEVICES_PATH
+        self._tuya_client = tuya_client
         self._lock = threading.RLock()
         self._devices: dict[str, SmartDevice] = {}
         self._load_devices()
+
+    @property
+    def tuya_client(self) -> TuyaCloudClient:
+        if self._tuya_client is None:
+            self._tuya_client = get_tuya_client()
+        return self._tuya_client
 
     def _load_devices(self) -> None:
         with self._lock:
@@ -101,8 +120,22 @@ class IoTBridge:
             return dev
 
     def get_device(self, entity_id: str) -> Optional[SmartDevice]:
+        clean = entity_id.strip().lower()
         with self._lock:
-            return self._devices.get(entity_id.strip().lower())
+            if clean in self._devices:
+                return self._devices[clean]
+            for dev in self._devices.values():
+                tuya_id = str(dev.attributes.get("tuya_device_id", "")).strip().lower()
+                if tuya_id and tuya_id == clean:
+                    return dev
+            for dev in self._devices.values():
+                if dev.name.strip().lower() == clean:
+                    return dev
+            # Unambiguous partial name match (e.g. "bedroom" -> "Bedroom Light")
+            matches = [d for d in self._devices.values() if clean in d.name.strip().lower()]
+            if len(matches) == 1:
+                return matches[0]
+            return None
 
     def list_devices(self, domain: Optional[str] = None) -> List[SmartDevice]:
         with self._lock:
@@ -111,20 +144,157 @@ class IoTBridge:
                 return [d for d in self._devices.values() if d.domain == clean_dom]
             return list(self._devices.values())
 
+    @staticmethod
+    def _extract_tuya_dps(status_list: Any) -> tuple[dict[str, Any], str, str]:
+        """Parse Tuya status list into (dp_map, primary_switch_code, state_str)."""
+        dp_map: dict[str, Any] = {}
+        if isinstance(status_list, list):
+            for item in status_list:
+                if isinstance(item, dict) and "code" in item:
+                    dp_map[str(item["code"])] = item.get("value")
+
+        primary_dp = ""
+        for candidate in _TUYA_SWITCH_DP_PRIORITY:
+            if candidate in dp_map:
+                primary_dp = candidate
+                break
+        if not primary_dp:
+            for code, val in dp_map.items():
+                if code.startswith("switch") and isinstance(val, bool):
+                    primary_dp = code
+                    break
+        if not primary_dp:
+            primary_dp = "switch_1"
+
+        raw_val = dp_map.get(primary_dp)
+        state = "on" if raw_val is True else "off"
+        return dp_map, primary_dp, state
+
+    def sync_tuya_devices(self) -> List[SmartDevice]:
+        """Discover and sync Smart Life / Tuya devices from Tuya Cloud."""
+        raw_devices = self.tuya_client.list_devices()
+        synced: list[SmartDevice] = []
+        with self._lock:
+            for raw in raw_devices:
+                if not isinstance(raw, dict):
+                    continue
+                tuya_id = str(raw.get("id") or "").strip()
+                if not tuya_id:
+                    continue
+                name = str(raw.get("customName") or raw.get("name") or tuya_id).strip()
+                category = str(raw.get("category") or "").strip().lower()
+                domain = "light" if category in _TUYA_LIGHT_CATEGORIES else "switch"
+                online = bool(raw.get("online", raw.get("isOnline", True)))
+
+                status_list = raw.get("status")
+                if not isinstance(status_list, list):
+                    try:
+                        status_list = self.tuya_client.get_device_status(tuya_id)
+                    except Exception as exc:
+                        logger.debug("Could not fetch status for Tuya device %s: %s", tuya_id, exc)
+                        status_list = []
+
+                dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
+
+                # Reuse existing entity_id if already synced by tuya_device_id
+                existing = self.get_device(tuya_id)
+                if existing is not None:
+                    entity_id = existing.entity_id
+                else:
+                    base_id = f"{domain}.{_slugify(name)}"
+                    entity_id = base_id
+                    if entity_id in self._devices and self._devices[entity_id].attributes.get("tuya_device_id") != tuya_id:
+                        entity_id = f"{base_id}_{tuya_id[-4:].lower()}"
+
+                attrs = {
+                    "provider": "tuya",
+                    "tuya_device_id": tuya_id,
+                    "tuya_category": category,
+                    "tuya_dp_code": primary_dp,
+                    "tuya_dps": dp_map,
+                    "online": online,
+                }
+                dev = SmartDevice(
+                    entity_id=entity_id,
+                    name=name,
+                    domain=domain,
+                    state=state,
+                    attributes=attrs,
+                    updated_at=time.time(),
+                )
+                self._devices[entity_id] = dev
+                synced.append(dev)
+
+            self._save_devices()
+        return synced
+
+    def refresh_device_status(self, entity_id: str) -> dict[str, Any]:
+        """Refresh live state from Tuya Cloud for a Tuya device (or return local state)."""
+        dev = self.get_device(entity_id)
+        if not dev:
+            raise KeyError(f"Unknown smart device '{entity_id}'.")
+
+        tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+        if tuya_id and self.tuya_client.is_configured:
+            status_list = self.tuya_client.get_device_status(tuya_id)
+            dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
+            with self._lock:
+                dev.state = state
+                dev.attributes["tuya_dp_code"] = primary_dp
+                dev.attributes["tuya_dps"] = dp_map
+                dev.updated_at = time.time()
+                self._save_devices()
+
+        return asdict(dev)
+
+    def _dispatch_tuya_control(
+        self,
+        dev: SmartDevice,
+        new_state: str,
+        attrs: dict[str, Any],
+    ) -> bool:
+        """Send control commands to Tuya Cloud for a Tuya-backed device."""
+        tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+        if not tuya_id or not self.tuya_client.is_configured:
+            return False
+
+        dp_code = str(attrs.pop("dp_code", "") or "").strip()
+        channel = attrs.pop("channel", None)
+        if not dp_code and channel is not None:
+            dp_code = f"switch_{int(channel)}"
+        if not dp_code:
+            dp_code = str(dev.attributes.get("tuya_dp_code") or "switch_1")
+
+        commands: list[dict[str, Any]] = [
+            {"code": dp_code, "value": new_state == "on"}
+        ]
+
+        if "brightness" in attrs and attrs["brightness"] is not None:
+            pct = max(0, min(100, int(attrs["brightness"])))
+            tuya_dps = dev.attributes.get("tuya_dps") or {}
+            if "bright_value_v2" in tuya_dps:
+                commands.append({"code": "bright_value_v2", "value": max(10, min(1000, pct * 10))})
+            elif "bright_value" in tuya_dps:
+                commands.append({"code": "bright_value", "value": max(25, min(255, int(pct * 2.55)))})
+
+        return self.tuya_client.send_commands(tuya_id, commands)
+
     def control_device(
         self,
         entity_id: str,
         action: str,  # turn_on, turn_off, toggle, set_state
         attributes: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        """Dispatch control command to Home Assistant or simulated local state."""
+        """Dispatch control command to Tuya Cloud, Home Assistant, or simulated local state."""
         clean_id = entity_id.strip().lower()
         dev = self.get_device(clean_id)
         if not dev:
             # Auto-register device if unknown
             dev = self.register_device(clean_id)
+        else:
+            clean_id = dev.entity_id
 
-        attrs = attributes or {}
+        attrs = dict(attributes or {})
         new_state = dev.state
 
         if action == "turn_on":
@@ -136,6 +306,11 @@ class IoTBridge:
         elif action == "set_state":
             if "state" in attrs:
                 new_state = str(attrs.pop("state"))
+
+        # Dispatch to Tuya Cloud if device is Tuya-backed
+        tuya_success = False
+        if dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured:
+            tuya_success = self._dispatch_tuya_control(dev, new_state, attrs)
 
         # If Home Assistant API is configured, forward REST call
         ha_success = False
@@ -151,9 +326,11 @@ class IoTBridge:
 
         return {
             "entity_id": clean_id,
+            "name": dev.name,
             "action": action,
             "state": dev.state,
             "attributes": dev.attributes,
+            "tuya_dispatched": tuya_success,
             "ha_dispatched": ha_success,
             "updated_at": dev.updated_at,
         }

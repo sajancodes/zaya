@@ -91,7 +91,7 @@ _CATEGORY_WORDS: dict[str, set[str]] = {
     "clipboard": {"clipboard", "paste", "copy", "copied", "snippet", "vault"},
     "mission": {"mission", "plan", "steps", "background", "supervise", "multi", "task"},
     "whatsapp": {"whatsapp", "auto", "reply", "monitor", "contact", "unseen", "seen", "unreplied", "unread", "simulate", "simulation", "didi", "dada", "mote", "profile", "call", "voice", "video"},
-    "home": {"lights", "light", "tuya", "smart", "home", "mqtt", "printer"},
+    "home": {"lights", "light", "tuya", "smart", "home", "mqtt", "printer", "switch", "switches", "smartlife", "bulb", "lamp", "plug", "outlet", "dimmer"},
     "focus": {"focus", "disturb", "dnd", "quiet", "pomodoro", "notification", "notifications"},
     "power": {"battery", "power", "charger", "charging", "cycles", "health", "mwh", "wear", "drain", "energy"},
     "env": {"env", "environment", "path", "variable", "variables", "toolchain", "sdk", "compiler"},
@@ -180,7 +180,7 @@ _CATEGORY_TOOLS: dict[str, set[str]] = {
     "network": {"network_diagnostics", "system_diagnostics", "port_tunnel", "port_sentinel", "wifi_sentinel", "firewall_sentinel", "dns_sentinel", "adapter_sentinel", "hosts_sentinel"},
     "mission": {"mission_control"},
     "whatsapp": {"whatsapp"},
-    "home": {"home_assistant", "printer_control"},
+    "home": {"smart_home", "home_assistant", "printer_control"},
 }
 
 

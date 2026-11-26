@@ -2,7 +2,7 @@
 Created and developed by Sajan Rai.
 
 Controls smart home lights, switches, climate control, and appliances across
-Home Assistant, MQTT, and local smart devices.
+Tuya Cloud (Smart Life), Home Assistant, MQTT, and local smart devices.
 """
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from typing import Any
 from core.execution_policy import require_owner
 from core.iot_bridge import get_iot_bridge
 from core.tool_result import ToolResult
+from core.tuya_cloud import TuyaAPIError, save_tuya_config
 
 
 def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
-    """Execute smart home device control or discovery."""
+    """Execute smart home device control, Tuya Cloud sync, or discovery."""
     require_owner()
     action = str(parameters.get("action", "list")).lower().strip()
     bridge = get_iot_bridge()
@@ -30,21 +31,120 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             {"devices": [asdict(d) for d in devices]},
         )
 
+    elif action in {"sync", "discover"}:
+        if not bridge.tuya_client.is_configured:
+            return ToolResult(
+                "failed",
+                "Tuya Cloud is not configured yet. Provide client_id, client_secret, and region via 'configure_tuya' or config/api_keys.json.",
+                {"tuya_configured": False},
+            )
+        try:
+            devices = bridge.sync_tuya_devices()
+        except TuyaAPIError as exc:
+            return ToolResult("failed", f"Tuya Cloud sync failed: {exc}", {"code": exc.code})
+        return ToolResult(
+            "success",
+            f"Synced {len(devices)} device(s) from Tuya Cloud.",
+            {"devices": [asdict(d) for d in devices], "count": len(devices)},
+            evidence=[{"source": "tuya_cloud", "synced_count": len(devices)}],
+            side_effect=True,
+        )
+
+    elif action == "status":
+        entity_id = str(parameters.get("entity_id", "")).strip()
+        if not entity_id:
+            devices = bridge.list_devices(domain=parameters.get("domain"))
+            return ToolResult(
+                "success",
+                f"Found {len(devices)} smart device(s).",
+                {"devices": [asdict(d) for d in devices]},
+            )
+        try:
+            dev_data = bridge.refresh_device_status(entity_id)
+        except KeyError as exc:
+            return ToolResult("failed", str(exc), {})
+        except TuyaAPIError as exc:
+            return ToolResult("failed", f"Failed to fetch Tuya status: {exc}", {"code": exc.code})
+        return ToolResult(
+            "success",
+            f"Device '{dev_data['name']}' ({dev_data['entity_id']}) is {str(dev_data['state']).upper()}.",
+            dev_data,
+        )
+
+    elif action == "configure_tuya":
+        client_id = str(parameters.get("client_id", "")).strip()
+        client_secret = str(parameters.get("client_secret", "")).strip()
+        region = str(parameters.get("region", "in")).strip().lower() or "in"
+        uid = str(parameters.get("uid", "")).strip()
+        base_url = str(parameters.get("base_url", "")).strip()
+
+        if not client_id or not client_secret:
+            return ToolResult(
+                "failed",
+                "Parameters 'client_id' and 'client_secret' are required to configure Tuya Cloud.",
+                {},
+            )
+
+        cfg = save_tuya_config(
+            client_id=client_id,
+            client_secret=client_secret,
+            region=region,
+            uid=uid,
+            base_url=base_url,
+        )
+        bridge.tuya_client.reload_config(cfg)
+
+        synced_devices: list[dict[str, Any]] = []
+        sync_error: str | None = None
+        if parameters.get("sync", True):
+            try:
+                synced_devices = [asdict(d) for d in bridge.sync_tuya_devices()]
+            except TuyaAPIError as exc:
+                sync_error = str(exc)
+
+        summary = f"Saved Tuya Cloud configuration for region '{cfg.region}'."
+        if synced_devices:
+            summary += f" Synced {len(synced_devices)} device(s)."
+        elif sync_error:
+            summary += f" Initial sync failed: {sync_error}"
+
+        return ToolResult(
+            "success",
+            summary,
+            {
+                "region": cfg.region,
+                "base_url": cfg.resolved_base_url,
+                "uid": cfg.uid,
+                "synced_count": len(synced_devices),
+                "devices": synced_devices,
+                "sync_error": sync_error,
+            },
+            side_effect=True,
+        )
+
     elif action in {"turn_on", "turn_off", "toggle", "set"}:
         entity_id = str(parameters.get("entity_id", "")).strip()
         if not entity_id:
             return ToolResult("failed", "Parameter 'entity_id' is required for device control.", {})
 
-        attrs = parameters.get("attributes") or {}
-        if "brightness" in parameters:
-            attrs["brightness"] = parameters["brightness"]
-        if "temperature" in parameters:
-            attrs["temperature"] = parameters["temperature"]
+        attrs = dict(parameters.get("attributes") or {})
+        for key in ("brightness", "temperature", "channel", "dp_code"):
+            if key in parameters and parameters[key] is not None:
+                attrs[key] = parameters[key]
 
         service_act = "set_state" if action == "set" else action
-        res = bridge.control_device(entity_id, action=service_act, attributes=attrs)
-        summary = f"Device '{entity_id}' is now {res['state'].upper()}."
-        evidence = [{"source": "smart_home", "entity_id": entity_id, "state": res["state"]}]
+        try:
+            res = bridge.control_device(entity_id, action=service_act, attributes=attrs)
+        except TuyaAPIError as exc:
+            return ToolResult("failed", f"Tuya Cloud control failed: {exc}", {"code": exc.code})
+
+        display_name = res.get("name") or res["entity_id"]
+        summary = f"Device '{display_name}' ({res['entity_id']}) is now {res['state'].upper()}."
+        evidence = [{
+            "source": "tuya_cloud" if res.get("tuya_dispatched") else "smart_home",
+            "entity_id": res["entity_id"],
+            "state": res["state"],
+        }]
         return ToolResult("success", summary, res, evidence=evidence, side_effect=True)
 
     elif action == "register":
@@ -71,26 +171,49 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             side_effect=True,
         )
 
-    return ToolResult("failed", f"Unknown action '{action}'. Valid actions are 'list', 'turn_on', 'turn_off', 'toggle', 'set', 'register'.", {})
+    return ToolResult(
+        "failed",
+        (
+            f"Unknown action '{action}'. Valid actions are 'list', 'sync', 'status', "
+            "'turn_on', 'turn_off', 'toggle', 'set', 'register', 'configure_tuya'."
+        ),
+        {},
+    )
 
 
 TOOL = {
     "name": "smart_home",
     "description": (
-        "Control smart home lights, switches, climate, and appliances via Home Assistant, MQTT, "
-        "and local smart devices. Supports listing devices, turning on/off, toggling, and setting attributes."
+        "Control smart home lights, smart switches, plugs, climate, and appliances via Tuya Cloud "
+        "(Smart Life), Home Assistant, MQTT, and local smart devices. Supports syncing devices from "
+        "Tuya Cloud, checking live status, turning on/off, toggling, and setting attributes."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "enum": ["list", "turn_on", "turn_off", "toggle", "set", "register"],
-                "description": "Smart home action to execute: 'list' (default), 'turn_on', 'turn_off', 'toggle', 'set', 'register'.",
+                "enum": [
+                    "list",
+                    "sync",
+                    "discover",
+                    "status",
+                    "turn_on",
+                    "turn_off",
+                    "toggle",
+                    "set",
+                    "register",
+                    "configure_tuya",
+                ],
+                "description": (
+                    "Smart home action: 'list' (default), 'sync'/'discover' (pull Smart Life devices "
+                    "from Tuya Cloud), 'status', 'turn_on', 'turn_off', 'toggle', 'set', 'register', "
+                    "or 'configure_tuya'."
+                ),
             },
             "entity_id": {
                 "type": "STRING",
-                "description": "Device identifier (e.g., 'light.desk_lamp', 'switch.fan', 'climate.living_room').",
+                "description": "Device identifier, friendly name (e.g. 'Bedroom Light'), or Tuya device ID.",
             },
             "domain": {
                 "type": "STRING",
@@ -100,9 +223,17 @@ TOOL = {
                 "type": "STRING",
                 "description": "Human-readable device name for registration.",
             },
+            "channel": {
+                "type": "INTEGER",
+                "description": "Switch gang/channel number (e.g. 1, 2, 3) for multi-gang smart switches.",
+            },
+            "dp_code": {
+                "type": "STRING",
+                "description": "Explicit Tuya Data Point code (e.g. 'switch_1', 'switch_led').",
+            },
             "brightness": {
                 "type": "INTEGER",
-                "description": "Brightness percentage (0-100) or value (0-255) for lights.",
+                "description": "Brightness percentage (0-100) for dimmable lights.",
             },
             "temperature": {
                 "type": "NUMBER",
@@ -111,6 +242,22 @@ TOOL = {
             "attributes": {
                 "type": "OBJECT",
                 "description": "Additional device attributes or state payload.",
+            },
+            "client_id": {
+                "type": "STRING",
+                "description": "Tuya IoT Platform Access ID / Client ID (for configure_tuya).",
+            },
+            "client_secret": {
+                "type": "STRING",
+                "description": "Tuya IoT Platform Access Secret / Client Secret (for configure_tuya).",
+            },
+            "region": {
+                "type": "STRING",
+                "description": "Tuya data center region: 'in', 'us', 'eu', 'cn', or 'sg' (for configure_tuya).",
+            },
+            "uid": {
+                "type": "STRING",
+                "description": "Optional Tuya App User UID from Linked Tuya App Account (for configure_tuya).",
             },
         },
         "required": ["action"],

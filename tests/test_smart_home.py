@@ -1,29 +1,38 @@
-"""Tests for Smart Home IoT Bridge and Smart Home Action.
+"""Tests for Smart Home IoT Bridge, Tuya Cloud OpenAPI Client, and Smart Home Action.
 Created and developed by Sajan Rai for Zaya.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import tempfile
 from pathlib import Path
+from unittest.mock import MagicMock
+
 import pytest
 
+from actions.smart_home import smart_home
 from core.execution_policy import TRUST_EXTERNAL_MESSAGE, with_trust
 from core.iot_bridge import IoTBridge
-from actions.smart_home import smart_home
+from core.tools.routing import ToolRouter
+from core.tuya_cloud import TuyaCloudClient, TuyaConfig, load_tuya_config, save_tuya_config
 
 
 @pytest.fixture
 def temp_iot_bridge():
     with tempfile.TemporaryDirectory() as td:
         storage_path = Path(td) / "test_iot_devices.json"
-        bridge = IoTBridge(storage_path=storage_path)
+        # Use an unconfigured Tuya client so local/simulated tests stay isolated from real config
+        tuya = TuyaCloudClient(config=TuyaConfig())
+        bridge = IoTBridge(storage_path=storage_path, tuya_client=tuya)
         yield bridge
 
 
 def test_device_registration_and_listing(temp_iot_bridge):
     bridge = temp_iot_bridge
-    dev1 = bridge.register_device("light.desk_lamp", name="Desk Lamp", domain="light")
-    dev2 = bridge.register_device("switch.fan", name="Ceiling Fan", domain="switch")
+    bridge.register_device("light.desk_lamp", name="Desk Lamp", domain="light")
+    bridge.register_device("switch.fan", name="Ceiling Fan", domain="switch")
 
     all_devs = bridge.list_devices()
     assert len(all_devs) == 2
@@ -53,10 +62,16 @@ def test_device_control_lifecycle(temp_iot_bridge):
 
 def test_storage_persistence(temp_iot_bridge):
     bridge = temp_iot_bridge
-    bridge.register_device("climate.thermostat", name="Thermostat", domain="climate", initial_state="idle", attributes={"temperature": 21.5})
+    bridge.register_device(
+        "climate.thermostat",
+        name="Thermostat",
+        domain="climate",
+        initial_state="idle",
+        attributes={"temperature": 21.5},
+    )
 
     # New bridge instance reading same file
-    bridge2 = IoTBridge(storage_path=bridge.storage_path)
+    bridge2 = IoTBridge(storage_path=bridge.storage_path, tuya_client=TuyaCloudClient(config=TuyaConfig()))
     dev = bridge2.get_device("climate.thermostat")
     assert dev is not None
     assert dev.name == "Thermostat"
@@ -94,3 +109,159 @@ def test_smart_home_action_handler(temp_iot_bridge, monkeypatch):
     with with_trust(TRUST_EXTERNAL_MESSAGE):
         with pytest.raises(PermissionError):
             smart_home({"action": "list"})
+
+
+def test_tuya_signing_and_token_refresh(monkeypatch):
+    cfg = TuyaConfig(client_id="cid123", client_secret="sec456", region="in", uid="uid789")
+    client = TuyaCloudClient(config=cfg)
+
+    headers = client._build_signed_headers(
+        method="GET",
+        path_with_query="/v1.0/token?grant_type=1",
+        body_bytes=b"",
+        access_token="",
+        timestamp_ms="1700000000000",
+    )
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    expected_str = f"cid1231700000000000GET\n{empty_sha}\n\n/v1.0/token?grant_type=1"
+    expected_sig = hmac.new(b"sec456", expected_str.encode("utf-8"), hashlib.sha256).hexdigest().upper()
+    assert headers["sign"] == expected_sig
+    assert headers["sign_method"] == "HMAC-SHA256"
+    assert headers["client_id"] == "cid123"
+
+    # Verify automatic retry on expired token (code 1010)
+    calls = []
+
+    def fake_urlopen(req, timeout=10.0):
+        calls.append(req.full_url)
+        resp = MagicMock()
+        if "/v1.0/token" in req.full_url:
+            tok = "tok_new" if len(calls) > 2 else "tok_old"
+            payload = {"success": True, "result": {"access_token": tok, "expire_time": 7200, "uid": "uid789"}}
+        elif req.headers.get("Access_token") == "tok_old":
+            payload = {"success": False, "code": 1010, "msg": "token invalid"}
+        else:
+            payload = {"success": True, "result": True}
+        resp.read.return_value = json.dumps(payload).encode("utf-8")
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = lambda s, *a: None
+        return resp
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    ok = client.send_commands("dev001", [{"code": "switch_1", "value": True}])
+    assert ok is True
+    assert len(calls) == 4  # token(old) -> cmd(1010) -> token(new) -> cmd(ok)
+
+
+def test_tuya_sync_and_control_via_bridge(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        storage_path = Path(td) / "iot_devices.json"
+        cfg = TuyaConfig(client_id="cid", client_secret="sec", region="in", uid="u1")
+        client = TuyaCloudClient(config=cfg)
+
+        monkeypatch.setattr(client, "list_devices", lambda: [
+            {
+                "id": "tuya_sw_01",
+                "name": "Bedroom Light Switch",
+                "category": "kg",
+                "online": True,
+                "status": [
+                    {"code": "switch_1", "value": False},
+                    {"code": "switch_2", "value": True},
+                ],
+            },
+            {
+                "id": "tuya_bulb_01",
+                "name": "Desk Bulb",
+                "category": "dj",
+                "online": True,
+                "status": [
+                    {"code": "switch_led", "value": False},
+                    {"code": "bright_value_v2", "value": 500},
+                ],
+            },
+        ])
+
+        sent_commands = []
+        monkeypatch.setattr(
+            client,
+            "send_commands",
+            lambda dev_id, cmds: sent_commands.append((dev_id, cmds)) or True,
+        )
+
+        bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
+        synced = bridge.sync_tuya_devices()
+        assert len(synced) == 2
+
+        # Friendly name control + multi-gang channel 2
+        res = bridge.control_device("Bedroom Light Switch", action="turn_on", attributes={"channel": 2})
+        assert res["tuya_dispatched"] is True
+        assert res["state"] == "on"
+        assert sent_commands[-1] == ("tuya_sw_01", [{"code": "switch_2", "value": True}])
+
+        # Dimmer bulb control with brightness scaling (0-100 -> 10-1000)
+        res_bulb = bridge.control_device("Desk Bulb", action="turn_on", attributes={"brightness": 75})
+        assert res_bulb["tuya_dispatched"] is True
+        assert sent_commands[-1] == (
+            "tuya_bulb_01",
+            [{"code": "switch_led", "value": True}, {"code": "bright_value_v2", "value": 750}],
+        )
+
+
+def test_smart_home_configure_and_sync_actions(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        cfg_path = td_path / "api_keys.json"
+        cfg_path.write_text(json.dumps({"gemini_api_key": "keep_me"}), encoding="utf-8")
+        storage_path = td_path / "iot_devices.json"
+
+        # Redirect config path for save/load
+        monkeypatch.setattr("core.tuya_cloud._CONFIG_PATH", cfg_path)
+
+        client = TuyaCloudClient(config=TuyaConfig())
+        monkeypatch.setattr(client, "list_devices", lambda: [
+            {
+                "id": "sw_hall",
+                "name": "Hallway Switch",
+                "category": "kg",
+                "online": True,
+                "status": [{"code": "switch_1", "value": False}],
+            }
+        ])
+        monkeypatch.setattr(client, "send_commands", lambda dev_id, cmds: True)
+
+        bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
+        monkeypatch.setattr("actions.smart_home.get_iot_bridge", lambda: bridge)
+
+        res = smart_home({
+            "action": "configure_tuya",
+            "client_id": "my_cid",
+            "client_secret": "my_sec",
+            "region": "in",
+            "uid": "my_uid",
+        })
+        assert res.status == "success"
+        assert res.data["synced_count"] == 1
+
+        # Existing keys in api_keys.json must be preserved
+        saved_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert saved_json["gemini_api_key"] == "keep_me"
+        loaded = load_tuya_config(cfg_path)
+        assert loaded.client_id == "my_cid"
+        assert loaded.region == "in"
+
+        # Turn on by friendly name via smart_home action
+        on_res = smart_home({"action": "turn_on", "entity_id": "Hallway Switch"})
+        assert on_res.status == "success"
+        assert on_res.data["tuya_dispatched"] is True
+
+
+def test_tool_router_routes_lights_to_smart_home():
+    router = ToolRouter()
+    decls = [
+        {"name": "smart_home", "description": "Control smart home lights and switches.", "parameters": {}},
+        {"name": "open_app", "description": "Open an application.", "parameters": {}},
+    ]
+    result = router.route("turn on my bedroom smart light switch", decls)
+    names = [d["name"] for d in result.declarations]
+    assert "smart_home" in names
