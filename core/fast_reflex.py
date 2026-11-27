@@ -1588,9 +1588,91 @@ class FastReflexRouter:
             data={"target": target, "phone": phone_number, "call_type": call_type},
         )
 
+    _SMART_HOME_PATTERNS = (
+        re.compile(r"^(?:turn|switch|put|set)\s+(on|off)\s+(?:the\s+|my\s+)?(.+)$", re.IGNORECASE),
+        re.compile(r"^(?:turn|switch|put|set)\s+(?:the\s+|my\s+)?(.+?)\s+(on|off)$", re.IGNORECASE),
+        re.compile(r"^(toggle)\s+(?:the\s+|my\s+)?(.+)$", re.IGNORECASE),
+        re.compile(r"^(?:the\s+|my\s+)?(.+?)\s+(on|off)$", re.IGNORECASE),
+    )
+    _CHANNEL_NUM_RE = re.compile(r"^(?:switch|channel|gang)\s*(\d+)$", re.IGNORECASE)
+
+    def _match_and_execute_smart_home(self, text: str) -> Optional[FastReflexResult]:
+        """Sub-millisecond smart home switch/light reflex bypassing LLM & blocking I/O."""
+        raw = text.strip()
+        if not raw or "?" in raw:
+            return None
+
+        clean = re.sub(r"^(?:(?:hey\s+)?zaya[\s,]+|please\s+|hey\s+)+", "", raw, flags=re.IGNORECASE).strip()
+        clean = re.sub(r"(?:\s+please|\s+now|\s+right\s+now)+$", "", clean, flags=re.IGNORECASE).strip()
+        if not clean or _QUESTION_HYPOTHETICAL_RE.search(clean):
+            return None
+
+        verb = ""
+        target = ""
+        for idx, pat in enumerate(self._SMART_HOME_PATTERNS):
+            m = pat.match(clean)
+            if not m:
+                continue
+            if idx == 0:
+                verb, target = m.group(1).lower(), m.group(2).strip()
+            elif idx == 2:
+                verb, target = "toggle", m.group(2).strip()
+            else:
+                target, verb = m.group(1).strip(), m.group(2).lower()
+            break
+
+        if not verb or not target:
+            return None
+
+        # Guard against non-smart-home phrases like "screen on", "volume up", "bluetooth off"
+        ch_match = self._CHANNEL_NUM_RE.match(target)
+        explicit_channel: Optional[int] = int(ch_match.group(1)) if ch_match else None
+
+        try:
+            from core.iot_bridge import get_iot_bridge
+            bridge = get_iot_bridge()
+        except Exception:
+            return None
+
+        if explicit_channel is not None:
+            # Resolve to the first Tuya/multi-channel switch if user said "switch 1 on"
+            devices = bridge.list_devices()
+            dev = next((d for d in devices if d.attributes.get("tuya_device_id")), devices[0] if devices else None)
+            if dev is None:
+                return None
+            resolved_target = dev.entity_id
+        else:
+            dev, resolved_ch = bridge.resolve_target(target)
+            if dev is None:
+                return None
+            resolved_target = dev.entity_id
+            explicit_channel = resolved_ch
+
+        action = "toggle" if verb == "toggle" else ("turn_on" if verb == "on" else "turn_off")
+        attrs: dict[str, Any] = {}
+        if explicit_channel is not None:
+            attrs["channel"] = explicit_channel
+
+        res = bridge.control_device(resolved_target, action=action, attributes=attrs, async_dispatch=True)
+        label = res.get("channel_label") or res.get("name") or resolved_target
+        state_word = str(res.get("state", "updated")).upper()
+        return FastReflexResult(
+            matched=True,
+            intent="SMART_HOME_CONTROL",
+            ack=f"{label.capitalize()} {state_word.lower()}, sir.",
+            tool_name="smart_home",
+            arguments={"action": action, "entity_id": resolved_target, **attrs},
+            data=res,
+        )
+
     def handle(self, text: str) -> Optional[FastReflexResult]:
         """Convenience method: matches and executes if confidence is sufficient."""
-        # 0. Check dynamic WhatsApp call reflex (zero-latency execution in < 3ms)
+        # 0a. Sub-millisecond Smart Home reflex (lights, fan, switches)
+        sm = self._match_and_execute_smart_home(text)
+        if sm is not None:
+            return sm
+
+        # 0b. Check dynamic WhatsApp call reflex (zero-latency execution in < 3ms)
         wa_call = self._match_and_execute_whatsapp_call(text)
         if wa_call is not None:
             return wa_call

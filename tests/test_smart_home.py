@@ -129,25 +129,37 @@ def test_tuya_signing_and_token_refresh(monkeypatch):
     assert headers["sign_method"] == "HMAC-SHA256"
     assert headers["client_id"] == "cid123"
 
-    # Verify automatic retry on expired token (code 1010)
+    # Verify automatic retry on expired token (code 1010) using pooled HTTPSConnection
     calls = []
 
-    def fake_urlopen(req, timeout=10.0):
-        calls.append(req.full_url)
-        resp = MagicMock()
-        if "/v1.0/token" in req.full_url:
-            tok = "tok_new" if len(calls) > 2 else "tok_old"
-            payload = {"success": True, "result": {"access_token": tok, "expire_time": 7200, "uid": "uid789"}}
-        elif req.headers.get("Access_token") == "tok_old":
-            payload = {"success": False, "code": 1010, "msg": "token invalid"}
-        else:
-            payload = {"success": True, "result": True}
-        resp.read.return_value = json.dumps(payload).encode("utf-8")
-        resp.__enter__ = lambda s: s
-        resp.__exit__ = lambda s, *a: None
-        return resp
+    class FakeHTTPSConnection:
+        def __init__(self, host, port=None, timeout=6.0):
+            self.host = host
+            self._last_path = ""
+            self._last_headers = {}
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        def request(self, method, path, body=None, headers=None):
+            self._last_path = path
+            self._last_headers = headers or {}
+            calls.append(path)
+
+        def getresponse(self):
+            resp = MagicMock()
+            resp.status = 200
+            if "/v1.0/token" in self._last_path:
+                tok = "tok_new" if len(calls) > 2 else "tok_old"
+                payload = {"success": True, "result": {"access_token": tok, "expire_time": 7200, "uid": "uid789"}}
+            elif self._last_headers.get("access_token") == "tok_old":
+                payload = {"success": False, "code": 1010, "msg": "token invalid"}
+            else:
+                payload = {"success": True, "result": True}
+            resp.read.return_value = json.dumps(payload).encode("utf-8")
+            return resp
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("http.client.HTTPSConnection", FakeHTTPSConnection)
     ok = client.send_commands("dev001", [{"code": "switch_1", "value": True}])
     assert ok is True
     assert len(calls) == 4  # token(old) -> cmd(1010) -> token(new) -> cmd(ok)
@@ -324,3 +336,69 @@ def test_channel_aliases_resolution_and_action(monkeypatch):
         assert light_res.status == "success"
         assert light_res.data["channel"] == 1
         assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
+
+
+def test_fast_reflex_smart_home_sub_millisecond(monkeypatch):
+    import threading
+    import time
+    from core.fast_reflex import fast_reflex
+
+    with tempfile.TemporaryDirectory() as td:
+        storage_path = Path(td) / "iot_devices.json"
+        client = TuyaCloudClient(config=TuyaConfig(client_id="cid", client_secret="sec", region="eu"))
+        dispatched = threading.Event()
+        sent_commands = []
+
+        monkeypatch.setattr(client, "list_devices", lambda: [
+            {
+                "id": "bff_4ch",
+                "name": "Wi-Fi 4CH Switch",
+                "category": "kg",
+                "online": True,
+                "status": [
+                    {"code": "switch_1", "value": False},
+                    {"code": "switch_2", "value": False},
+                    {"code": "switch_3", "value": False},
+                    {"code": "switch_4", "value": True},
+                ],
+            }
+        ])
+
+        def fake_send(dev_id, cmds):
+            sent_commands.append((dev_id, cmds))
+            dispatched.set()
+            return True
+
+        monkeypatch.setattr(client, "send_commands", fake_send)
+
+        bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
+        bridge.sync_tuya_devices()
+        bridge.set_channel_aliases("switch.wi_fi_4ch_switch", {
+            "1": "lights",
+            "2": "fan",
+            "3": "nothing",
+            "4": "wifi/internet",
+        })
+        monkeypatch.setattr("core.iot_bridge.get_iot_bridge", lambda: bridge)
+
+        # Questions must not trigger action reflex
+        assert fast_reflex.handle("are the lights on?") is None
+
+        t0 = time.perf_counter()
+        res = fast_reflex.handle("lights on")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        assert res is not None
+        assert res.matched is True
+        assert res.intent == "SMART_HOME_CONTROL"
+        assert res.data["channel"] == 1
+        assert res.data["async_dispatched"] is True
+        assert elapsed_ms < 10.0  # Sub-ms in steady state; generous CI bound
+        assert dispatched.wait(timeout=1.0)
+        assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
+
+        res_fan = fast_reflex.handle("turn off the fan")
+        assert res_fan is not None and res_fan.data["channel"] == 2 and res_fan.data["state"] == "off"
+
+        res_ch4 = fast_reflex.handle("switch 4 off")
+        assert res_ch4 is not None and res_ch4.data["channel"] == 4 and res_ch4.data["state"] == "off"

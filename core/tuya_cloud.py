@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -150,6 +149,9 @@ class TuyaCloudClient:
     def __init__(self, config: Optional[TuyaConfig] = None) -> None:
         self.config = config or load_tuya_config()
         self._lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPSConnection] = None
+        self._conn_host: str = ""
         self._access_token: str = ""
         self._token_expires_at: float = 0.0
         self._token_uid: str = ""
@@ -164,6 +166,36 @@ class TuyaCloudClient:
             self._access_token = ""
             self._token_expires_at = 0.0
             self._token_uid = ""
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                self._conn_host = ""
+
+    def warm_up(self) -> bool:
+        """Pre-establish TLS connection and cache access_token in the background."""
+        if not self.is_configured:
+            return False
+        try:
+            self.get_token()
+            return True
+        except Exception as exc:
+            logger.debug("Tuya warm_up failed: %s", exc)
+            return False
+
+    def _get_connection(self, host: str, port: Optional[int]) -> http.client.HTTPSConnection:
+        if self._conn is None or self._conn_host != host:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+            self._conn = http.client.HTTPSConnection(host, port=port, timeout=6.0)
+            self._conn_host = host
+        return self._conn
 
     def _build_signed_headers(
         self,
@@ -207,7 +239,7 @@ class TuyaCloudClient:
         body: Optional[dict[str, Any]] = None,
         access_token: str = "",
     ) -> dict[str, Any]:
-        """Execute a signed HTTP request against Tuya Cloud OpenAPI."""
+        """Execute a signed HTTPS request using a pooled keep-alive connection."""
         if not self.is_configured:
             raise TuyaAPIError(
                 "Tuya Cloud credentials are not configured. Set client_id and client_secret in config/api_keys.json under 'tuya'."
@@ -226,24 +258,45 @@ class TuyaCloudClient:
             body_bytes=body_bytes,
             access_token=access_token,
         )
-        url = f"{self.config.resolved_base_url}{path_with_query}"
-        req = urllib.request.Request(
-            url,
-            data=body_bytes if body is not None else None,
-            headers=headers,
-            method=method.upper(),
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw_text = resp.read().decode("utf-8")
-                return json.loads(raw_text)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if hasattr(exc, "read") else str(exc)
-            raise TuyaAPIError(f"Tuya HTTP {exc.code}: {detail}", code=exc.code) from exc
-        except urllib.error.URLError as exc:
-            raise TuyaAPIError(f"Failed to reach Tuya Cloud ({self.config.resolved_base_url}): {exc.reason}") from exc
-        except Exception as exc:
-            raise TuyaAPIError(f"Tuya request failed: {exc}") from exc
+        headers["Connection"] = "keep-alive"
+
+        parsed = urllib.parse.urlsplit(self.config.resolved_base_url)
+        host = parsed.hostname or "openapi.tuyain.com"
+        port = parsed.port
+
+        with self._conn_lock:
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                conn = self._get_connection(host, port)
+                try:
+                    conn.request(
+                        method.upper(),
+                        path_with_query,
+                        body=body_bytes if body is not None else None,
+                        headers=headers,
+                    )
+                    resp = conn.getresponse()
+                    raw_text = resp.read().decode("utf-8")
+                    if resp.status >= 400:
+                        raise TuyaAPIError(f"Tuya HTTP {resp.status}: {raw_text}", code=resp.status)
+                    return json.loads(raw_text)
+                except (http.client.HTTPException, OSError) as exc:
+                    last_exc = exc
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    if attempt == 0:
+                        continue
+                    raise TuyaAPIError(
+                        f"Failed to reach Tuya Cloud ({self.config.resolved_base_url}): {exc}"
+                    ) from exc
+                except TuyaAPIError:
+                    raise
+                except Exception as exc:
+                    raise TuyaAPIError(f"Tuya request failed: {exc}") from exc
+            raise TuyaAPIError(f"Tuya request failed: {last_exc}")
 
     def get_token(self, force_refresh: bool = False) -> str:
         """Return a valid Tuya Cloud access_token, refreshing if needed."""

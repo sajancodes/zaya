@@ -343,9 +343,12 @@ class IoTBridge:
         entity_id: str,
         action: str,  # turn_on, turn_off, toggle, set_state
         attributes: Optional[dict[str, Any]] = None,
+        async_dispatch: bool = False,
     ) -> dict[str, Any]:
         """Dispatch control command to Tuya Cloud, Home Assistant, or simulated local state."""
         attrs = dict(attributes or {})
+        if "async_dispatch" in attrs:
+            async_dispatch = bool(attrs.pop("async_dispatch"))
         raw_channel = attrs.get("channel")
         explicit_channel = int(raw_channel) if raw_channel is not None else None
 
@@ -385,24 +388,40 @@ class IoTBridge:
             if "state" in attrs:
                 new_state = str(attrs.pop("state"))
 
-        # Dispatch to Tuya Cloud if device is Tuya-backed
-        tuya_success = False
-        if dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured:
-            tuya_success = self._dispatch_tuya_control(dev, new_state, attrs)
-
-        # If Home Assistant API is configured, forward REST call
-        ha_success = False
-        if self.ha_url and self.ha_token:
-            ha_success = self._forward_ha_service(dev.domain, action, clean_id, attrs)
-
-        # Update local device state representation
+        # Update in-memory state immediately
+        now_ts = time.time()
         with self._lock:
             if resolved_channel is not None and isinstance(dev.attributes.get("tuya_dps"), dict):
                 dev.attributes["tuya_dps"][f"switch_{resolved_channel}"] = (new_state == "on")
             dev.state = new_state
-            dev.attributes.update(attrs)
-            dev.updated_at = time.time()
+            clean_attrs = {k: v for k, v in attrs.items() if k not in {"channel", "dp_code"}}
+            dev.attributes.update(clean_attrs)
+            dev.updated_at = now_ts
+
+        def _dispatch_network_and_save() -> tuple[bool, bool]:
+            tuya_ok = False
+            ha_ok = False
+            if dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured:
+                try:
+                    tuya_ok = self._dispatch_tuya_control(dev, new_state, dict(attrs))
+                except Exception as exc:
+                    logger.warning("Tuya async control failed for %s: %s", clean_id, exc)
+            if self.ha_url and self.ha_token:
+                ha_ok = self._forward_ha_service(dev.domain, action, clean_id, dict(attrs))
             self._save_devices()
+            return tuya_ok, ha_ok
+
+        tuya_success = False
+        ha_success = False
+        if async_dispatch:
+            threading.Thread(
+                target=_dispatch_network_and_save,
+                daemon=True,
+                name="IoTAsyncDispatch",
+            ).start()
+            tuya_success = bool(dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured)
+        else:
+            tuya_success, ha_success = _dispatch_network_and_save()
 
         return {
             "entity_id": clean_id,
@@ -414,6 +433,7 @@ class IoTBridge:
             "attributes": dev.attributes,
             "tuya_dispatched": tuya_success,
             "ha_dispatched": ha_success,
+            "async_dispatched": async_dispatch,
             "updated_at": dev.updated_at,
         }
 
@@ -455,4 +475,10 @@ def get_iot_bridge() -> IoTBridge:
     with _bridge_lock:
         if _bridge is None:
             _bridge = IoTBridge()
+            if _bridge.tuya_client.is_configured:
+                threading.Thread(
+                    target=_bridge.tuya_client.warm_up,
+                    daemon=True,
+                    name="TuyaWarmUp",
+                ).start()
         return _bridge
