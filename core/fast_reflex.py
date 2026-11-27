@@ -1624,9 +1624,12 @@ class FastReflexRouter:
         if not verb or not target:
             return None
 
-        # Guard against non-smart-home phrases like "screen on", "volume up", "bluetooth off"
-        ch_match = self._CHANNEL_NUM_RE.match(target)
-        explicit_channel: Optional[int] = int(ch_match.group(1)) if ch_match else None
+        # Handle "switch 4 off" where pattern 1 consumed "switch" as the verb leaving target="4"
+        if target.isdigit() and clean.lower().startswith("switch"):
+            explicit_channel: Optional[int] = int(target)
+        else:
+            ch_match = self._CHANNEL_NUM_RE.match(target)
+            explicit_channel = int(ch_match.group(1)) if ch_match else None
 
         try:
             from core.iot_bridge import get_iot_bridge
