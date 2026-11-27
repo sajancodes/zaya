@@ -185,12 +185,24 @@ def import_from_tinytuya_json(path: Path) -> dict[str, dict[str, Any]]:
         device_id = str(dev.get("id") or dev.get("device_id") or "").strip()
         if not device_id:
             continue
-        entries[device_id] = {
+        entry: dict[str, Any] = {
             "local_key": str(dev.get("key") or dev.get("local_key") or "").strip(),
             "address": str(dev.get("ip") or dev.get("address") or "").strip(),
             "version": dev.get("version", 3.3),
             "name": str(dev.get("name") or "").strip(),
         }
+        # tinytuya wizard saves the cloud DP mapping as
+        # {"1": {"code": "switch_1", ...}, "2": {"code": "bright_value_v2", ...}}
+        mapping = dev.get("mapping")
+        if isinstance(mapping, dict):
+            dp_codes = {
+                str(index): str(info["code"])
+                for index, info in mapping.items()
+                if isinstance(info, dict) and info.get("code")
+            }
+            if dp_codes:
+                entry["dp_codes"] = dp_codes
+        entries[device_id] = entry
     return entries
 
 

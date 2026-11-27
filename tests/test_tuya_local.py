@@ -129,12 +129,23 @@ def test_save_and_import_preserve_existing_config(tmp_path):
     assert saved["tuya"]["region"] == "eu"
     assert saved["tuya_local"]["dev1"]["local_key"] == "key1"
 
-    wizard = {"devices": [{"id": "dev2", "key": "key2", "ip": "192.168.1.6", "version": 3.4, "name": "Bulb"}]}
-    wizard_path = tmp_path / "tinytuya.json"
+    wizard = {"devices": [{
+        "id": "dev2",
+        "key": "key2",
+        "ip": "192.168.1.6",
+        "version": 3.4,
+        "name": "Bulb",
+        "mapping": {
+            "1": {"code": "switch_led", "type": "bool"},
+            "2": {"code": "bright_value_v2", "type": "integer"},
+        },
+    }]}
+    wizard_path = tmp_path / "devices.json"
     wizard_path.write_text(json.dumps(wizard), encoding="utf-8")
     imported = import_from_tinytuya_json(wizard_path)
     assert imported["dev2"]["local_key"] == "key2"
     assert imported["dev2"]["address"] == "192.168.1.6"
+    assert imported["dev2"]["dp_codes"] == {"1": "switch_led", "2": "bright_value_v2"}
 
 
 def test_client_status_and_command_round_trip(local_configs, fake_module):

@@ -6,7 +6,7 @@ keys.
 
 Usage (from the Zaya root):
 
-    python tools/setup_tuya_local.py --wizard-json tinytuya.json
+    python tools/setup_tuya_local.py --wizard-json devices.json
     python tools/setup_tuya_local.py --list
     python tools/setup_tuya_local.py --scan
 """
@@ -43,7 +43,7 @@ def _print_configs(config_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Configure Tuya LAN devices for Zaya.")
     parser.add_argument("--config", type=Path, default=_CONFIG_PATH, help="api_keys.json path")
-    parser.add_argument("--wizard-json", type=Path, help="tinytuya wizard output to import")
+    parser.add_argument("--wizard-json", type=Path, help="devices.json from tinytuya wizard to import")
     parser.add_argument("--list", action="store_true", help="list configured LAN devices")
     parser.add_argument("--scan", action="store_true", help="scan the LAN with tinytuya (read-only)")
     args = parser.parse_args()

@@ -16,17 +16,27 @@ Expected physical latency drops from ~100–350 ms (cloud) to ~10–50 ms on the
 .venv\Scripts\python.exe -m tinytuya wizard
 ```
 
-Use the same Access ID/Secret as your configured Tuya Cloud project (`config/api_keys.json` → `tuya`).
-If asked for an app UID, open Tuya IoT Platform → your project → **Devices → Link App Account** and add
-that UID to the `tuya` block. The wizard writes `tinytuya.json` containing device IDs, keys, IPs and
-protocol versions.
+Answer the prompts:
+
+| Prompt | Value |
+|---|---|
+| API Key | `client_id` from `config/api_keys.json` → `tuya` |
+| API Secret | `client_secret` from the same block |
+| any Device ID currently registered in Tuya App | your switch ID, e.g. `bff9651e749f7ad8dae2tx` (the wizard derives the app UID from it) |
+| Region | `eu` |
+| Download DP name mappings? | `Y` (recommended — gives real DP codes) |
+| Poll local devices? | `Y` (finds the device's LAN IP and protocol version) |
+
+The wizard writes **`devices.json`** — a list containing each device's `id`, `key` (the local key),
+`ip` and `version`. It also writes `tinytuya.json` with the cloud credentials. Both files contain
+secrets: keep them out of git and delete them after importing.
 
 > Re-pairing or factory-resetting the device changes its local key. Re-run the wizard in that case.
 
 ## 3. Import the wizard output
 
 ```bat
-.venv\Scripts\python.exe tools/setup_tuya_local.py --wizard-json tinytuya.json
+.venv\Scripts\python.exe tools/setup_tuya_local.py --wizard-json devices.json
 .venv\Scripts\python.exe tools/setup_tuya_local.py --list
 ```
 
