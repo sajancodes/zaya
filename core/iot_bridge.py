@@ -1,9 +1,9 @@
 """Smart Home IoT Automation Bridge for Zaya.
 Created and developed by Sajan Rai.
 
-Provides unified device control across Tuya Cloud (Smart Life), Home Assistant,
-MQTT, and local smart devices (lights, switches, climate, media players, sensors)
-with simulated fallback support.
+Provides unified device control across Tuya LAN (low latency), Tuya Cloud
+(Smart Life), Home Assistant, and local smart devices (lights, switches,
+climate, media players, sensors) with simulated fallback support.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import urllib.error
 
 from core.runtime_paths import mutable_path
 from core.tuya_cloud import TuyaCloudClient, get_tuya_client
+from core.tuya_local import TuyaLocalClient, get_tuya_local_client
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +54,13 @@ class IoTBridge:
         ha_token: Optional[str] = None,
         storage_path: Optional[Path] = None,
         tuya_client: Optional[TuyaCloudClient] = None,
+        tuya_local_client: Optional[TuyaLocalClient] = None,
     ) -> None:
         self.ha_url = (ha_url or "").rstrip("/")
         self.ha_token = ha_token or ""
         self.storage_path = storage_path or _DEVICES_PATH
         self._tuya_client = tuya_client
+        self._tuya_local_client = tuya_local_client
         self._lock = threading.RLock()
         self._devices: dict[str, SmartDevice] = {}
         self._load_devices()
@@ -67,6 +70,12 @@ class IoTBridge:
         if self._tuya_client is None:
             self._tuya_client = get_tuya_client()
         return self._tuya_client
+
+    @property
+    def tuya_local_client(self) -> TuyaLocalClient:
+        if self._tuya_local_client is None:
+            self._tuya_local_client = get_tuya_local_client()
+        return self._tuya_local_client
 
     def _load_devices(self) -> None:
         with self._lock:
@@ -272,6 +281,7 @@ class IoTBridge:
                     "tuya_dp_code": primary_dp,
                     "tuya_dps": dp_map,
                     "online": online,
+                    "local_available": self.tuya_local_client.is_configured(tuya_id),
                 }
                 dev = SmartDevice(
                     entity_id=entity_id,
@@ -287,13 +297,68 @@ class IoTBridge:
             self._save_devices()
         return synced
 
+    def sync_local_devices(self) -> List[SmartDevice]:
+        """Register LAN-configured devices so they work even without cloud sync."""
+        synced: list[SmartDevice] = []
+        with self._lock:
+            for tuya_id in sorted(self.tuya_local_client.configured_ids()):
+                cfg = self.tuya_local_client.get_config(tuya_id)
+                name = (cfg.name if cfg else "") or tuya_id
+                domain = (
+                    "light"
+                    if cfg and any("bright" in str(code).lower() for code in (cfg.dp_codes or {}).values())
+                    else "switch"
+                )
+                base_id = f"{domain}.{_slugify(name)}"
+                existing = self.get_device(tuya_id)
+                entity_id = existing.entity_id if existing else base_id
+                if entity_id in self._devices and self._devices[entity_id].attributes.get("tuya_device_id") != tuya_id:
+                    entity_id = f"{base_id}_{tuya_id[-4:].lower()}"
+                dp_map, primary_dp, state = self._extract_tuya_dps(
+                    self.tuya_local_client.get_status(tuya_id)
+                )
+                attrs = {
+                    "provider": "tuya_local",
+                    "tuya_device_id": tuya_id,
+                    "tuya_dp_code": primary_dp,
+                    "tuya_dps": dp_map,
+                    "local_available": True,
+                    "online": True,
+                }
+                dev = SmartDevice(
+                    entity_id=entity_id,
+                    name=name,
+                    domain=domain,
+                    state=state,
+                    attributes=attrs,
+                    updated_at=time.time(),
+                )
+                self._devices[entity_id] = dev
+                synced.append(dev)
+            if synced:
+                self._save_devices()
+        return synced
+
     def refresh_device_status(self, entity_id: str) -> dict[str, Any]:
-        """Refresh live state from Tuya Cloud for a Tuya device (or return local state)."""
+        """Refresh live state over LAN first, then Tuya Cloud, else cached state."""
         dev = self.get_device(entity_id)
         if not dev:
             raise KeyError(f"Unknown smart device '{entity_id}'.")
 
         tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+        if tuya_id and self.tuya_local_client.is_configured(tuya_id):
+            status_list = self.tuya_local_client.get_status(tuya_id)
+            if status_list:
+                dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
+                with self._lock:
+                    dev.state = state
+                    dev.attributes["tuya_dp_code"] = primary_dp
+                    dev.attributes["tuya_dps"] = dp_map
+                    dev.attributes["local_available"] = True
+                    dev.updated_at = time.time()
+                    self._save_devices()
+                return asdict(dev)
+
         if tuya_id and self.tuya_client.is_configured:
             status_list = self.tuya_client.get_device_status(tuya_id)
             dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
@@ -306,6 +371,50 @@ class IoTBridge:
 
         return asdict(dev)
 
+    @staticmethod
+    def _primary_dp_code(dev: SmartDevice, attrs: dict[str, Any]) -> str:
+        """Resolve the Data Point code for the requested switch/channel."""
+        dp_code = str(attrs.get("dp_code") or "").strip()
+        channel = attrs.get("channel")
+        if not dp_code and channel is not None:
+            try:
+                dp_code = f"switch_{int(channel)}"
+            except (TypeError, ValueError):
+                dp_code = ""
+        if not dp_code:
+            dp_code = str(dev.attributes.get("tuya_dp_code") or "switch_1")
+        return dp_code
+
+    @staticmethod
+    def _brightness_command(dev: SmartDevice, attrs: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Build the dimmer command using the device's known Data Points."""
+        if attrs.get("brightness") is None:
+            return None
+        try:
+            pct = max(0, min(100, int(attrs["brightness"])))
+        except (TypeError, ValueError):
+            return None
+        tuya_dps = dev.attributes.get("tuya_dps") or {}
+        if "bright_value_v2" in tuya_dps:
+            return {"code": "bright_value_v2", "value": max(10, min(1000, pct * 10))}
+        if "bright_value" in tuya_dps:
+            return {"code": "bright_value", "value": max(25, min(255, int(pct * 2.55)))}
+        return None
+
+    def _tuya_commands(
+        self,
+        dev: SmartDevice,
+        new_state: str,
+        attrs: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        commands: list[dict[str, Any]] = [
+            {"code": self._primary_dp_code(dev, attrs), "value": new_state == "on"}
+        ]
+        brightness = self._brightness_command(dev, attrs)
+        if brightness is not None:
+            commands.append(brightness)
+        return commands
+
     def _dispatch_tuya_control(
         self,
         dev: SmartDevice,
@@ -316,27 +425,27 @@ class IoTBridge:
         tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
         if not tuya_id or not self.tuya_client.is_configured:
             return False
+        return self.tuya_client.send_commands(tuya_id, self._tuya_commands(dev, new_state, attrs))
 
-        dp_code = str(attrs.pop("dp_code", "") or "").strip()
-        channel = attrs.pop("channel", None)
-        if not dp_code and channel is not None:
-            dp_code = f"switch_{int(channel)}"
-        if not dp_code:
-            dp_code = str(dev.attributes.get("tuya_dp_code") or "switch_1")
-
-        commands: list[dict[str, Any]] = [
-            {"code": dp_code, "value": new_state == "on"}
-        ]
-
-        if "brightness" in attrs and attrs["brightness"] is not None:
-            pct = max(0, min(100, int(attrs["brightness"])))
-            tuya_dps = dev.attributes.get("tuya_dps") or {}
-            if "bright_value_v2" in tuya_dps:
-                commands.append({"code": "bright_value_v2", "value": max(10, min(1000, pct * 10))})
-            elif "bright_value" in tuya_dps:
-                commands.append({"code": "bright_value", "value": max(25, min(255, int(pct * 2.55)))})
-
-        return self.tuya_client.send_commands(tuya_id, commands)
+    def _dispatch_tuya_local_control(
+        self,
+        dev: SmartDevice,
+        new_state: str,
+        attrs: dict[str, Any],
+    ) -> bool:
+        """Send control commands over the LAN; False means use cloud fallback."""
+        tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+        if not tuya_id or not self.tuya_local_client.is_configured(tuya_id):
+            return False
+        try:
+            return self.tuya_local_client.send_commands(
+                tuya_id,
+                self._tuya_commands(dev, new_state, attrs),
+                dp_map=dev.attributes.get("tuya_dps") or {},
+            )
+        except Exception as exc:
+            logger.warning("Tuya LAN control failed for %s: %s", tuya_id, exc)
+            return False
 
     def control_device(
         self,
@@ -398,19 +507,29 @@ class IoTBridge:
             dev.attributes.update(clean_attrs)
             dev.updated_at = now_ts
 
-        def _dispatch_network_and_save() -> tuple[bool, bool]:
+        tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+
+        def _dispatch_network_and_save() -> tuple[bool, bool, bool]:
+            local_ok = False
             tuya_ok = False
             ha_ok = False
-            if dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured:
-                try:
-                    tuya_ok = self._dispatch_tuya_control(dev, new_state, dict(attrs))
-                except Exception as exc:
-                    logger.warning("Tuya async control failed for %s: %s", clean_id, exc)
+            if tuya_id:
+                local_ok = self._dispatch_tuya_local_control(dev, new_state, dict(attrs))
+                if not local_ok and self.tuya_client.is_configured:
+                    try:
+                        tuya_ok = self._dispatch_tuya_control(dev, new_state, dict(attrs))
+                    except Exception as exc:
+                        logger.warning("Tuya cloud control failed for %s: %s", clean_id, exc)
             if self.ha_url and self.ha_token:
                 ha_ok = self._forward_ha_service(dev.domain, action, clean_id, dict(attrs))
-            self._save_devices()
-            return tuya_ok, ha_ok
+            try:
+                self._save_devices()
+            except Exception as exc:
+                # Async dispatch must never raise out of its background thread.
+                logger.warning("Could not persist IoT device state for %s: %s", clean_id, exc)
+            return local_ok, tuya_ok, ha_ok
 
+        local_success = False
         tuya_success = False
         ha_success = False
         if async_dispatch:
@@ -419,9 +538,13 @@ class IoTBridge:
                 daemon=True,
                 name="IoTAsyncDispatch",
             ).start()
-            tuya_success = bool(dev.attributes.get("tuya_device_id") and self.tuya_client.is_configured)
+            # Preserve the instant ack; report the path expected to handle it.
+            if tuya_id and self.tuya_local_client.is_configured(tuya_id):
+                local_success = True
+            else:
+                tuya_success = bool(tuya_id and self.tuya_client.is_configured)
         else:
-            tuya_success, ha_success = _dispatch_network_and_save()
+            local_success, tuya_success, ha_success = _dispatch_network_and_save()
 
         return {
             "entity_id": clean_id,
@@ -431,6 +554,7 @@ class IoTBridge:
             "channel": resolved_channel,
             "channel_label": channel_label,
             "attributes": dev.attributes,
+            "local_dispatched": local_success,
             "tuya_dispatched": tuya_success,
             "ha_dispatched": ha_success,
             "async_dispatched": async_dispatch,
@@ -475,6 +599,10 @@ def get_iot_bridge() -> IoTBridge:
     with _bridge_lock:
         if _bridge is None:
             _bridge = IoTBridge()
+            try:
+                _bridge.sync_local_devices()
+            except Exception as exc:
+                logger.warning("Failed to register LAN devices at startup: %s", exc)
             if _bridge.tuya_client.is_configured:
                 threading.Thread(
                     target=_bridge.tuya_client.warm_up,

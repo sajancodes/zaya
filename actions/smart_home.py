@@ -2,7 +2,8 @@
 Created and developed by Sajan Rai.
 
 Controls smart home lights, switches, climate control, and appliances across
-Tuya Cloud (Smart Life), Home Assistant, MQTT, and local smart devices.
+Tuya LAN (low latency) with Tuya Cloud (Smart Life) fallback, Home Assistant,
+and local simulated devices.
 """
 from __future__ import annotations
 
@@ -33,9 +34,18 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 
     elif action in {"sync", "discover"}:
         if not bridge.tuya_client.is_configured:
+            if bridge.tuya_local_client.configured_ids():
+                devices = bridge.sync_local_devices()
+                return ToolResult(
+                    "success",
+                    f"Registered {len(devices)} LAN-configured device(s).",
+                    {"devices": [asdict(d) for d in devices], "count": len(devices)},
+                    evidence=[{"source": "tuya_local", "synced_count": len(devices)}],
+                    side_effect=True,
+                )
             return ToolResult(
                 "failed",
-                "Tuya Cloud is not configured yet. Provide client_id, client_secret, and region via 'configure_tuya' or config/api_keys.json.",
+                "Tuya Cloud is not configured yet. Provide client_id, client_secret, and region via 'configure_tuya' or config/api_keys.json, or configure tuya_local for LAN-only control.",
                 {"tuya_configured": False},
             )
         try:
@@ -149,7 +159,11 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             target_desc = f"{display_name} ({res['entity_id']})"
         summary = f"{target_desc} is now {res['state'].upper()}."
         evidence = [{
-            "source": "tuya_cloud" if res.get("tuya_dispatched") else "smart_home",
+            "source": (
+                "tuya_local" if res.get("local_dispatched")
+                else "tuya_cloud" if res.get("tuya_dispatched")
+                else "smart_home"
+            ),
             "entity_id": res["entity_id"],
             "state": res["state"],
             "channel": ch_num,
@@ -205,7 +219,7 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
         "failed",
         (
             f"Unknown action '{action}'. Valid actions are 'list', 'sync', 'status', "
-            "'turn_on', 'turn_off', 'toggle', 'set', 'register', 'configure_tuya'."
+            "'turn_on', 'turn_off', 'toggle', 'set', 'register', 'set_aliases', 'configure_tuya'."
         ),
         {},
     )
@@ -214,9 +228,10 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 TOOL = {
     "name": "smart_home",
     "description": (
-        "Control smart home lights, smart switches, plugs, climate, and appliances via Tuya Cloud "
-        "(Smart Life), Home Assistant, MQTT, and local smart devices. Supports syncing devices from "
-        "Tuya Cloud, checking live status, turning on/off, toggling, and setting attributes."
+        "Control smart home lights, smart switches, plugs, climate, and appliances via Tuya LAN "
+        "(low-latency local control) with Tuya Cloud (Smart Life) fallback, Home Assistant, and "
+        "local simulated devices. Supports syncing devices, checking live status, turning on/off, "
+        "toggling, and setting attributes."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -238,8 +253,8 @@ TOOL = {
                 ],
                 "description": (
                     "Smart home action: 'list' (default), 'sync'/'discover' (pull Smart Life devices "
-                    "from Tuya Cloud), 'status', 'turn_on', 'turn_off', 'toggle', 'set', 'register', "
-                    "or 'configure_tuya'."
+                    "from Tuya Cloud or register LAN devices), 'status', 'turn_on', 'turn_off', "
+                    "'toggle', 'set', 'register', or 'configure_tuya'."
                 ),
             },
             "entity_id": {

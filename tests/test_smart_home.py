@@ -338,67 +338,68 @@ def test_channel_aliases_resolution_and_action(monkeypatch):
         assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
 
 
-def test_fast_reflex_smart_home_sub_millisecond(monkeypatch):
+def test_fast_reflex_smart_home_sub_millisecond(monkeypatch, tmp_path):
     import threading
     import time
     from core.fast_reflex import fast_reflex
 
-    with tempfile.TemporaryDirectory() as td:
-        storage_path = Path(td) / "iot_devices.json"
-        client = TuyaCloudClient(config=TuyaConfig(client_id="cid", client_secret="sec", region="eu"))
-        dispatched = threading.Event()
-        sent_commands = []
+    # tmp_path is cleaned up after the async dispatch threads have finished;
+    # TemporaryDirectory here raced with those threads on Windows.
+    storage_path = tmp_path / "iot_devices.json"
+    client = TuyaCloudClient(config=TuyaConfig(client_id="cid", client_secret="sec", region="eu"))
+    dispatched = threading.Event()
+    sent_commands = []
 
-        monkeypatch.setattr(client, "list_devices", lambda: [
-            {
-                "id": "bff_4ch",
-                "name": "Wi-Fi 4CH Switch",
-                "category": "kg",
-                "online": True,
-                "status": [
-                    {"code": "switch_1", "value": False},
-                    {"code": "switch_2", "value": False},
-                    {"code": "switch_3", "value": False},
-                    {"code": "switch_4", "value": True},
-                ],
-            }
-        ])
+    monkeypatch.setattr(client, "list_devices", lambda: [
+        {
+            "id": "bff_4ch",
+            "name": "Wi-Fi 4CH Switch",
+            "category": "kg",
+            "online": True,
+            "status": [
+                {"code": "switch_1", "value": False},
+                {"code": "switch_2", "value": False},
+                {"code": "switch_3", "value": False},
+                {"code": "switch_4", "value": True},
+            ],
+        }
+    ])
 
-        def fake_send(dev_id, cmds):
-            sent_commands.append((dev_id, cmds))
-            dispatched.set()
-            return True
+    def fake_send(dev_id, cmds):
+        sent_commands.append((dev_id, cmds))
+        dispatched.set()
+        return True
 
-        monkeypatch.setattr(client, "send_commands", fake_send)
+    monkeypatch.setattr(client, "send_commands", fake_send)
 
-        bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
-        bridge.sync_tuya_devices()
-        bridge.set_channel_aliases("switch.wi_fi_4ch_switch", {
-            "1": "lights",
-            "2": "fan",
-            "3": "nothing",
-            "4": "wifi/internet",
-        })
-        monkeypatch.setattr("core.iot_bridge.get_iot_bridge", lambda: bridge)
+    bridge = IoTBridge(storage_path=storage_path, tuya_client=client)
+    bridge.sync_tuya_devices()
+    bridge.set_channel_aliases("switch.wi_fi_4ch_switch", {
+        "1": "lights",
+        "2": "fan",
+        "3": "nothing",
+        "4": "wifi/internet",
+    })
+    monkeypatch.setattr("core.iot_bridge.get_iot_bridge", lambda: bridge)
 
-        # Questions must not trigger action reflex
-        assert fast_reflex.handle("are the lights on?") is None
+    # Questions must not trigger action reflex
+    assert fast_reflex.handle("are the lights on?") is None
 
-        t0 = time.perf_counter()
-        res = fast_reflex.handle("lights on")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    t0 = time.perf_counter()
+    res = fast_reflex.handle("lights on")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        assert res is not None
-        assert res.matched is True
-        assert res.intent == "SMART_HOME_CONTROL"
-        assert res.data["channel"] == 1
-        assert res.data["async_dispatched"] is True
-        assert elapsed_ms < 10.0  # Sub-ms in steady state; generous CI bound
-        assert dispatched.wait(timeout=1.0)
-        assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
+    assert res is not None
+    assert res.matched is True
+    assert res.intent == "SMART_HOME_CONTROL"
+    assert res.data["channel"] == 1
+    assert res.data["async_dispatched"] is True
+    assert elapsed_ms < 10.0  # Sub-ms in steady state; generous CI bound
+    assert dispatched.wait(timeout=1.0)
+    assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
 
-        res_fan = fast_reflex.handle("turn off the fan")
-        assert res_fan is not None and res_fan.data["channel"] == 2 and res_fan.data["state"] == "off"
+    res_fan = fast_reflex.handle("turn off the fan")
+    assert res_fan is not None and res_fan.data["channel"] == 2 and res_fan.data["state"] == "off"
 
-        res_ch4 = fast_reflex.handle("switch 4 off")
-        assert res_ch4 is not None and res_ch4.data["channel"] == 4 and res_ch4.data["state"] == "off"
+    res_ch4 = fast_reflex.handle("switch 4 off")
+    assert res_ch4 is not None and res_ch4.data["channel"] == 4 and res_ch4.data["state"] == "off"

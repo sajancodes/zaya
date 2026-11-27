@@ -67,7 +67,7 @@ qrcode[pil]>=7,<9
 # disables exactly one plugin and never touches the rest of the app.
 google-api-python-client     # gmail_control, calendar_control — OAuth
 google-auth-oauthlib         # gmail_control, calendar_control — OAuth
-tinytuya                     # home_assistant — Tuya / Smart Life bulbs
+tinytuya                     # smart_home — Tuya / Smart Life LAN local control
 paho-mqtt                    # printer_control — MQTT printers
 openpyxl                     # excel_writer — spreadsheet output
 pygetwindow                  # game_updater, chat_takeover — window geometry
