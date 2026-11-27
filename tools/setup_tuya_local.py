@@ -67,7 +67,7 @@ def main() -> int:
             print("tinytuya is not installed in this interpreter.")
             return 1
         try:
-            found = tinytuya.scan()
+            found = tinytuya.scan() or []
         except Exception as exc:
             print(f"LAN scan failed: {exc}")
             return 1

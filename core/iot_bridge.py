@@ -283,6 +283,8 @@ class IoTBridge:
                     "online": online,
                     "local_available": self.tuya_local_client.is_configured(tuya_id),
                 }
+                if existing is not None and existing.attributes.get("channel_aliases"):
+                    attrs["channel_aliases"] = existing.attributes["channel_aliases"]
                 dev = SmartDevice(
                     entity_id=entity_id,
                     name=name,
@@ -325,6 +327,8 @@ class IoTBridge:
                     "local_available": True,
                     "online": True,
                 }
+                if existing is not None and existing.attributes.get("channel_aliases"):
+                    attrs["channel_aliases"] = existing.attributes["channel_aliases"]
                 dev = SmartDevice(
                     entity_id=entity_id,
                     name=name,

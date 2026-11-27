@@ -261,11 +261,18 @@ def test_sync_local_devices_registers_configured_devices(tmp_path):
         tuya_client=TuyaCloudClient(config=TuyaConfig()),
         tuya_local_client=local,
     )
+    bridge.register_device(
+        "switch.wi_fi_4ch_switch",
+        name="Old Name",
+        domain="switch",
+        attributes={"tuya_device_id": "tuya_sw_01", "channel_aliases": {"1": "light", "2": "fan"}},
+    )
 
     devices = bridge.sync_local_devices()
     assert len(devices) == 1
     assert devices[0].entity_id == "switch.wi_fi_4ch_switch"
     assert devices[0].attributes["local_available"] is True
+    assert devices[0].attributes["channel_aliases"] == {"1": "light", "2": "fan"}
     assert devices[0].state == "on"
     assert "secret" not in json.dumps([dev.__dict__ for dev in devices])
 

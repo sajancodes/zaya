@@ -187,7 +187,7 @@ def import_from_tinytuya_json(path: Path) -> dict[str, dict[str, Any]]:
             continue
         entry: dict[str, Any] = {
             "local_key": str(dev.get("key") or dev.get("local_key") or "").strip(),
-            "address": str(dev.get("ip") or dev.get("address") or "").strip(),
+            "address": str(dev.get("ip") or dev.get("last_ip") or dev.get("address") or "").strip(),
             "version": dev.get("version", 3.3),
             "name": str(dev.get("name") or "").strip(),
         }
