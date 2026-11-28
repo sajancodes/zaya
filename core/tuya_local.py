@@ -109,13 +109,15 @@ def load_tuya_local_config(
         for key, raw in block.items():
             if isinstance(raw, dict):
                 cfg = _entry_to_config(key, raw)
-                entries[cfg.device_id] = cfg
+                if cfg.device_id:
+                    # Lookups are case-insensitive; store keys the same way.
+                    entries[cfg.device_id.strip().lower()] = cfg
     elif isinstance(block, list):
         for raw in block:
             if isinstance(raw, dict):
                 cfg = _entry_to_config(str(raw.get("id") or raw.get("device_id") or ""), raw)
                 if cfg.device_id:
-                    entries[cfg.device_id] = cfg
+                    entries[cfg.device_id.strip().lower()] = cfg
 
     env_id = os.environ.get("TUYA_LOCAL_DEVICE_ID", "").strip()
     env_key = os.environ.get("TUYA_LOCAL_KEY", "").strip()
@@ -129,7 +131,7 @@ def load_tuya_local_config(
                     env_dp = {str(k): str(v) for k, v in parsed.items()}
             except Exception:
                 logger.debug("Ignoring malformed TUYA_LOCAL_DP_CODES")
-        entries[env_id] = TuyaLocalDeviceConfig(
+        entries[env_id.strip().lower()] = TuyaLocalDeviceConfig(
             device_id=env_id,
             local_key=env_key,
             address=os.environ.get("TUYA_LOCAL_ADDRESS", "").strip(),
@@ -211,22 +213,52 @@ def dp_code_to_index(
     cfg: TuyaLocalDeviceConfig,
     dp_map: Optional[dict[str, Any]] = None,
 ) -> Optional[int]:
-    """Map a Tuya Data Point code to its numeric index for tinytuya."""
+    """Map a Tuya Data Point code to its numeric index for tinytuya.
+
+    ``cfg.dp_codes`` maps index -> code. The live ``dp_map`` is also consulted
+    (as a reverse lookup) so codes discovered at runtime resolve to the right
+    index even when they are absent from the static config.
+    """
     clean = str(code or "").strip()
     if not clean:
         return None
+    lower = clean.lower()
+
+    # Static configuration: index -> code.
     for index, mapped_code in (cfg.dp_codes or {}).items():
-        if mapped_code.lower() == clean.lower():
+        if str(mapped_code).strip().lower() == lower:
             try:
                 return int(index)
             except (TypeError, ValueError):
                 continue
+
+    # Live DP map: reverse lookup. Accept code -> index, index -> code, and
+    # nested {"code": ..., "index": ...} shapes.
+    if isinstance(dp_map, dict):
+        for key, value in dp_map.items():
+            key_str = str(key).strip()
+            if key_str.lower() == lower:
+                candidate = value.get("index") if isinstance(value, dict) else value
+                # bool is an int subclass; a DP value of True/False is not an index.
+                if not isinstance(candidate, bool):
+                    try:
+                        return int(candidate)
+                    except (TypeError, ValueError):
+                        pass
+            mapped = value.get("code") if isinstance(value, dict) else value
+            if isinstance(mapped, str) and mapped.strip().lower() == lower:
+                try:
+                    return int(key_str)
+                except (TypeError, ValueError):
+                    continue
+
+    # Numeric codes and conventional switch names.
     if clean.isdigit():
         return int(clean)
     match = _SWITCH_INDEX_RE.match(clean)
     if match:
         return int(match.group(1))
-    if clean.lower() == "switch_led":
+    if lower == "switch_led":
         return 1
     return None
 
@@ -334,6 +366,8 @@ class TuyaLocalClient:
             raw = dev.status()
             dps = raw.get("dps") if isinstance(raw, dict) else None
             if not isinstance(dps, dict):
+                # A malformed reply often means a stale/broken persistent socket.
+                self._invalidate(device_id)
                 return []
             cfg = self.get_config(device_id)
             if cfg is None:
@@ -359,23 +393,28 @@ class TuyaLocalClient:
         cfg = self.get_config(device_id)
         if cfg is None:
             return False
-        sent = 0
+        # Validate every command before sending anything: a partial LAN success
+        # must never be reported (the caller would skip its cloud fallback).
+        mapped: list[tuple[int, Any]] = []
         for command in commands:
             if not isinstance(command, dict):
-                continue
+                logger.debug("Malformed LAN command for %s: %r", device_id, command)
+                return False
             index = dp_code_to_index(command.get("code", ""), cfg, dp_map)
             if index is None:
                 logger.debug("No LAN DP index for code '%s' on %s", command.get("code"), device_id)
-                continue
+                return False
+            mapped.append((index, command.get("value")))
+
+        for index, value in mapped:
             try:
                 dev = self._device(device_id)
-                dev.set_value(index, command.get("value"))
-                sent += 1
+                dev.set_value(index, value)
             except Exception as exc:
                 logger.debug("Tuya LAN command failed for %s: %s", device_id, exc)
                 self._invalidate(device_id)
                 return False
-        return sent > 0
+        return bool(mapped)
 
 
 _local_client: Optional[TuyaLocalClient] = None

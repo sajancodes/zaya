@@ -149,7 +149,9 @@ class IoTBridge:
         channel: Optional[int] = None,
     ) -> tuple[Optional[SmartDevice], Optional[int]]:
         """Resolve an identifier (entity_id, Tuya ID, name, or channel alias) to (device, channel)."""
-        dev = self.get_device(target)
+        # Exact identifiers first, but without the fuzzy partial-name fallback:
+        # an alias like "fan" must win over a partial device-name match.
+        dev = self.get_device(target, allow_partial=False)
         if dev is not None:
             return dev, channel
 
@@ -165,6 +167,11 @@ class IoTBridge:
                             except (TypeError, ValueError):
                                 resolved_ch = channel
                             return d, resolved_ch
+
+        # Partial device name is a last resort, after explicit channel aliases.
+        dev = self.get_device(target)
+        if dev is not None:
+            return dev, channel
         return None, channel
 
     def set_channel_aliases(
@@ -187,8 +194,12 @@ class IoTBridge:
             self._save_devices()
             return dev
 
-    def get_device(self, entity_id: str) -> Optional[SmartDevice]:
-        clean = entity_id.strip().lower()
+    def get_device(
+        self,
+        entity_id: str,
+        allow_partial: bool = True,
+    ) -> Optional[SmartDevice]:
+        clean = str(entity_id or "").strip().lower()
         with self._lock:
             if clean in self._devices:
                 return self._devices[clean]
@@ -200,9 +211,10 @@ class IoTBridge:
                 if dev.name.strip().lower() == clean:
                     return dev
             # Unambiguous partial name match (e.g. "bedroom" -> "Bedroom Light")
-            matches = [d for d in self._devices.values() if clean in d.name.strip().lower()]
-            if len(matches) == 1:
-                return matches[0]
+            if allow_partial:
+                matches = [d for d in self._devices.values() if clean in d.name.strip().lower()]
+                if len(matches) == 1:
+                    return matches[0]
             return None
 
     def list_devices(self, domain: Optional[str] = None) -> List[SmartDevice]:
@@ -227,15 +239,19 @@ class IoTBridge:
                 primary_dp = candidate
                 break
         if not primary_dp:
-            for code, val in dp_map.items():
-                if code.startswith("switch") and isinstance(val, bool):
+            for code in dp_map:
+                if code.startswith("switch"):
                     primary_dp = code
                     break
-        if not primary_dp:
-            primary_dp = "switch_1"
+        # Do not invent "switch_1" when the device reports no controllable DP.
 
-        raw_val = dp_map.get(primary_dp)
-        state = "on" if raw_val is True else "off"
+        raw_val = dp_map.get(primary_dp) if primary_dp else None
+        if isinstance(raw_val, str):
+            state = "on" if raw_val.strip().lower() in {"1", "true", "on"} else "off"
+        elif isinstance(raw_val, (bool, int, float)):
+            state = "on" if raw_val else "off"
+        else:
+            state = "off"
         return dp_map, primary_dp, state
 
     def sync_tuya_devices(self) -> List[SmartDevice]:
@@ -316,17 +332,40 @@ class IoTBridge:
                 entity_id = existing.entity_id if existing else base_id
                 if entity_id in self._devices and self._devices[entity_id].attributes.get("tuya_device_id") != tuya_id:
                     entity_id = f"{base_id}_{tuya_id[-4:].lower()}"
-                dp_map, primary_dp, state = self._extract_tuya_dps(
-                    self.tuya_local_client.get_status(tuya_id)
-                )
-                attrs = {
-                    "provider": "tuya_local",
-                    "tuya_device_id": tuya_id,
-                    "tuya_dp_code": primary_dp,
-                    "tuya_dps": dp_map,
-                    "local_available": True,
-                    "online": True,
-                }
+                status_list = self.tuya_local_client.get_status(tuya_id)
+                if status_list:
+                    dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
+                    attrs = {
+                        "provider": "tuya_local",
+                        "tuya_device_id": tuya_id,
+                        "tuya_dp_code": primary_dp,
+                        "tuya_dps": dp_map,
+                        "local_available": True,
+                        "online": True,
+                    }
+                elif existing is not None:
+                    # LAN is unreachable. Merge into the known device instead of
+                    # replacing it with off/{}/switch_1: keep provider, DP code,
+                    # DP map and state, and only mark it offline.
+                    attrs = dict(existing.attributes)
+                    attrs["tuya_device_id"] = tuya_id
+                    attrs["local_available"] = True
+                    attrs["online"] = False
+                    dp_map = dict(attrs.get("tuya_dps") or {})
+                    primary_dp = str(attrs.get("tuya_dp_code") or "")
+                    state = existing.state
+                else:
+                    # No cached device and no LAN status: register it offline
+                    # without inventing a primary DP code.
+                    dp_map, primary_dp, state = {}, "", "off"
+                    attrs = {
+                        "provider": "tuya_local",
+                        "tuya_device_id": tuya_id,
+                        "tuya_dp_code": "",
+                        "tuya_dps": {},
+                        "local_available": True,
+                        "online": False,
+                    }
                 if existing is not None and existing.attributes.get("channel_aliases"):
                     attrs["channel_aliases"] = existing.attributes["channel_aliases"]
                 dev = SmartDevice(
@@ -365,11 +404,15 @@ class IoTBridge:
 
         if tuya_id and self.tuya_client.is_configured:
             status_list = self.tuya_client.get_device_status(tuya_id)
-            dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
             with self._lock:
-                dev.state = state
-                dev.attributes["tuya_dp_code"] = primary_dp
-                dev.attributes["tuya_dps"] = dp_map
+                if status_list:
+                    dp_map, primary_dp, state = self._extract_tuya_dps(status_list)
+                    dev.state = state
+                    dev.attributes["tuya_dp_code"] = primary_dp
+                    dev.attributes["tuya_dps"] = dp_map
+                else:
+                    # No DPs returned: retain cached state/DPS, only mark offline.
+                    dev.attributes["online"] = False
                 dev.updated_at = time.time()
                 self._save_devices()
 
@@ -380,13 +423,28 @@ class IoTBridge:
         """Resolve the Data Point code for the requested switch/channel."""
         dp_code = str(attrs.get("dp_code") or "").strip()
         channel = attrs.get("channel")
+        tuya_dps = dev.attributes.get("tuya_dps") or {}
         if not dp_code and channel is not None:
             try:
-                dp_code = f"switch_{int(channel)}"
+                channel_no = int(channel)
             except (TypeError, ValueError):
-                dp_code = ""
+                channel_no = None
+            if channel_no is not None:
+                # Resolve through the device's real DP namespace. Never invent
+                # switch_N for a single-DP device: a bare "switch 1" must map
+                # to the code the device actually exposes.
+                candidate = f"switch_{channel_no}"
+                if candidate in tuya_dps:
+                    dp_code = candidate
+                else:
+                    suffix_re = re.compile(r"(\d+)$")
+                    for code in tuya_dps:
+                        match = suffix_re.search(str(code))
+                        if match and int(match.group(1)) == channel_no:
+                            dp_code = str(code)
+                            break
         if not dp_code:
-            dp_code = str(dev.attributes.get("tuya_dp_code") or "switch_1")
+            dp_code = str(dev.attributes.get("tuya_dp_code") or "").strip()
         return dp_code
 
     @staticmethod
@@ -451,6 +509,34 @@ class IoTBridge:
             logger.warning("Tuya LAN control failed for %s: %s", tuya_id, exc)
             return False
 
+    @staticmethod
+    def _failed_control_result(
+        entity_id: str,
+        action: str,
+        error: str,
+        *,
+        channel: Optional[int] = None,
+        async_dispatch: bool = False,
+    ) -> dict[str, Any]:
+        """Build an explicit failure result; never imply an on/success state."""
+        return {
+            "entity_id": entity_id,
+            "name": entity_id,
+            "action": action,
+            "state": "unknown",
+            "channel": channel,
+            "channel_label": "",
+            "attributes": {},
+            "local_dispatched": False,
+            "tuya_dispatched": False,
+            "ha_dispatched": False,
+            "async_dispatched": async_dispatch,
+            "async_pending": False,
+            "success": False,
+            "error": error,
+            "updated_at": time.time(),
+        }
+
     def control_device(
         self,
         entity_id: str,
@@ -462,19 +548,31 @@ class IoTBridge:
         attrs = dict(attributes or {})
         if "async_dispatch" in attrs:
             async_dispatch = bool(attrs.pop("async_dispatch"))
+        clean_id = str(entity_id or "").strip().lower()
         raw_channel = attrs.get("channel")
-        explicit_channel = int(raw_channel) if raw_channel is not None else None
+        try:
+            explicit_channel = int(raw_channel) if raw_channel is not None else None
+        except (TypeError, ValueError):
+            logger.warning("Invalid channel %r for '%s'; refusing control.", raw_channel, clean_id)
+            return self._failed_control_result(
+                clean_id, action, "invalid_channel", async_dispatch=async_dispatch
+            )
 
         dev, resolved_channel = self.resolve_target(entity_id, channel=explicit_channel)
         if not dev:
-            # Auto-register device if unknown
-            clean_id = entity_id.strip().lower()
-            dev = self.register_device(clean_id)
-        else:
-            clean_id = dev.entity_id
+            # No implicit registration: only an explicit register creates devices.
+            logger.warning("Unknown smart device '%s'; refusing control.", clean_id)
+            return self._failed_control_result(
+                clean_id, action, "unknown_device", async_dispatch=async_dispatch
+            )
+        clean_id = dev.entity_id
 
         if resolved_channel is not None:
             attrs["channel"] = resolved_channel
+
+        # Resolve the exact DP that will be sent; use it for both toggle and the
+        # optimistic in-memory update instead of assuming a switch_N key.
+        resolved_dp_code = self._primary_dp_code(dev, attrs)
 
         channel_label = ""
         if resolved_channel is not None:
@@ -488,24 +586,37 @@ class IoTBridge:
         elif action == "turn_off":
             new_state = "off"
         elif action == "toggle":
-            if resolved_channel is not None:
-                dps = dev.attributes.get("tuya_dps") or {}
-                dp_key = f"switch_{resolved_channel}"
-                if dp_key in dps and isinstance(dps[dp_key], bool):
-                    new_state = "off" if dps[dp_key] else "on"
-                else:
-                    new_state = "off" if dev.state == "on" else "on"
+            dps = dev.attributes.get("tuya_dps") or {}
+            raw = dps.get(resolved_dp_code) if resolved_dp_code else None
+            if raw is None:
+                new_state = "off" if dev.state == "on" else "on"
+            elif isinstance(raw, str):
+                current_on = raw.strip().lower() in {"1", "true", "on"}
+                new_state = "off" if current_on else "on"
+            elif isinstance(raw, (bool, int, float)):
+                new_state = "off" if raw else "on"
             else:
                 new_state = "off" if dev.state == "on" else "on"
         elif action == "set_state":
-            if "state" in attrs:
-                new_state = str(attrs.pop("state"))
+            raw_state = attrs.pop("state", None)
+            clean_state = str(raw_state or "").strip().lower()
+            if clean_state not in {"on", "off"}:
+                logger.warning("Invalid state %r for '%s'; refusing control.", raw_state, clean_id)
+                return self._failed_control_result(
+                    clean_id, action, "invalid_state",
+                    channel=resolved_channel, async_dispatch=async_dispatch,
+                )
+            new_state = clean_state
 
-        # Update in-memory state immediately
+        # Shared result reconciled by the background thread when available.
+        async_result: dict[str, Any] = {"done": False, "local": False, "tuya": False, "ha": False}
+
+        # Update in-memory state immediately, mutating only the DP actually sent.
         now_ts = time.time()
         with self._lock:
-            if resolved_channel is not None and isinstance(dev.attributes.get("tuya_dps"), dict):
-                dev.attributes["tuya_dps"][f"switch_{resolved_channel}"] = (new_state == "on")
+            tuya_dps = dev.attributes.get("tuya_dps")
+            if resolved_dp_code and isinstance(tuya_dps, dict):
+                tuya_dps[resolved_dp_code] = (new_state == "on")
             dev.state = new_state
             clean_attrs = {k: v for k, v in attrs.items() if k not in {"channel", "dp_code"}}
             dev.attributes.update(clean_attrs)
@@ -531,6 +642,7 @@ class IoTBridge:
             except Exception as exc:
                 # Async dispatch must never raise out of its background thread.
                 logger.warning("Could not persist IoT device state for %s: %s", clean_id, exc)
+            async_result.update(done=True, local=local_ok, tuya=tuya_ok, ha=ha_ok)
             return local_ok, tuya_ok, ha_ok
 
         local_success = False
@@ -542,11 +654,13 @@ class IoTBridge:
                 daemon=True,
                 name="IoTAsyncDispatch",
             ).start()
-            # Preserve the instant ack; report the path expected to handle it.
-            if tuya_id and self.tuya_local_client.is_configured(tuya_id):
-                local_success = True
-            else:
-                tuya_success = bool(tuya_id and self.tuya_client.is_configured)
+            # Configuration only identifies a *possible* path, never a completed
+            # dispatch. Report pending/unverified until the thread reconciles a
+            # real result into the shared holder.
+            if async_result.get("done"):
+                local_success = bool(async_result["local"])
+                tuya_success = bool(async_result["tuya"])
+                ha_success = bool(async_result["ha"])
         else:
             local_success, tuya_success, ha_success = _dispatch_network_and_save()
 
@@ -562,6 +676,8 @@ class IoTBridge:
             "tuya_dispatched": tuya_success,
             "ha_dispatched": ha_success,
             "async_dispatched": async_dispatch,
+            "async_pending": async_dispatch and not async_result.get("done"),
+            "success": local_success or tuya_success or ha_success,
             "updated_at": dev.updated_at,
         }
 
@@ -600,17 +716,28 @@ _bridge_lock = threading.Lock()
 
 def get_iot_bridge() -> IoTBridge:
     global _bridge
+    created = False
     with _bridge_lock:
         if _bridge is None:
             _bridge = IoTBridge()
-            try:
-                _bridge.sync_local_devices()
-            except Exception as exc:
-                logger.warning("Failed to register LAN devices at startup: %s", exc)
-            if _bridge.tuya_client.is_configured:
+            created = True
+        bridge = _bridge
+
+    if created:
+        # Publish the singleton first, then do the slow lazy work outside the
+        # lock: LAN sync can block and must not delay the first utterance or
+        # contend with concurrent callers.
+        try:
+            bridge.sync_local_devices()
+        except Exception as exc:
+            logger.warning("Failed to register LAN devices at startup: %s", exc)
+        try:
+            if bridge.tuya_client.is_configured:
                 threading.Thread(
-                    target=_bridge.tuya_client.warm_up,
+                    target=bridge.tuya_client.warm_up,
                     daemon=True,
                     name="TuyaWarmUp",
                 ).start()
-        return _bridge
+        except Exception as exc:
+            logger.warning("Failed to warm up Tuya cloud client: %s", exc)
+    return bridge

@@ -356,13 +356,32 @@ class TuyaCloudClient:
                 return result["list"]
             return []
 
-        # Default: Cloud Thing Device list (works without explicit App UID)
-        result = self._request("GET", "/v2.0/cloud/thing/device", params={"page_size": 20})
-        if isinstance(result, list):
-            return result
-        if isinstance(result, dict) and isinstance(result.get("list"), list):
-            return result["list"]
-        return []
+        # Default: Cloud Thing Device list (works without explicit App UID).
+        # Keep paging until a short page signals there is nothing left.
+        page_size = 20
+        page = 1
+        devices: list[dict[str, Any]] = []
+        while True:
+            result = self._request(
+                "GET",
+                "/v2.0/cloud/thing/device",
+                params={"page_size": page_size, "page": page},
+            )
+            if isinstance(result, list):
+                page_items = result
+            elif isinstance(result, dict) and isinstance(result.get("list"), list):
+                page_items = result["list"]
+            else:
+                break
+            devices.extend(page_items)
+            if len(page_items) < page_size:
+                break
+            page += 1
+            # Defensive cap in case the API ignores the page parameter.
+            if page > 100:
+                logger.warning("Stopping Tuya device pagination after 100 pages.")
+                break
+        return devices
 
     def get_device_status(self, device_id: str) -> list[dict[str, Any]]:
         """Fetch live Data Point (DP) status list for a Tuya device."""

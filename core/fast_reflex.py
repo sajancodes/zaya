@@ -1638,11 +1638,16 @@ class FastReflexRouter:
             return None
 
         if explicit_channel is not None:
-            # Resolve to the first Tuya/multi-channel switch if user said "switch 1 on"
-            devices = bridge.list_devices()
-            dev = next((d for d in devices if d.attributes.get("tuya_device_id")), devices[0] if devices else None)
-            if dev is None:
+            # A bare "switch 4" is only safe when exactly one channel-capable
+            # Tuya device exists. With several, do not guess in the reflex path;
+            # defer to the regular action flow which can ask for clarification.
+            tuya_devices = [
+                d for d in bridge.list_devices()
+                if d.attributes.get("tuya_device_id")
+            ]
+            if len(tuya_devices) != 1:
                 return None
+            dev = tuya_devices[0]
             resolved_target = dev.entity_id
         else:
             dev, resolved_ch = bridge.resolve_target(target)

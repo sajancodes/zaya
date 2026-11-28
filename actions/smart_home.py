@@ -157,11 +157,11 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             target_desc = f"{display_name} (channel {ch_num})"
         else:
             target_desc = f"{display_name} ({res['entity_id']})"
-        summary = f"{target_desc} is now {res['state'].upper()}."
         evidence = [{
             "source": (
                 "tuya_local" if res.get("local_dispatched")
                 else "tuya_cloud" if res.get("tuya_dispatched")
+                else "pending" if res.get("async_pending")
                 else "smart_home"
             ),
             "entity_id": res["entity_id"],
@@ -169,6 +169,18 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             "channel": ch_num,
             "channel_label": ch_label,
         }]
+        # Never claim the device is on when control failed or was only queued.
+        if not res.get("success", True):
+            error = res.get("error") or "Device control failed."
+            return ToolResult("failed", f"{target_desc}: {error}", res,
+                              evidence=evidence, side_effect=False)
+        if res.get("async_pending"):
+            return ToolResult(
+                "partial",
+                f"{target_desc}: command queued; confirmation pending.",
+                res, evidence=evidence, side_effect=True,
+            )
+        summary = f"{target_desc} is now {res['state'].upper()}."
         return ToolResult("success", summary, res, evidence=evidence, side_effect=True)
 
     elif action == "set_aliases":
