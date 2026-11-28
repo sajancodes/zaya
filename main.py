@@ -1002,6 +1002,12 @@ class ZayaLive:
         with self._speaking_lock:
             changed = self._is_speaking != value
             self._is_speaking = value
+        if value is False:
+            # Clear this unconditionally, including when speaking was already
+            # False: a notification whose playback task was torn down before
+            # its first PCM chunk must not leave the owner-notice loop spinning
+            # forever and block every later notification.
+            self._notification_active = False
         if not changed:
             return
         if changed:
@@ -1022,7 +1028,6 @@ class ZayaLive:
             # guard still lets a genuine reply through, so answering instantly
             # still works. Only our own echo is dropped.
             self._tail_until = time.monotonic() + self._out_latency + _TAIL_MARGIN
-            self._notification_active = False
         if not value:
             # The echo history is deliberately NOT cleared here: the tail above
             # still needs it to recognise our own voice. It is dropped when the
@@ -1403,19 +1408,25 @@ class ZayaLive:
         # a remote command would execute under the ambient context — which is
         # TRUST_UNKNOWN in production.
         current = get_trust()
+        # `trust` is the trust recorded when the owner request that caused this
+        # tool call was accepted. It is the only safe source of authority here.
+        # Ambient trust (or the phone streaming flag) must NEVER promote an
+        # external message, web page, tool result or unknown context to owner
+        # privileges — Operator.execute requires owner trust unconditionally,
+        # so fail closed and let require_owner() deny instead.
+        from core.execution_policy import TRUST_UNKNOWN
         owner_levels = {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}
         if current in owner_levels:
             effective = current
         elif trust in owner_levels:
             effective = trust
         else:
-            effective = (TRUST_AUTHENTICATED_REMOTE_OWNER if getattr(self, '_phone_active', False)
-                         else TRUST_LOCAL_OWNER)
+            effective = TRUST_UNKNOWN
         try:
             with with_trust(effective):
                 result = await Operator(get_runtime()).execute(fc.name, invoke, request_id=request_id,
                                                                goal=goal or fc.name,
-                                                               trust_level=trust or '',
+                                                               trust_level=effective,
                                                                arguments=dict(fc.args or {}))
         finally:
             self._tools_active -= 1
@@ -1827,10 +1838,23 @@ class ZayaLive:
                             print(f"[Zaya:Notification] Notice delivery rejected/deferred: item_id='{item.get('id', '')}', timestamp={time.time()}")
                             continue
 
-                        # Wait for notification playback to finish on the speaker or be interrupted mid-speech
+                        # Wait for notification playback to finish on the speaker or be interrupted mid-speech.
+                        # Bound the wait: if the playback task is torn down before
+                        # it consumes audio, no set_speaking(False) transition ever
+                        # arrives and this loop would spin forever, wedging every
+                        # later notification.
+                        wait_started = time.monotonic()
+                        playback_timed_out = False
                         while (getattr(self, '_notification_active', False) or self._is_speaking or (self.audio_in_queue and not self.audio_in_queue.empty())) and not getattr(self, '_notification_interrupted', False):
+                            if time.monotonic() - wait_started > 30.0:
+                                playback_timed_out = True
+                                self._notification_active = False
+                                break
                             await asyncio.sleep(0.05)
 
+                        if playback_timed_out:
+                            print(f"[Zaya:Notification] Playback did not report completion; re-queuing: item_id='{item.get('id', '')}', timestamp={time.time()}")
+                            continue
                         if getattr(self, '_notification_interrupted', False):
                             print(f"[Zaya:Notification] Notice delivery was interrupted mid-speech; re-queuing: item_id='{item.get('id', '')}', timestamp={time.time()}")
                             self._notification_interrupted = False
@@ -2571,7 +2595,6 @@ class ZayaLive:
             e = identity.get(k, {})
             return (e.get("value", "") if isinstance(e, dict) else str(e)).strip()
 
-        lang = _val("language")
         name = _val("name")
         time_str = datetime.now().strftime("%H:%M")
 
@@ -2749,7 +2772,7 @@ class ZayaLive:
                         for alert in alerts:
                             msg = (
                                 f"{alert}\n\n"
-                                "Inform the user about this development naturally in English. "
+                                f"Inform the user about this development naturally in {lang}. "
                                 "One brief sentence only."
                             )
                             await self.session.send_client_content(

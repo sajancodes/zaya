@@ -29,7 +29,10 @@ def test_main_system_prompt_includes_language_policy():
     assert "¿Ya?" in content
     assert "talk in Nepali" in content
     assert "lang_policy_ctx" in content
-    assert "parts = [time_ctx, identity_ctx, lang_policy_ctx, boundary_prompt()]" in content
+    # The prompt parts list has grown over time (environment_ctx, etc.). Assert
+    # that the policy is actually included rather than pinning the exact list.
+    prompt_parts = [line for line in content.splitlines() if "parts = [" in line]
+    assert any("lang_policy_ctx" in line and "boundary_prompt()" in line for line in prompt_parts)
 
 
 def test_briefing_clauses_enforce_english():
