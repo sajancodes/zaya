@@ -12,10 +12,12 @@ import asyncio
 import base64
 import hashlib
 import logging
+import os
 import re
 import secrets
 import socket
 import string
+import sys
 import time
 from pathlib import Path
 from typing import Callable
@@ -331,6 +333,22 @@ def _local_ip() -> str:
     return "127.0.0.1"
 
 
+def _harden_key_file(key_p: Path) -> None:
+    """Restrict the TLS private key to the current user. Failure is non-fatal."""
+    try:
+        if sys.platform == "win32":
+            import subprocess
+            subprocess.run(
+                ["icacls", str(key_p), "/inheritance:r",
+                 "/grant:r", f"{os.environ.get('USERNAME', 'Users')}:(R,W)"],
+                capture_output=True, timeout=5, check=False,
+            )
+        else:
+            os.chmod(key_p, 0o600)
+    except Exception:
+        pass
+
+
 def _ensure_certs() -> bool:
     """
     Make sure config/certs holds a TLS key pair, generating a self-signed one the
@@ -348,6 +366,9 @@ def _ensure_certs() -> bool:
     key_p = certs / "zaya.key"
     crt_p = certs / "zaya.crt"
     if key_p.exists() and crt_p.exists():
+        # Harden keys left behind by an earlier run too — this path used to
+        # return before any permissions work happened.
+        _harden_key_file(key_p)
         return True
 
     try:
@@ -405,18 +426,7 @@ def _ensure_certs() -> bool:
         ))
         crt_p.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
-        try:
-            if sys.platform == "win32":
-                import subprocess
-                subprocess.run(
-                    ["icacls", str(key_p), "/inheritance:r", "/grant:r", f"{os.environ.get('USERNAME', 'Users')}:(R,W)"],
-                    capture_output=True, timeout=5, check=False
-                )
-            else:
-                import os as _os
-                _os.chmod(key_p, 0o600)
-        except Exception:
-            pass
+        _harden_key_file(key_p)
 
         print(f"[Dashboard] Generated a self-signed certificate for this machine: {certs}")
         return True

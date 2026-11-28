@@ -39,7 +39,10 @@ def classify(message, context: list[dict], contact: dict | None = None) -> dict:
         score = 40
     if is_call_request:
         score = max(score, 85)
-    notify = result.get('notify_owner') is True or score >= 70 or is_call_request
+    # Voice/push notification is reserved for an explicit pass-along request or
+    # a genuinely urgent score. Ordinary 70-84 messages stay inbox-only; they
+    # may still set needs_owner for the owner-review queue, but never reach voice.
+    notify = result.get('notify_owner') is True or score >= 85
     needs = result.get('needs_owner') is True or score >= 70 or is_call_request
     return {'score': score, 'category': 'urgent' if score >= 85 else 'important' if score >= 70 else 'normal',
             'reason': str(result.get('reason', 'Owner review requested.'))[:300],

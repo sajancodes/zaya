@@ -66,7 +66,12 @@ def normalize_event(event: dict, owner_id: str = '') -> Message:
     receipt = event.get('readReceiptKey') or {}
     if not isinstance(receipt, dict):
         raise ValueError('Invalid receipt key')
-    owner = bool(event.get('fromOwner') or receipt.get('fromMe'))
+    # `receipt.fromMe` only means the bridge account sent the message. In bot
+    # mode that account is the bot, not the owner, so fromMe alone must never
+    # escalate an echo into an owner/takeover message (a restart replay would
+    # otherwise be misattributed to Sajan). Only an explicit fromOwner claim
+    # from the trusted bridge counts.
+    owner = bool(event.get('fromOwner'))
     peer = str(event.get('senderId', chat))
     aliases = ()
     if chat.endswith('@lid') and peer.endswith('@s.whatsapp.net') and peer != owner_id:

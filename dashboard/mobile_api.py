@@ -33,6 +33,7 @@ import re
 import time
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 from fastapi import Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -242,8 +243,16 @@ class MobileApi:
 
     def owner_authorized(self, request: Request) -> bool:
         """The dashboard's own owner token: used for device administration."""
-        token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-        return bool(token) and token in self.server._tokens
+        tok = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
+        if not tok:
+            return False
+        # _tokens maps token -> absolute expiry timestamp. A present-but-expired
+        # token must not keep granting owner access after a restart.
+        exp = self.server._tokens.get(tok, 0.0)
+        if exp < time.time():
+            self.server._tokens.pop(tok, None)
+            return False
+        return True
 
     def _device_from_request(self, request: Request) -> dict | None:
         token = (request.headers.get('authorization', '').removeprefix('Bearer ').strip()

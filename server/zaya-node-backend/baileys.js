@@ -19,6 +19,47 @@ let currentQr = null;
 let connectionStatus = 'disconnected';
 const chatQueues = new Map(); // chatId -> { timer, lastMessage }
 
+const RECONNECT_BASE_DELAY_MS = 5000;
+const RECONNECT_MAX_DELAY_MS = 300000;
+const MAX_RECONNECT_ATTEMPTS = 10;
+let reconnectAttempts = 0;
+
+// Pass-along / urgent language, mirroring the desktop importance classifier's
+// 85+ voice threshold. Ordinary owner-review alerts stay below it.
+const URGENT_PATTERN = /urgent|emergency|asap|right away|immediately|call me|tell sajan|let sajan know|pass\s+(it\s+|this\s+|the\s+message\s+)?(along|on)|बोला|फोन|सम्पर्क/i;
+
+function alertScoreFor(result, text = '') {
+  const numeric = Number(result?.score);
+  if (Number.isFinite(numeric)) {
+    return Math.max(0, Math.min(100, Math.round(numeric)));
+  }
+  const urgency = String(result?.urgency || '').toLowerCase();
+  if (urgency === 'urgent') return 85;
+  if (urgency === 'important') return 70;
+  const reason = String(result?.owner_alert_reason || '');
+  if (URGENT_PATTERN.test(`${reason} ${text || ''}`)) return 85;
+  return result?.needs_owner ? 70 : 40;
+}
+
+function scheduleReconnect() {
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    console.error('[baileys] Reconnect attempt limit reached; restart the backend manually after checking the session/network.');
+    return;
+  }
+  const attempt = ++reconnectAttempts;
+  const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** (attempt - 1), RECONNECT_MAX_DELAY_MS);
+  console.warn(`[baileys] Scheduling reconnect attempt ${attempt}/${MAX_RECONNECT_ATTEMPTS} in ${Math.round(delay / 1000)}s.`);
+  setTimeout(() => {
+    // Every throw (sync or async) is caught here, so no rejection is left unhandled.
+    Promise.resolve()
+      .then(() => initWhatsApp())
+      .catch((err) => {
+        console.error('[baileys] Reconnect attempt failed:', err);
+        scheduleReconnect();
+      });
+  }, delay);
+}
+
 export function getStatus() {
   return {
     connectionStatus,
@@ -94,12 +135,13 @@ export async function initWhatsApp() {
       console.warn(`[baileys] Connection closed. Reason: ${statusCode || lastDisconnect?.error}. Reconnecting: ${shouldReconnect}`);
 
       if (shouldReconnect) {
-        setTimeout(() => initWhatsApp(), 5000);
+        scheduleReconnect();
       } else {
         console.error('[baileys] Device logged out. Please delete the session directory and restart to scan QR code again.');
       }
     } else if (connection === 'open') {
       currentQr = null;
+      reconnectAttempts = 0;
       connectionStatus = 'connected';
       console.log(`[baileys] Connected successfully as ${sock.user?.name || sock.user?.id}!`);
     }
@@ -247,7 +289,7 @@ async function handleOfflineAutoReply({ chatId, senderId, lastMessage }) {
         chatId,
         messageId: lastMessage.message_id,
         reason: result.owner_alert_reason || 'Urgent contact message received while owner offline.',
-        score: 1,
+        score: alertScoreFor(result, lastMessage.text),
       });
       console.log(`[baileys] Urgent alert queued for desktop sync: "${result.owner_alert_reason}"`);
     }

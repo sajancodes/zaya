@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { config } from './config.js';
 import { store } from './db.js';
@@ -5,14 +6,27 @@ import { initWhatsApp, getStatus, getCurrentQr, sendMessage } from './baileys.js
 import { handleInstagramVerify, handleInstagramEvent } from './instagram.js';
 
 const app = express();
-app.use(express.json({ limit: '5mb' }));
+// Keep the exact request bytes so webhook signatures can be verified before parsing.
+app.use(express.json({
+  limit: '5mb',
+  verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); },
+}));
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[char]);
+}
 
 // Auth middleware for desktop sync endpoints
 function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  const expected = config.serverAuthToken || '';
 
-  if (!token || token !== config.serverAuthToken) {
+  const providedBuf = Buffer.from(token, 'utf-8');
+  const expectedBuf = Buffer.from(expected, 'utf-8');
+  if (!expected || providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
     return res.status(401).json({ error: 'Unauthorized: Invalid or missing server auth token' });
   }
   next();
@@ -35,7 +49,7 @@ router.get('/health', (req, res) => {
 });
 
 // 2. View QR Code in Browser (useful for VPS setup)
-router.get('/qr', (req, res) => {
+router.get('/qr', requireAuth, (req, res) => {
   const status = getStatus();
   if (status.connectionStatus === 'connected') {
     return res.send(`
@@ -44,7 +58,7 @@ router.get('/qr', (req, res) => {
         <head><title>Zaya WhatsApp Status</title><meta http-equiv="refresh" content="10"></head>
         <body style="font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 90vh; background: #0f172a; color: #f8fafc;">
           <h2 style="color: #22c55e;">&#x2714; WhatsApp is Connected!</h2>
-          <p>Connected user: <b>${status.user?.name || status.user?.id || 'Active'}</b></p>
+          <p>Connected user: <b>${escapeHtml(status.user?.name || status.user?.id || 'Active')}</b></p>
           <p>Owner status: <b>${status.isOwnerOnline ? 'Online at Desktop' : 'Offline (Auto-Reply Active)'}</b></p>
         </body>
       </html>
@@ -84,7 +98,7 @@ router.get('/qr', (req, res) => {
 });
 
 // 3. Status dashboard endpoint
-router.get('/status', (req, res) => {
+router.get('/status', requireAuth, (req, res) => {
   res.json({
     status: 'ok',
     ownerOnline: store.isOwnerOnline(),
@@ -169,6 +183,11 @@ app.use('/zaya', router);
 let server = null;
 const isTest = process.env.NODE_ENV === 'test' || process.argv.some(a => a.includes('test'));
 if (!isTest) {
+  // Fail closed: never expose the sync/status APIs with a published default token.
+  if (!config.serverAuthToken || !config.serverAuthToken.trim()) {
+    console.error('FATAL: SERVER_AUTH_TOKEN is not configured. Set a strong SERVER_AUTH_TOKEN in the environment before starting Zaya.');
+    process.exit(1);
+  }
   const listenPort = process.env.PORT || config.port;
   server = app.listen(listenPort, () => {
     console.log(`\n======================================================`);

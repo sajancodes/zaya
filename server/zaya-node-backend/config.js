@@ -30,6 +30,16 @@ function loadLocalJson(filename) {
 const localZaya = loadLocalJson('api_keys.json');
 const localIg = loadLocalJson('instagram.json');
 
+// Optional sender policy. Empty means no additional contact allowlist is configured;
+// webhook events must still pass HMAC verification regardless.
+const igAllowedSendersRaw =
+  process.env.INSTAGRAM_ALLOWED_SENDERS ||
+  (Array.isArray(localIg.allowed_senders) ? localIg.allowed_senders.join(',') : localIg.allowed_senders || '');
+const igAllowedSenders = String(igAllowedSendersRaw)
+  .split(',')
+  .map((id) => id.trim())
+  .filter(Boolean);
+
 const resolvedApiKey =
   process.env.GEMINI_API_KEY ||
   localZaya.gemini_api_key ||
@@ -50,7 +60,8 @@ export const config = {
   geminiApiKey: resolvedApiKey,
   geminiApiKeys: allApiKeys,
   geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-  serverAuthToken: process.env.SERVER_AUTH_TOKEN || 'zaya-secret-token-change-me',
+  // No published default: startup refuses to run unless an explicit token is set.
+  serverAuthToken: process.env.SERVER_AUTH_TOKEN || '',
   offlineTimeoutSeconds: parseInt(process.env.OFFLINE_TIMEOUT_SECONDS || '120', 10),
   sessionDir: process.env.SESSION_DIR || path.join(__dirname, 'session'),
   dbPath: process.env.DB_PATH || path.join(__dirname, 'data', 'zaya_server.db'),
@@ -68,6 +79,7 @@ export const config = {
     instagramAccountId:
       process.env.INSTAGRAM_ACCOUNT_ID || localIg.instagram_account_id || '17841439123967413',
     appSecret: process.env.INSTAGRAM_APP_SECRET || localIg.app_secret || '',
+    allowedSenders: igAllowedSenders,
     graphApiVersion:
       process.env.INSTAGRAM_API_VERSION || localIg.graph_api_version || 'v21.0',
     enabled: Boolean(

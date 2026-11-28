@@ -4,7 +4,6 @@ import contextvars
 import re
 import shlex
 import os
-import sys
 from dataclasses import dataclass
 
 from contextlib import contextmanager
@@ -18,10 +17,12 @@ TRUST_TOOL_OUTPUT = 'tool_output'
 TRUST_SYSTEM_EVENT = 'system_event'
 TRUST_UNKNOWN = 'unknown'
 
+# Test-runner trust must be opt-in via explicit environment markers, never
+# inferred merely from a "pytest" substring in argv (which an untrusted command
+# could supply to grant itself owner privileges).
 _in_test = bool(
     os.environ.get('PYTEST_CURRENT_TEST')
     or os.environ.get('ZAYA_TEST_RUN') == '1'
-    or ('pytest' in sys.modules and any('pytest' in a for a in sys.argv))
 )
 
 # Fail-closed: default to TRUST_UNKNOWN in production. Privileged execution requires explicit owner context.

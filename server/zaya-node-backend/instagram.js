@@ -5,6 +5,42 @@ import { generateReply } from './policy.js';
 
 const igQueues = new Map(); // senderId -> { timer, lastMessage }
 
+// Pass-along / urgent language, mirroring the desktop importance classifier's
+// 85+ voice threshold. Ordinary owner-review alerts stay below it.
+const URGENT_PATTERN = /urgent|emergency|asap|right away|immediately|call me|tell sajan|let sajan know|pass\s+(it\s+|this\s+|the\s+message\s+)?(along|on)|बोला|फोन|सम्पर्क/i;
+
+function hasValidWebhookSignature(req) {
+  const secret = config.instagram.appSecret;
+  const signature = req.headers['x-hub-signature-256'];
+  if (!secret || typeof signature !== 'string' || !signature.startsWith('sha256=')) {
+    return false;
+  }
+  const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.alloc(0);
+  const expected = `sha256=${crypto.createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+  const providedBuf = Buffer.from(signature, 'utf-8');
+  const expectedBuf = Buffer.from(expected, 'utf-8');
+  return providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function isAllowedInstagramSender(senderId) {
+  const allowed = config.instagram.allowedSenders || [];
+  if (allowed.length === 0) return true; // no contact policy configured
+  return allowed.includes(String(senderId));
+}
+
+function alertScoreFor(result, text = '') {
+  const numeric = Number(result?.score);
+  if (Number.isFinite(numeric)) {
+    return Math.max(0, Math.min(100, Math.round(numeric)));
+  }
+  const urgency = String(result?.urgency || '').toLowerCase();
+  if (urgency === 'urgent') return 85;
+  if (urgency === 'important') return 70;
+  const reason = String(result?.owner_alert_reason || '');
+  if (URGENT_PATTERN.test(`${reason} ${text || ''}`)) return 85;
+  return result?.needs_owner ? 70 : 40;
+}
+
 export async function sendInstagramMessage(recipientId, text) {
   const token = config.instagram.pageAccessToken || config.instagram.systemUserToken;
   if (!token) {
@@ -49,6 +85,12 @@ export function handleInstagramVerify(req, res) {
 }
 
 export async function handleInstagramEvent(req, res) {
+  // Verify Meta's HMAC over the raw body before dispatching anything.
+  if (!hasValidWebhookSignature(req)) {
+    console.warn('[instagram] Rejected webhook event: missing/invalid X-Hub-Signature-256 or unset app secret.');
+    return res.status(403).send('Forbidden');
+  }
+
   // Respond immediately to Meta
   res.status(200).send('EVENT_RECEIVED');
 
@@ -89,6 +131,13 @@ export async function handleInstagramEvent(req, res) {
         replyToId: message.reply_to?.mid || null,
         aiGenerated: 0,
       });
+
+      // An unverified sender can never reach this point (HMAC is checked above),
+      // and a configured contact policy further restricts who gets a reply.
+      if (!isAllowedInstagramSender(senderId)) {
+        console.log(`[instagram] Sender ${senderId} is outside the allowed-contacts policy; message stored, no reply.`);
+        continue;
+      }
 
       if (!config.autoReply) {
         console.log(`[instagram] Message from ${senderId}: Auto-reply is disabled.`);
@@ -161,7 +210,7 @@ async function handleOfflineInstagramReply({ senderId, chatId, lastMessage }) {
         chatId,
         messageId: lastMessage.message_id,
         reason: result.owner_alert_reason || 'Urgent Instagram DM received.',
-        score: 1,
+        score: alertScoreFor(result, lastMessage.text),
       });
       console.log(`[instagram] Urgent alert queued for desktop sync: "${result.owner_alert_reason}"`);
     }

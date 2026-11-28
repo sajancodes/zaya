@@ -10,7 +10,7 @@ import json
 import logging
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from services.tiktok.models import TikTokComment, TikTokConfig, TikTokMessage
@@ -50,10 +50,11 @@ class TikTokWebhookHandler(BaseHTTPRequestHandler):
         challenge = params.get("challenge", [""])[0] or params.get("hub.challenge", [""])[0]
         token = params.get("verify_token", [""])[0] or params.get("hub.verify_token", [""])[0]
 
-        # If a verify token is required and present in query, check it
+        # When a verify token is configured, it must be supplied and match.
+        # A missing token is as invalid as a mismatched one.
         expected_token = self.server_config.verify_token.strip()
-        if token and expected_token and token != expected_token:
-            logger.warning("TikTok Webhook verification failed: verify_token mismatch.")
+        if expected_token and token != expected_token:
+            logger.warning("TikTok Webhook verification failed: verify_token missing or mismatched.")
             self.send_response(403)
             self.end_headers()
             self.wfile.write(b"Forbidden")
@@ -101,7 +102,14 @@ class TikTokWebhookHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-TikTok-Signature", "")
             or self.headers.get("X-Hub-Signature-256", "")
         )
-        if client_secret and sig_header:
+        # A configured client secret makes the signature mandatory: an absent
+        # header must be rejected just like a bad HMAC.
+        if client_secret:
+            if not sig_header:
+                logger.warning("Missing TikTok signature header; incoming webhook rejected.")
+                self.send_response(403)
+                self.end_headers()
+                return
             if sig_header.startswith("sha256="):
                 provided_sig = sig_header[7:]
             else:

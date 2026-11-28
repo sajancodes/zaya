@@ -54,10 +54,10 @@ def is_admin_enabled() -> bool:
 
 
 def is_login_rate_limited(client_ip: str) -> bool:
-    """Check if the requesting client IP has exceeded the failed login threshold."""
+    """Check whether prior *failed* logins have exhausted the quota (read only)."""
     if firebase_enabled():
-        from web.shared_limits import consume
-        return consume(client_ip, 'admin-login', _LOGIN_RATE_LIMIT_MAX, _LOGIN_RATE_LIMIT_WINDOW)
+        from web.shared_limits import peek
+        return peek(client_ip, 'admin-login', _LOGIN_RATE_LIMIT_WINDOW) >= _LOGIN_RATE_LIMIT_MAX
     if not client_ip:
         return False
     now = time.monotonic()
@@ -69,8 +69,12 @@ def is_login_rate_limited(client_ip: str) -> bool:
 
 
 def record_login_failure(client_ip: str) -> None:
-    """Record a failed login attempt for the client IP."""
-    if firebase_enabled() or not client_ip:
+    """Consume one quota unit only after credentials fail verification."""
+    if not client_ip:
+        return
+    if firebase_enabled():
+        from web.shared_limits import consume
+        consume(client_ip, 'admin-login', _LOGIN_RATE_LIMIT_MAX, _LOGIN_RATE_LIMIT_WINDOW)
         return
     now = time.monotonic()
     with _login_lock:
@@ -82,7 +86,11 @@ def record_login_failure(client_ip: str) -> None:
 
 def clear_login_failures(client_ip: str) -> None:
     """Reset failed login attempts for client IP upon successful authentication."""
-    if firebase_enabled() or not client_ip:
+    if not client_ip:
+        return
+    if firebase_enabled():
+        from web.shared_limits import clear
+        clear(client_ip, 'admin-login', _LOGIN_RATE_LIMIT_WINDOW)
         return
     with _login_lock:
         _login_attempts.pop(client_ip, None)
@@ -120,8 +128,8 @@ def verify_admin_credentials(username: str, password: str) -> bool:
     target_user = os.environ.get("ADMIN_USER", "owner").strip()
     target_pw = os.environ.get("ADMIN_PASSWORD", "").strip()
 
-    if hmac.compare_digest(clean_user, target_user):
-        return hmac.compare_digest(password, target_pw)
+    if hmac.compare_digest(clean_user.encode('utf-8'), target_user.encode('utf-8')):
+        return hmac.compare_digest(password.encode('utf-8'), target_pw.encode('utf-8'))
     return False
 
 

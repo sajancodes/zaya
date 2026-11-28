@@ -112,9 +112,17 @@ app.add_middleware(
 @app.middleware('http')
 async def security_headers(request: Request, call_next):
     if request.url.path.startswith('/api/admin/') and request.method == 'POST':
-        origin = request.headers.get('origin')
-        if origin and origin not in ALLOWED_ORIGINS and origin != str(request.base_url).rstrip('/'):
-            return JSONResponse({'detail': 'Cross-origin administration is forbidden.'}, status_code=403)
+        # Cookie-authenticated admin writes must be same-origin. Bearer clients
+        # (workflow/server-to-server) are explicitly exempt.
+        has_bearer = request.headers.get('authorization', '').lower().startswith('bearer ')
+        if not has_bearer:
+            origin = request.headers.get('origin')
+            sec_fetch_site = request.headers.get('sec-fetch-site')
+            expected_origin = str(request.base_url).rstrip('/')
+            if not origin or (origin not in ALLOWED_ORIGINS and origin != expected_origin):
+                return JSONResponse({'detail': 'Cross-origin administration is forbidden.'}, status_code=403)
+            if sec_fetch_site and sec_fetch_site != 'same-origin':
+                return JSONResponse({'detail': 'Cross-origin administration is forbidden.'}, status_code=403)
     response = await call_next(request)
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'

@@ -176,16 +176,34 @@ class ServerSyncWorker:
                     logger.warning("Error ingesting synced message %s: %s", item.get("message_id"), e)
 
         if alerts:
+            urgent = []
             for alert in alerts:
                 synced_alert_ids.append(alert["alert_id"])
-                reason = alert.get("reason", "Urgent message received while offline")
+                reason = str(alert.get("reason", "Urgent message received while offline"))[:160]
+                raw_score = alert.get("score", alert.get("importance_score"))
+                try:
+                    score = int(raw_score)
+                except (TypeError, ValueError):
+                    score = 0
                 bus.publish("system.warning", summary=f"Zaya Offline Alert: {reason}")
+                if score >= 70 or alert.get("notify_owner") or alert.get("pass_along"):
+                    urgent.append((score, reason))
+            urgent.sort(key=lambda entry: entry[0], reverse=True)
 
-            # Notify owner via speech/banner
-            bus.publish(
-                "voice.speak",
-                text=f"Welcome back Sajan! While you were away, Zaya noted {len(messages)} messages and queued {len(alerts)} alerts.",
-            )
+            # Voice the actual urgent / pass-along alerts (with their scores),
+            # not just a count that hides what needed attention.
+            if urgent:
+                details = [
+                    f"{reason}" + (f", priority {score}" if score else "")
+                    for score, reason in urgent[:3]
+                ]
+                voice = "Welcome back Sajan! While you were away: " + "; ".join(details) + "."
+            else:
+                voice = (
+                    f"Welcome back Sajan! While you were away, Zaya noted "
+                    f"{len(messages)} messages and queued {len(alerts)} alerts."
+                )
+            bus.publish("voice.speak", text=voice)
 
         if synced_msg_ids or synced_alert_ids:
             self.client.acknowledge_sync(synced_msg_ids, synced_alert_ids)

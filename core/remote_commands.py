@@ -95,9 +95,14 @@ class RemoteCommandGate:
             self._prune(now)
             if request_id:
                 existing = self._commands.get(request_id)
-                if existing is not None and existing.device_id != device_id:
-                    return None, 'rejected'
                 if existing is not None:
+                    # A request id is only a duplicate of the very same command.
+                    # A collision with different text/source/device is a spoofed
+                    # or misrouted request — reject it instead of handing back
+                    # the old command (which could be executed again).
+                    if (existing.text != body or existing.source != source
+                            or existing.device_id != device_id):
+                        return None, 'rejected'
                     self.duplicates += 1
                     return existing, 'duplicate'
             else:
