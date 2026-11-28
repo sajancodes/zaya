@@ -1,6 +1,9 @@
 """Transparent taskbar sprite; all desktop interaction stays on Qt's thread."""
 import json
+import logging
+import os
 import random
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -12,6 +15,8 @@ from PyQt6.QtWidgets import QWidget, QApplication, QMenu, QSystemTrayIcon, QDial
 from core.event_bus import bus
 from core.zayabar_config import CONFIG_PATH, EMOTIONS, load_config, asset_path, local_path
 from services.companion_bubble import CompanionBubble
+
+logger = logging.getLogger(__name__)
 
 
 class ZayaBar(QWidget):
@@ -330,9 +335,24 @@ class ZayaBar(QWidget):
         self.position_on_taskbar()
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps({'horizontal_position': self.config['horizontal_position']}), encoding='utf-8')
-        except OSError:
-            pass
+            temp_fd, temp_path = tempfile.mkstemp(
+                dir=str(self.state_path.parent), prefix="zayabar_state_", suffix=".tmp")
+            try:
+                with os.fdopen(temp_fd, "w", encoding="utf-8") as stream:
+                    json.dump({'horizontal_position': self.config['horizontal_position']}, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp_path, self.state_path)
+            except Exception:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                raise
+        except OSError as error:
+            logger.warning("Could not save ZayaBar state to %s: %s", self.state_path, error)
+            try:
+                self.main_window._log_sig.emit(f'ERR: Could not save character position: {error}')
+            except Exception:
+                pass
 
     def reload_config(self):
         try:

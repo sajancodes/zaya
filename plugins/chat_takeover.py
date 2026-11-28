@@ -34,13 +34,11 @@ import asyncio
 import base64
 import io
 import json
+import platform
 import re
 import sys
 import threading
 import time
-from pathlib import Path
-
-BASE_DIR = Path(__file__).resolve().parent.parent
 
 PLUGIN = {
     "name": "chat_takeover",
@@ -161,15 +159,40 @@ _LIVE_SYSTEM = (
 )
 
 
-# ── config helpers (same pattern as actions/screen_processor.py) ─────────────
+# ── config helpers ──────────────────────────────────────────────────────────
 
 def _config() -> dict:
+    """Use the shared, frozen-install-aware config reader (keys decrypted)."""
     try:
-        return json.loads(
-            (BASE_DIR / "config" / "api_keys.json").read_text(encoding="utf-8")
-        )
+        from memory.config_manager import load_api_keys
+        return load_api_keys()
     except Exception:
         return {}
+
+
+def _gemini_key() -> str:
+    try:
+        from memory.config_manager import get_gemini_key
+        return get_gemini_key() or ""
+    except Exception:
+        return str(_config().get("gemini_api_key") or "")
+
+
+def _os_name() -> str:
+    system = platform.system().lower()
+    return "mac" if system == "darwin" else (system if system in ("windows", "linux") else "linux")
+
+
+def _plugin_setting(key: str, default=None):
+    """Prefer the namespaced plugin setting, then a legacy top-level key."""
+    try:
+        from memory.config_manager import get_plugin_setting
+        value = get_plugin_setting("chat_takeover", key, None)
+        if value is not None:
+            return value
+    except Exception:
+        pass
+    return _config().get(key, default)
 
 
 # ── module state (persists across run() calls — loader imports us once) ──────
@@ -276,7 +299,8 @@ class _LiveEngine:
                     sliding_window=gtypes.SlidingWindow())
         except AttributeError:
             pass
-        model = (_config().get("chat_takeover_live_model")
+        model = (_plugin_setting("live_model")
+                 or _config().get("chat_takeover_live_model")
                  or getattr(sys.modules.get("main"), "LIVE_MODEL", None)
                  or _LIVE_MODEL)
         self._cm = self._client.aio.live.connect(
@@ -506,8 +530,9 @@ def _takeover_loop(user_instruction: str, duration_s: float, player,
         except Exception:
             pass
 
-    api_key = _config().get("gemini_api_key", "")
-    os_name = _config().get("os_system", "windows").lower()
+    api_key = _gemini_key()
+    configured_os = str(_config().get("os_system") or "").strip().lower()
+    os_name = configured_os if configured_os in ("windows", "mac", "linux") else _os_name()
     ended   = "finished"
     engine  = None
 
@@ -521,7 +546,7 @@ def _takeover_loop(user_instruction: str, duration_s: float, player,
         if user_instruction:
             system += (f'\nExtra instruction from the user for how to reply: '
                        f'"{user_instruction}"')
-        if _config().get("chat_takeover_engine", "live") == "rest":
+        if str(_plugin_setting("engine", _config().get("chat_takeover_engine", "live"))).lower() == "rest":
             engine = _RestEngine(api_key, user_instruction)
             _state["engine"] = "rest"
         else:
@@ -731,7 +756,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                 return ("I'm already handling that conversation, sir — say "
                         "the word if you want it back.")
 
-            if not _config().get("gemini_api_key"):
+            if not _gemini_key():
                 return "I can't take over the chat — no API key is configured."
             try:
                 import mss        # noqa: F401

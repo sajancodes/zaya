@@ -61,12 +61,14 @@ def extract_project_name(title: str, process_name: str) -> str:
         return ""
 
     if proc in _IDE_PROCESSES:
-        # VS Code style: "file_or_folder - workspace - Visual Studio Code" or "[Extension] - folder"
+        # IDE titles put the workspace first ("workspace - file - Visual Studio
+        # Code"); the trailing segment is usually just the open filename. Only
+        # when there is a single segment is that segment all we have to go on.
         parts = [p.strip() for p in clean.split(" - ") if p.strip()]
         if len(parts) >= 2:
-            return parts[-1]
-        if parts:
             return parts[0]
+        if parts:
+            return parts[-1]
 
     return ""
 

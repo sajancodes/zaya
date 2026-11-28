@@ -25,13 +25,35 @@ _CPU_STREAK = 3
 
 # ── NVML DLL cache (Windows: nvml.dll, Linux: libnvidia-ml.so.1) ─────────────
 _nvml_lib: object = None
-_nvml_ok:  object = None   # None=untested  True=works  False=unavailable
+_nvml_ok:  object = None   # None=untested  True=works  False=failed (retry later)
+_NVML_RETRY_MIN = 60.0
+_NVML_RETRY_MAX = 600.0
+_nvml_backoff  = _NVML_RETRY_MIN
+_nvml_retry_at = 0.0
+
+
+def _nvml_fail() -> None:
+    """Mark NVML unavailable temporarily; a driver may appear later."""
+    global _nvml_lib, _nvml_ok, _nvml_backoff, _nvml_retry_at
+    _nvml_lib = None
+    _nvml_ok = False
+    _nvml_retry_at = time.monotonic() + _nvml_backoff
+    _nvml_backoff = min(_NVML_RETRY_MAX, _nvml_backoff * 2)
+
+
+def _nvml_succeed() -> None:
+    global _nvml_ok, _nvml_backoff
+    _nvml_ok = True
+    _nvml_backoff = _NVML_RETRY_MIN
 
 
 def _nvml_gpu() -> float:
     """GPU utilisation via NVML — zero subprocess on all platforms."""
     global _nvml_lib, _nvml_ok
-    if _nvml_ok is False:
+    # A driver/library can be absent at startup and installed (or become
+    # initialisable) later. Retry with exponential backoff instead of latching
+    # a one-way "unavailable" flag for the life of the process.
+    if _nvml_ok is False and time.monotonic() < _nvml_retry_at:
         return -1.0
     try:
         class _Util(ctypes.Structure):
@@ -58,17 +80,17 @@ def _nvml_gpu() -> float:
                     continue
 
         if _nvml_lib is None:
-            _nvml_ok = False
+            _nvml_fail()
             return -1.0
 
         dev = ctypes.c_void_p()
         _nvml_lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev))
         u = _Util()
         _nvml_lib.nvmlDeviceGetUtilizationRates(dev, ctypes.byref(u))
-        _nvml_ok = True
+        _nvml_succeed()
         return float(u.gpu)
     except Exception:
-        _nvml_ok = False
+        _nvml_fail()
         return -1.0
 
 

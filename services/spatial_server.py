@@ -1,10 +1,13 @@
 """Optional loopback renderer service. Never accepts system commands from a page."""
 import asyncio
+import logging
 import secrets
 import socket
 import threading
 from contextlib import suppress
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 def _resolve_renderer_root():
     from core.runtime_paths import get_resource_dir, get_app_root
@@ -115,7 +118,8 @@ def make_app(session,token):
 def start():
     global _server,_thread,_url
     with _lock:
-        if _thread and _thread.is_alive():
+        if _thread is not None and _thread.is_alive():
+            logger.warning("Spatial server thread is still running; refusing to start a second instance.")
             return _url
         if not (ROOT/'index.html').is_file():
             raise RuntimeError('Build spatial_renderer with npm install and npm run build first.')
@@ -139,11 +143,16 @@ def stop():
                 from core.spatial.spatial_session import session
                 session.save()
             except Exception as e:
-                import logging
-                logging.getLogger("services.spatial_server").warning("Failed to save spatial session on stop: %s", e)
+                logger.warning("Failed to save spatial session on stop: %s", e)
             _server.should_exit = True
         if _thread is not None:
             _thread.join(3)
+            if _thread.is_alive():
+                # Keep the handles so start() refuses to launch a second
+                # server socket while the old one may still be running.
+                logger.warning("Spatial server thread %s did not exit after join; keeping handle.",
+                               _thread.name)
+                return
         _server = None
         _thread = None
         _url = ''

@@ -54,6 +54,22 @@ def _opt_upper(value, allowed: tuple[str, ...]) -> Optional[str]:
     return v if v in allowed else None
 
 
+def _run_module_init(module, logger: Callable[[str], None]) -> None:
+    """Run a discovered action's explicit initializer, if it declares one.
+
+    Actions that need to coordinate with other modules must do so here rather
+    than at import time; discovery is the one place that is always safe.
+    """
+    init = getattr(module, "initialize", None)
+    if not callable(init):
+        return
+    try:
+        init()
+    except Exception as exc:
+        logger(f"Action initializer failed in {getattr(module, '__file__', '?')}: {exc}")
+        traceback.print_exc()
+
+
 @dataclass
 class ActionRecord:
     name: str
@@ -152,6 +168,7 @@ class ActionRegistry:
             else:
                 sys.modules.pop(module_name, None)
             raise
+        _run_module_init(module, self._logger)
 
         module_tools = []
         if getattr(module, "TOOLS", None) is not None and isinstance(module.TOOLS, list):
@@ -223,16 +240,27 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict | None = None) -> st
         call_kwargs.update(kwargs)
         return fn(**call_kwargs)
 
-    # Check if parameters dictionary keys overlap with handler's declared parameter names
+    # Bind every declared non-context parameter. Values come from the tool
+    # call first, then from that parameter's declared default. Critically,
+    # contextual keys (player/speak/response/session_memory) are excluded so a
+    # tool payload can never masquerade as runtime context.
     if isinstance(parameters, dict):
-        matching_args = {}
-        for p_name in sig.parameters:
+        declared_kwargs = {}
+        for p_name, param in sig.parameters.items():
+            if p_name in _CTX_KEYS or p_name in ("parameters", "params"):
+                continue
+            if param.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.KEYWORD_ONLY):
+                continue
             if p_name in parameters:
-                matching_args[p_name] = parameters[p_name]
-        if matching_args:
-            matching_args.update(kwargs)
-            return fn(**matching_args)
+                declared_kwargs[p_name] = parameters[p_name]
+            elif param.default is not inspect.Parameter.empty:
+                declared_kwargs[p_name] = param.default
+        if declared_kwargs:
+            declared_kwargs.update(kwargs)
+            return fn(**declared_kwargs)
 
+    # Positional fallback only when nothing could be matched by name/default.
     if sig.parameters:
         return fn(parameters, **kwargs)
     return fn(**kwargs)
@@ -294,20 +322,24 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
             continue
         try:
             module_name = f"actions.{path.stem}"
-            # Reuse the already-imported module when present so handlers are the
-            # same objects the rest of the app holds.
-            module = sys.modules.get(module_name)
-            if module is None:
-                spec = importlib.util.spec_from_file_location(module_name, path)
-                if spec is None or spec.loader is None:
-                    raise ImportError("could not build import spec")
-                module = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = module
-                try:
-                    spec.loader.exec_module(module)
-                except Exception:
+            # Always execute a fresh module bound to *this* file. Reusing a
+            # stale sys.modules entry can silently register an old handler
+            # (with old constants/state) even after the file changed.
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError("could not build import spec")
+            old_module = sys.modules.get(module_name)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                if old_module is not None:
+                    sys.modules[module_name] = old_module
+                else:
                     sys.modules.pop(module_name, None)
-                    raise
+                raise
+            _run_module_init(module, logger)
 
             module_tools = []
             if getattr(module, "TOOLS", None) is not None and isinstance(module.TOOLS, list):

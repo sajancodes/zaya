@@ -9,9 +9,13 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import os
+import shutil
+import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -65,15 +69,49 @@ class HabitEngine:
         self._min_occurrences: int = 3
         self._load()
 
-    def _load(self) -> None:
+    def _quarantine(self, reason: str) -> None:
+        """Move a malformed store aside so the next save cannot destroy it."""
+        if not self._path.exists():
+            return
         try:
-            if self._path.exists():
-                data = json.loads(self._path.read_text(encoding="utf-8"))
-                for r_data in data.get("routines", []):
-                    steps = [RoutineStep(**s) for s in r_data.pop("steps", [])]
-                    self._routines[r_data["id"]] = Routine(**r_data, steps=steps)
-        except Exception as e:
-            logger.debug("[HabitEngine] Load error: %s", e)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            dest = self._path.with_suffix(f".corrupt_{stamp}.bak")
+            self._path.replace(dest)
+            logger.warning("[HabitEngine] Quarantined malformed store %s at %s: %s",
+                           self._path, dest, reason)
+        except OSError as exc:
+            logger.warning("[HabitEngine] Could not quarantine malformed store %s: %s",
+                           self._path, exc)
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("habits store must be a JSON object")
+            routines_data = data.get("routines", [])
+            if not isinstance(routines_data, list):
+                raise ValueError("'routines' must be a list")
+            loaded: Dict[str, Routine] = {}
+            for r_data in routines_data:
+                if not isinstance(r_data, dict):
+                    raise ValueError("routine record must be an object")
+                record = dict(r_data)
+                steps_data = record.pop("steps", [])
+                if not isinstance(steps_data, list):
+                    raise ValueError("routine steps must be a list")
+                steps = []
+                for step_data in steps_data:
+                    if not isinstance(step_data, dict):
+                        raise ValueError("routine step must be an object")
+                    steps.append(RoutineStep(**step_data))
+                loaded[record["id"]] = Routine(**record, steps=steps)
+        except Exception as exc:
+            logger.warning("[HabitEngine] Load error: %s", exc)
+            self._quarantine(str(exc))
+            return
+        self._routines = loaded
 
     def _save(self) -> None:
         with self._lock:
@@ -85,11 +123,26 @@ class HabitEngine:
                         for r in self._routines.values()
                     ]
                 }
-                temp = self._path.with_suffix(".tmp")
-                temp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                temp.replace(self._path)
+                bak = self._path.with_suffix(".json.bak")
+                if self._path.exists():
+                    try:
+                        shutil.copy2(self._path, bak)
+                    except OSError as exc:
+                        logger.warning("[HabitEngine] Could not refresh backup %s: %s", bak, exc)
+                temp_fd, temp_path = tempfile.mkstemp(
+                    dir=str(self._path.parent), prefix="habits_", suffix=".tmp")
+                try:
+                    with os.fdopen(temp_fd, "w", encoding="utf-8") as stream:
+                        json.dump(payload, stream, indent=2)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temp_path, self._path)
+                except Exception:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                    raise
             except Exception as e:
-                logger.debug("[HabitEngine] Save error: %s", e)
+                logger.warning("[HabitEngine] Save error: %s", e)
 
     # ── Event Logging & Sequence Detection ──────────────────────────────────
 

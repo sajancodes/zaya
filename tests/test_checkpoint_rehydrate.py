@@ -15,7 +15,10 @@ def test_simulated_checkpoint_reset_rehydrates_project(tmp_path):
     # Construct service targeting our test file
     service = ProjectAwarenessService(persisted_path=state_file)
 
+    empty_index = tmp_path / "projects.json"
+    empty_index.write_text(json.dumps({}), encoding="utf-8")
     with patch("core.project_awareness._awareness", service), \
+         patch("memory.project_index.INDEX_PATH", empty_index), \
          patch("core.workspace_context.tracker.snapshot", return_value={"project_name": ""}):
 
         # Simulate checkpoint reset logic as found in main.py ~3312

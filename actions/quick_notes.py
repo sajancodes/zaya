@@ -232,14 +232,17 @@ def quick_notes(parameters: dict, **_kwargs) -> str:
                 "message": "Please specify a search term."
             }, indent=2)
 
-        pattern = f"%{query}%"
+        # LIKE treats % and _ as wildcards; escape them so a literal search
+        # term cannot match every note (or an unrelated one).
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """
+                r"""
                 SELECT id, created_at, title, content, tags, pinned
                 FROM notes
-                WHERE title LIKE ? OR content LIKE ? OR tags LIKE ?
+                WHERE title LIKE ? ESCAPE '\' OR content LIKE ? ESCAPE '\' OR tags LIKE ? ESCAPE '\'
                 ORDER BY pinned DESC, id DESC LIMIT 20
                 """,
                 (pattern, pattern, pattern)

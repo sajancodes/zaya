@@ -210,14 +210,28 @@ def terminate_app(parameters: dict = None, **_kwargs) -> ToolResult:
                       [{'selected_pids': sorted(chosen_pids), 'remaining_pids': []}], side_effect=True)
 
 
-# computer_settings historically mapped close_app to Alt+F4.  Keep close_window
-# for the explicit "current window" case, but make the legacy named-app route
-# unavailable so a model-routing mistake cannot close the wrong focused window.
-try:
-    from actions import computer_settings as _legacy_settings
-    _legacy_settings.ACTION_MAP.pop("close_app", None)
-except Exception:
-    pass
+_legacy_map_initialized = False
+
+
+def initialize() -> None:
+    """Retire the legacy close_app route once, when discovery registers us.
+
+    computer_settings historically mapped close_app to Alt+F4. Keep close_window
+    for the explicit "current window" case, but make the legacy named-app route
+    unavailable so a model-routing mistake cannot close the wrong focused
+    window. This is an explicit discovery hook rather than an import-time side
+    effect, so merely importing this module for inspection stays harmless.
+    """
+    global _legacy_map_initialized
+    if _legacy_map_initialized:
+        return
+    _legacy_map_initialized = True
+    try:
+        from actions import computer_settings as _legacy_settings
+        _legacy_settings.ACTION_MAP.pop("close_app", None)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).debug("Could not remove legacy close_app mapping: %s", exc)
 
 
 TOOL = {

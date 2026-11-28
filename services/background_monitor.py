@@ -117,8 +117,6 @@ def check_all() -> list[str]:
         try:
             results = _ddg_news(topic, max_results=5)
             if not results:
-                monitors[slug]["last_check"] = today
-                changed = True
                 continue
 
             top   = results[0]
@@ -127,9 +125,6 @@ def check_all() -> list[str]:
                 continue
 
             h = _title_hash(title)
-            monitors[slug]["last_check"] = today
-            changed = True
-
             if h == data.get("last_hash"):
                 continue                 # same headline as last check — no alert
 
@@ -147,6 +142,12 @@ def check_all() -> list[str]:
 
         except Exception as e:
             print(f"[Monitor] ⚠️ Check failed for '{topic}': {e}")
+        finally:
+            # Mark the day's check as done even on empty results, a missing
+            # title or a network error; otherwise every startup re-checks the
+            # topic and the failure is repeated forever.
+            monitors[slug]["last_check"] = today
+            changed = True
 
     if changed:
         _save(monitors)

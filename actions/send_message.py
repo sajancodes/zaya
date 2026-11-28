@@ -1,9 +1,7 @@
-import json
+import platform
 import subprocess
 from core.tool_result import ToolResult
-import sys
 import time
-from pathlib import Path
 
 try:
     import pyautogui
@@ -19,19 +17,19 @@ try:
 except ImportError:
     _PYPERCLIP = False
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
-
 def _get_os() -> str:
-    try:
-        cfg = json.loads(
-            (_base_dir() / "config" / "api_keys.json").read_text(encoding="utf-8")
-        )
-        return cfg.get("os_system", "windows").lower()
-    except Exception:
-        return "windows"
+    """Normalised OS key for hotkeys and app launchers.
+
+    The running platform is authoritative — probing a config file next to the
+    executable is unreliable in frozen installs (and used to default every
+    non-Windows machine to Windows shortcuts).
+    """
+    system = platform.system().lower()
+    if system == "darwin":
+        return "mac"
+    if system in ("windows", "linux"):
+        return system
+    return "linux"
 
 
 def _require_pyautogui():

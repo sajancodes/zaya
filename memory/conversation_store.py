@@ -105,13 +105,21 @@ class ConversationStore:
         with self.connect() as db:
             rows = db.execute('SELECT id,role,text,created FROM messages ORDER BY id DESC LIMIT ?',
                               (max(1, min(int(limit), 100)),)).fetchall()
+        # Allocate the character budget from the newest turn backwards so the
+        # most recent context is always complete. Whole messages are kept where
+        # they fit; an older message that does not fit keeps its most recent
+        # tail (the direction is deliberate and documented) rather than being
+        # dropped entirely.
         result, remaining = [], max_chars
         for ident, role, text, created in rows:
             if remaining <= 0:
                 break
-            text = text[-remaining:]
-            remaining -= len(text)
-            result.append({'id': ident, 'role': role, 'text': text, 'created': created})
+            if len(text) <= remaining:
+                kept = text
+            else:
+                kept = text[-remaining:]
+            remaining -= len(kept)
+            result.append({'id': ident, 'role': role, 'text': kept, 'created': created})
         return list(reversed(result))
 
     def search(self, query, limit=12):

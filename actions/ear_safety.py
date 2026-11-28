@@ -8,14 +8,19 @@ modes that balance media levels and suppress jarring desktop interruptions.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, Optional
 
 from core.execution_policy import require_owner
 
+logger = logging.getLogger(__name__)
+
 _CONFIG_PATH = Path("memory") / "ear_safety.json"
 _DEFAULT_CEILING = 75  # 75% max safety ceiling by default
+_WHISPER_CEILING = 15  # Whisper/Night mode locks both volume and ceiling here
 
 
 def _load_safety_config() -> Dict[str, Any]:
@@ -29,20 +34,34 @@ def _load_safety_config() -> Dict[str, Any]:
         with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, dict):
+                whisper = bool(data.get("whisper_mode", False))
+                ceiling = _WHISPER_CEILING if whisper else int(
+                    data.get("max_volume_percent", _DEFAULT_CEILING))
                 return {
                     "enabled": bool(data.get("enabled", True)),
-                    "max_volume_percent": int(data.get("max_volume_percent", _DEFAULT_CEILING)),
-                    "whisper_mode": bool(data.get("whisper_mode", False)),
+                    "max_volume_percent": ceiling,
+                    "whisper_mode": whisper,
                 }
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Could not load ear safety config from %s: %s", _CONFIG_PATH, exc)
     return {"enabled": True, "max_volume_percent": _DEFAULT_CEILING, "whisper_mode": False}
 
 
 def _save_safety_config(config: Dict[str, Any]) -> None:
     _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+    temp_fd, temp_path = tempfile.mkstemp(
+        dir=str(_CONFIG_PATH.parent), prefix="ear_safety_", suffix=".tmp")
+    try:
+        with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, _CONFIG_PATH)
+    except Exception as exc:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        logger.warning("Could not save ear safety config to %s: %s", _CONFIG_PATH, exc)
+        raise
 
 
 def _get_master_volume() -> Optional[int]:
@@ -86,7 +105,8 @@ def ear_safety(parameters: dict, **_kwargs) -> str:
     # 1. Status Query
     if action in ("status", "check", "summary"):
         cur_str = f"{current_vol}%" if current_vol is not None else "Unknown"
-        mode_str = "Whisper Mode (15% limit)" if cfg.get("whisper_mode") else f"Ceiling at {cfg['max_volume_percent']}%"
+        mode_str = (f"Whisper Mode ({cfg['max_volume_percent']}% limit)"
+                    if cfg.get("whisper_mode") else f"Ceiling at {cfg['max_volume_percent']}%")
         guard_str = "ACTIVE" if cfg.get("enabled") else "DISABLED"
 
         summary = (
@@ -126,11 +146,11 @@ def ear_safety(parameters: dict, **_kwargs) -> str:
     # 3. Whisper / Night Mode
     if action in ("whisper", "whisper_mode", "night", "night_mode"):
         cfg["whisper_mode"] = True
-        cfg["max_volume_percent"] = 25
+        cfg["max_volume_percent"] = _WHISPER_CEILING
         cfg["enabled"] = True
         _save_safety_config(cfg)
 
-        _set_master_volume(15)
+        _set_master_volume(_WHISPER_CEILING)
         # Also engage DND if focus_mode module is available
         try:
             from actions.focus_mode import _set_windows_quiet_hours_state
@@ -138,8 +158,15 @@ def ear_safety(parameters: dict, **_kwargs) -> str:
         except Exception:
             pass
 
-        summary = "Whisper Mode activated: Master volume set to 15%, safety ceiling locked at 25%, and Do Not Disturb engaged for quiet listening, sir."
-        return json.dumps({"status": "success", "summary": summary, "volume_percent": 15, "ceiling": 25}, indent=2)
+        summary = (
+            f"Whisper Mode activated: Master volume set to {_WHISPER_CEILING}%, "
+            f"safety ceiling locked at {_WHISPER_CEILING}%, and Do Not Disturb "
+            "engaged for quiet listening, sir."
+        )
+        return json.dumps({
+            "status": "success", "summary": summary,
+            "volume_percent": _WHISPER_CEILING, "ceiling": _WHISPER_CEILING,
+        }, indent=2)
 
     # 4. Normal / Daytime Audio Mode
     if action in ("normal", "normal_mode", "daytime"):

@@ -80,9 +80,14 @@ def test_rehydrate_restores_active_project(tmp_path):
         "last_known_project": "GammaEngine",
     }), encoding="utf-8")
 
-    # Start a fresh service instance without live workspace
+    # Start a fresh service instance without live workspace. The real project
+    # index must be isolated too: its registered projects are fresh (non-stale,
+    # confidence 0.8) and would outrank the persisted project (stale, 0.75).
     service = ProjectAwarenessService(persisted_path=persisted_path)
-    with patch("core.workspace_context.tracker.snapshot", return_value={"project_name": ""}):
+    empty_index = tmp_path / "projects.json"
+    empty_index.write_text(json.dumps({}), encoding="utf-8")
+    with patch("memory.project_index.INDEX_PATH", empty_index), \
+         patch("core.workspace_context.tracker.snapshot", return_value={"project_name": ""}):
         snap = service.rehydrate()
         assert snap["active_project"] == "GammaEngine"
         assert service.active_project() == "GammaEngine"

@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
 from core.execution_policy import require_owner
+
+logger = logging.getLogger(__name__)
 
 _DB_PATH = Path("memory") / "focus_sessions.db"
 _ACTIVE_SESSION_FILE = Path("memory") / "active_focus.json"
@@ -100,16 +104,30 @@ def _get_active_session() -> Optional[Dict[str, Any]]:
 
 
 def _save_active_session(session_data: Optional[Dict[str, Any]]) -> None:
-    _ACTIVE_SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
     if session_data is None:
         if _ACTIVE_SESSION_FILE.exists():
             try:
                 _ACTIVE_SESSION_FILE.unlink()
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Could not remove active focus session file %s: %s",
+                               _ACTIVE_SESSION_FILE, exc)
         return
-    with open(_ACTIVE_SESSION_FILE, "w", encoding="utf-8") as f:
-        json.dump(session_data, f, indent=2)
+
+    _ACTIVE_SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp_fd, temp_path = tempfile.mkstemp(
+        dir=str(_ACTIVE_SESSION_FILE.parent), prefix="focus_active_", suffix=".tmp")
+    try:
+        with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+            json.dump(session_data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, _ACTIVE_SESSION_FILE)
+    except Exception as exc:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        logger.warning("Could not save active focus session to %s: %s",
+                       _ACTIVE_SESSION_FILE, exc)
+        raise
 
 
 def _list_app_notification_rules() -> List[Dict[str, Any]]:
@@ -220,6 +238,24 @@ def focus_mode(parameters: dict, **_kwargs) -> str:
     # 2. Start Focus Session
     if action in ("start", "on", "activate", "begin"):
         active = _get_active_session()
+        if active:
+            # Never stack sessions. A chained start used to overwrite the
+            # original prev_dnd_state with the DND-on state set by the first
+            # session, so stopping the second one left DND permanently on.
+            goal_existing = active.get("goal") or "Deep work"
+            start_ts = active.get("start_ts", time.time())
+            elapsed_mins = round((time.time() - start_ts) / 60.0, 1)
+            target_mins = active.get("target_minutes", 25)
+            return json.dumps({
+                "status": "already_active",
+                "active": True,
+                "summary": (
+                    f"A focus session is already active on '{goal_existing}' "
+                    f"({elapsed_mins}m / {target_mins}m). Stop it before starting a new one."
+                ),
+                "session": active,
+            }, indent=2)
+
         target_minutes = int(parameters.get("duration_minutes") or parameters.get("duration") or 25)
         goal = str(parameters.get("goal") or parameters.get("topic") or "Deep focus work").strip()
         set_dnd = parameters.get("set_dnd", True)

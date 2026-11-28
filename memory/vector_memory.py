@@ -115,6 +115,7 @@ class SemanticVectorMemory:
         self.dim = dim
         self._lock = threading.RLock()
         self._init_db()
+        self._reconcile_dimensions()
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +129,39 @@ class SemanticVectorMemory:
             try:
                 con.executescript(_SCHEMA)
                 con.commit()
+            finally:
+                con.close()
+
+    def _reconcile_dimensions(self) -> None:
+        """Re-embed rows written with a different dimension at startup.
+
+        Comparing a query of one width with a stored vector of another is
+        either a shape error (numpy) or a silently truncated dot product
+        (pure Python), both of which corrupt ranking.
+        """
+        with self._lock:
+            con = self._connect()
+            try:
+                mismatches = con.execute(
+                    "SELECT id, text, dim FROM vectors WHERE dim != ?", (self.dim,)
+                ).fetchall()
+                for row in mismatches:
+                    try:
+                        vec = compute_embedding(row["text"], self.dim)
+                        con.execute(
+                            "UPDATE vectors SET dim = ?, embedding = ? WHERE id = ?",
+                            (self.dim, _pack_vector(vec), row["id"]),
+                        )
+                    except Exception as exc:
+                        logger.warning("Dropping incompatible vector row %s (dim %s): %s",
+                                       row["id"], row["dim"], exc)
+                        con.execute(
+                            "DELETE FROM vector_edges WHERE source_id = ? OR target_id = ?",
+                            (row["id"], row["id"]),
+                        )
+                        con.execute("DELETE FROM vectors WHERE id = ?", (row["id"],))
+                if mismatches:
+                    con.commit()
             finally:
                 con.close()
 
@@ -185,7 +219,11 @@ class SemanticVectorMemory:
         now = time.time()
         for r in rows:
             other_id = r["id"]
-            other_vec = _unpack_vector(r["embedding"], r["dim"])
+            try:
+                other_vec = _unpack_vector(r["embedding"], r["dim"])
+            except (struct.error, TypeError) as exc:
+                logger.warning("Skipping associative link to %s: %s", other_id, exc)
+                continue
             sim = self._cosine_similarity(vec, other_vec)
             if sim >= min_sim:
                 con.execute(
@@ -227,7 +265,15 @@ class SemanticVectorMemory:
         if not clean_q:
             return []
 
-        q_vec = compute_embedding(clean_q, self.dim)
+        # A query vector must match the width of the row it is compared with.
+        # Normally all rows have self.dim, but a database written by an older
+        # build can still contain other widths until _reconcile_dimensions runs.
+        q_cache: dict[int, List[float]] = {}
+
+        def query_vector(dim: int) -> List[float]:
+            if dim not in q_cache:
+                q_cache[dim] = compute_embedding(clean_q, dim)
+            return q_cache[dim]
 
         with self._lock:
             con = self._connect()
@@ -246,18 +292,25 @@ class SemanticVectorMemory:
                     return []
 
                 scored: List[Tuple[float, sqlite3.Row]] = []
-                if _HAS_NUMPY and len(rows) > 32:
-                    # Vectorized batch cosine similarity
-                    matrix = np.array([_unpack_vector(r["embedding"], r["dim"]) for r in rows], dtype=np.float32)
-                    q_arr = np.array(q_vec, dtype=np.float32)
+                dims = {int(r["dim"]) for r in rows}
+                if _HAS_NUMPY and len(rows) > 32 and len(dims) == 1:
+                    # Vectorized batch cosine similarity (one common width)
+                    dim = next(iter(dims))
+                    matrix = np.array([_unpack_vector(r["embedding"], dim) for r in rows], dtype=np.float32)
+                    q_arr = np.array(query_vector(dim), dtype=np.float32)
                     sims = np.dot(matrix, q_arr)
                     for sim, row in zip(sims, rows):
                         if sim >= min_score:
                             scored.append((float(sim), row))
                 else:
                     for r in rows:
-                        doc_vec = _unpack_vector(r["embedding"], r["dim"])
-                        sim = self._cosine_similarity(q_vec, doc_vec)
+                        dim = int(r["dim"])
+                        try:
+                            doc_vec = _unpack_vector(r["embedding"], dim)
+                        except (struct.error, TypeError) as exc:
+                            logger.warning("Skipping vector row %s with unreadable embedding: %s", r["id"], exc)
+                            continue
+                        sim = self._cosine_similarity(query_vector(dim), doc_vec)
                         if sim >= min_score:
                             scored.append((sim, r))
 

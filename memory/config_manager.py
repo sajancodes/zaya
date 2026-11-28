@@ -1,9 +1,12 @@
 import json
+import logging
 import sys
 import os
 import tempfile
 import threading
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -84,27 +87,49 @@ def load_api_keys() -> dict:
     with _CONFIG_LOCK:
         try:
             data = _read_config()
-            try:
-                from core.security.key_vault import decrypt_secret
-                for k in ('gemini_api_key', 'openai_api_key'):
-                    if k in data and isinstance(data[k], str) and data[k]:
-                        data[k] = decrypt_secret(data[k])
-                if 'gemini_api_keys' in data and isinstance(data['gemini_api_keys'], list):
-                    data['gemini_api_keys'] = [decrypt_secret(str(x)) for x in data['gemini_api_keys']]
-                enc_keys = data.get("encrypted_keys")
-                if isinstance(enc_keys, dict):
-                    for prov, enc_val in enc_keys.items():
-                        if isinstance(enc_val, str) and enc_val:
-                            dec = decrypt_secret(enc_val)
-                            data[f"{prov}_api_key"] = dec
-                            if prov == "custom":
-                                data["custom_api_key"] = dec
-            except Exception:
-                pass
-            return data
         except (OSError, ValueError) as error:
             print(f"Failed to load api_keys.json ({type(error).__name__}).")
             return {}
+        try:
+            from core.security.key_vault import decrypt_secret
+        except Exception as error:
+            logger.warning("Could not load the secret vault: %s", error)
+            return data
+
+        # Decrypt each key independently: one damaged or undecryptable entry
+        # must not hide every other credential and setting in the store.
+        for key in ('gemini_api_key', 'openai_api_key'):
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                try:
+                    data[key] = decrypt_secret(value)
+                except Exception as error:
+                    logger.warning("Could not decrypt config key '%s': %s", key, error)
+                    data[key] = ""
+
+        if isinstance(data.get('gemini_api_keys'), list):
+            decrypted_keys = []
+            for index, value in enumerate(data['gemini_api_keys']):
+                try:
+                    decrypted_keys.append(decrypt_secret(str(value)))
+                except Exception as error:
+                    logger.warning("Could not decrypt gemini_api_keys[%d]: %s", index, error)
+            data['gemini_api_keys'] = decrypted_keys
+
+        enc_keys = data.get("encrypted_keys")
+        if isinstance(enc_keys, dict):
+            for prov, enc_val in enc_keys.items():
+                if not (isinstance(enc_val, str) and enc_val):
+                    continue
+                try:
+                    dec = decrypt_secret(enc_val)
+                except Exception as error:
+                    logger.warning("Could not decrypt encrypted key for provider '%s': %s", prov, error)
+                    continue
+                data[f"{prov}_api_key"] = dec
+                if prov == "custom":
+                    data["custom_api_key"] = dec
+        return data
 
 def get_gemini_key() -> str | None:
     from core.gemini_keys import parse_keys

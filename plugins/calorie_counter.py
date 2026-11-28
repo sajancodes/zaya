@@ -15,12 +15,9 @@ plugin still works — just without the camera view.
 import json
 import threading
 import time
-from pathlib import Path
 
 import cv2
 import numpy as np
-
-BASE_DIR = Path(__file__).resolve().parent.parent
 
 PLUGIN = {
     "name": "calorie_counter",
@@ -53,13 +50,13 @@ _SCAN_COLOR        = (255, 190, 40)    # Zaya cyan-blue (BGR)
 _SCAN_CORE         = (255, 235, 130)   # bright core line (BGR)
 
 
-# ── config helpers (same pattern as actions/web_search.py) ──────────────────
+# ── config helpers ──────────────────────────────────────────────────────────
 
 def _config() -> dict:
+    """Use the shared, frozen-install-aware config reader (keys decrypted)."""
     try:
-        return json.loads(
-            (BASE_DIR / "config" / "api_keys.json").read_text(encoding="utf-8")
-        )
+        from memory.config_manager import load_api_keys
+        return load_api_keys()
     except Exception:
         return {}
 
@@ -70,7 +67,12 @@ def _open_camera():
         backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
     except AttributeError:
         backend = 0
-    cap = cv2.VideoCapture(int(_config().get("camera_index", 0)), backend)
+    try:
+        from memory.config_manager import get_plugin_setting
+        camera_index = get_plugin_setting("calorie_counter", "camera_index", _config().get("camera_index", 0))
+    except Exception:
+        camera_index = _config().get("camera_index", 0)
+    cap = cv2.VideoCapture(int(camera_index), backend)
     if not cap.isOpened():
         cap = cv2.VideoCapture(0)
     if not cap.isOpened():
@@ -162,7 +164,11 @@ def _analyze(photo: np.ndarray, query: str, api_key: str) -> dict:
 def run(parameters: dict, player=None, session_memory=None) -> str:
     query = (parameters.get("query") or "").strip() or "How many calories is this food?"
 
-    api_key = _config().get("gemini_api_key")
+    try:
+        from memory.config_manager import get_gemini_key
+        api_key = get_gemini_key()
+    except Exception:
+        api_key = _config().get("gemini_api_key")
     if not api_key:
         return "I can't run the nutrition scan — no API key is configured."
 

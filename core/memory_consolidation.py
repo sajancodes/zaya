@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.personal_memory import PersonalMemoryBrain, MemoryItem, _current_time_iso
+from core.personal_memory import PersonalMemoryBrain, MemoryItem, _current_time_iso, get_memory_brain
 from core.runtime_paths import mutable_path
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,9 @@ class MemoryConsolidationEngine:
     """Consolidates personal memory facts, prunes noise, and resolves contradictory preferences."""
 
     def __init__(self, brain: Optional[PersonalMemoryBrain] = None) -> None:
-        self.brain = brain or PersonalMemoryBrain()
+        # Default to the process-wide singleton: an isolated brain would write
+        # a second copy of the store and could clobber concurrent facts.
+        self.brain = brain or get_memory_brain()
         self._lock = threading.RLock()
         self._history: List[ConsolidationReport] = []
 
@@ -149,6 +151,15 @@ class MemoryConsolidationEngine:
             )
 
             if not dry_run:
+                # Re-read under lock immediately before replacing. Another
+                # component may have remembered/confirmed a fact since our
+                # snapshot; merge it (newest wins) so the dream pass cannot
+                # silently discard it.
+                current = self.brain.get_all_memories()
+                for item in current:
+                    existing = retained_memories.get(item.id)
+                    if existing is None or (item.updated_at or "") > (existing.updated_at or ""):
+                        retained_memories[item.id] = item
                 self.brain.replace_all_memories(list(retained_memories.values()))
                 self._history.append(report)
                 logger.info(

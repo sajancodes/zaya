@@ -17,12 +17,22 @@ the HUD panel stays language-neutral: emojis + numbers).
 """
 
 import json
+import logging
+import os
+import tempfile
 import threading
 import time
 from datetime import date
 from pathlib import Path
 
-STATE_FILE = Path(__file__).resolve().parent.parent / "memory" / "pomodoro_state.json"
+from core.runtime_paths import get_memory_dir, is_frozen, mutable_path
+
+logger = logging.getLogger(__name__)
+
+_LEGACY_STATE_FILE = Path(__file__).resolve().parent.parent / "memory" / "pomodoro_state.json"
+# Frozen installs must write to the user data directory, never the install dir.
+STATE_FILE = (get_memory_dir() / _LEGACY_STATE_FILE.name) if is_frozen() else mutable_path(_LEGACY_STATE_FILE)
+_write_failure_logged = False
 
 PLUGIN = {
     "name": "pomodoro",
@@ -95,11 +105,26 @@ def _load_stats() -> dict:
 
 
 def _save_stats(data: dict) -> None:
+    global _write_failure_logged
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+        temp_fd, temp_path = tempfile.mkstemp(
+            dir=str(STATE_FILE.parent), prefix="pomodoro_state_", suffix=".tmp")
+        try:
+            with os.fdopen(temp_fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, STATE_FILE)
+        except Exception:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+        _write_failure_logged = False
+    except Exception as exc:
+        if not _write_failure_logged:
+            logger.warning("Could not save pomodoro state to %s: %s", STATE_FILE, exc)
+            _write_failure_logged = True
 
 
 def _record_focus(minutes: int, task: str) -> None:
