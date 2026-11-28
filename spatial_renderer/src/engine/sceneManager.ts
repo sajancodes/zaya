@@ -50,8 +50,11 @@ export class SceneManager {
   const selected=new Set(state.selected);
   for(const [id,mesh] of this.meshes){const part=this.parts.get(id)!;const material=mesh.material as StandardMaterial;
    mesh.parent=part.parent_id?this.meshes.get(part.parent_id)??null:null;
-   const base=Vector3.FromArray(part.transform.position);let direction=base.length()>.01?base.normalize():new Vector3(1,1,0).normalize();
-   mesh.position=Vector3.FromArray(part.transform.position).add(direction.scale(state.view.explode_parts?.[id]??state.view.explode));
+   // Generated part transforms are absolute (world) positions. Babylon treats mesh.position
+   // as parent-local once a parent is assigned, so subtract the parent's position and derive
+   // the explode direction from the absolute position to avoid applying the parent offset twice.
+   const absolute=Vector3.FromArray(part.transform.position);const parentAbsolute=part.parent_id&&this.parts.has(part.parent_id)?Vector3.FromArray(this.parts.get(part.parent_id)!.transform.position):Vector3.Zero();const direction=absolute.length()>.01?Vector3.Normalize(absolute):new Vector3(1,1,0).normalize();
+   mesh.position=absolute.subtract(parentAbsolute).add(direction.scale(state.view.explode_parts?.[id]??state.view.explode));
    const transparent=state.view.xray==='outer_transparent'&&part.layer==='outer'||state.view.xray==='selected_transparent'&&selected.has(id);
    material.alpha=transparent?.16:part.material.alpha;material.wireframe=state.view.xray==='wireframe'||part.material.wireframe;
    if(part.geometry.primitive==='asset')this.assets.style(part,transparent,material.wireframe,selected.has(id));

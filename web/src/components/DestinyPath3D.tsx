@@ -40,6 +40,11 @@ export const DestinyPath3D: React.FC<DestinyPath3DProps> = ({
 
     const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    // Track every GPU resource created here so unmount releases all of them, not just
+    // the handful of top-level variables referenced by the cleanup block.
+    const extraGeometries: THREE.BufferGeometry[] = [];
+    const extraMaterials: THREE.Material[] = [];
+
     // 2. Scene, Atmospheric Glacial Fog & Camera
     const scene = new THREE.Scene();
     // Deep midnight glacial fog in dark navy/cyan
@@ -269,6 +274,8 @@ export const DestinyPath3D: React.FC<DestinyPath3DProps> = ({
         opacity: 0.35,
         blending: THREE.AdditiveBlending
       });
+      extraGeometries.push(sGeom);
+      extraMaterials.push(sMat);
       const sLine = new THREE.Line(sGeom, sMat);
       scene.add(sLine);
     });
@@ -278,32 +285,33 @@ export const DestinyPath3D: React.FC<DestinyPath3DProps> = ({
     const milestoneCount = 6;
     const milestoneNodes: { mesh: THREE.Mesh; ring: THREE.Mesh }[] = [];
     const octaGeom = new THREE.OctahedronGeometry(0.85, 0);
+    extraGeometries.push(octaGeom);
 
     for (let i = 0; i < milestoneCount; i++) {
       const u = (i + 1) / (milestoneCount + 1);
       const pt = groundCurve.getPointAt(u);
 
-      const mMesh = new THREE.Mesh(
-        octaGeom,
-        new THREE.MeshBasicMaterial({
-          color: 0xebfcff,
-          transparent: true,
-          opacity: 0.9,
-          blending: THREE.AdditiveBlending
-        })
-      );
+      const mMaterial = new THREE.MeshBasicMaterial({
+        color: 0xebfcff,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending
+      });
+      extraMaterials.push(mMaterial);
+      const mMesh = new THREE.Mesh(octaGeom, mMaterial);
       mMesh.position.set(pt.x, pt.y + 0.8, pt.z);
 
-      const mRing = new THREE.Mesh(
-        new THREE.RingGeometry(1.2, 1.4, 24),
-        new THREE.MeshBasicMaterial({
-          color: 0x5feaff,
-          side: THREE.DoubleSide,
-          transparent: true,
-          opacity: 0.55,
-          blending: THREE.AdditiveBlending
-        })
-      );
+      const ringGeom = new THREE.RingGeometry(1.2, 1.4, 24);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x5feaff,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending
+      });
+      extraGeometries.push(ringGeom);
+      extraMaterials.push(ringMat);
+      const mRing = new THREE.Mesh(ringGeom, ringMat);
       mRing.rotation.x = Math.PI / 2;
       mMesh.add(mRing);
 
@@ -321,6 +329,8 @@ export const DestinyPath3D: React.FC<DestinyPath3DProps> = ({
       blending: THREE.AdditiveBlending
     });
 
+    extraGeometries.push(pulseGeom);
+    extraMaterials.push(pulseMat);
     for (let i = 0; i < pulseCount; i++) {
       const pMesh = new THREE.Mesh(pulseGeom, pulseMat);
       scene.add(pMesh);
@@ -588,6 +598,8 @@ export const DestinyPath3D: React.FC<DestinyPath3DProps> = ({
       auroraMat.dispose();
       sparkTexture.dispose();
       auroraTexture.dispose();
+      extraGeometries.forEach((geom) => geom.dispose());
+      extraMaterials.forEach((mat) => mat.dispose());
       crystalCastle.dispose();
     };
   }, [interactive]);

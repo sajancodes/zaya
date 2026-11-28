@@ -7,7 +7,7 @@ export class HandController {
  private previous?:HandFrame;private at=0;private twoDistance=0;private pullDistance=0;private lastExplode=0;private lastHover=0;
  private grab?:{id:string;hand:string;mesh:Mesh;plane:Plane;offset:Vector3;wrist:number;rotation:Vector3;revision:number};
  constructor(private scene:Scene,private camera:ArcRotateCamera,private manager:SceneManager,private connection:Connection,private label:(text:string)=>void){}
- private ray(hand:HandSample){const engine=this.scene.getEngine();return this.scene.createPickingRay(hand.x*engine.getRenderWidth(),hand.y*engine.getRenderHeight(),Matrix.Identity(),this.camera,false);}
+ private ray(hand:HandSample){const engine=this.scene.getEngine();const canvas=engine.getRenderingCanvas();return this.scene.createPickingRay(hand.x*(canvas?.clientWidth??engine.getRenderWidth()),hand.y*(canvas?.clientHeight??engine.getRenderHeight()),Matrix.Identity(),this.camera,false);}
  private pick(hand:HandSample){const pick=this.scene.pickWithRay(this.ray(hand),mesh=>typeof mesh.metadata?.part_id==='string'&&mesh.isPickable);return pick?.pickedMesh?.metadata?.part_id as string|undefined;}
  private select(id:string){const part=this.manager.select(id);this.label(part?.name??id);this.connection.send('selection.changed',{ids:[id]});}
  cancel(){if(this.grab){this.manager.restore(this.grab.id);this.grab=undefined;}this.manager.hover('');this.previous=undefined;this.twoDistance=this.pullDistance=0;}

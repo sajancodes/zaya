@@ -173,12 +173,22 @@ export const Releases: React.FC = () => {
                   <span style={{ color: 'var(--site-muted)' }}>SHA-256:</span>
                   <code style={{ color: 'var(--site-accent)', fontSize: '10px' }}>{rel.sha256}</code>
                 </div>
-                <span
+                <button
+                  type="button"
                   onClick={() => handleCopy(rel.sha256)}
-                  style={{ color: 'var(--site-accent)', cursor: 'pointer', fontWeight: 600 }}
+                  aria-label={`Copy SHA-256 hash for Zaya v${rel.version}`}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    padding: 0,
+                    font: 'inherit',
+                    color: 'var(--site-accent)',
+                    cursor: 'pointer',
+                    fontWeight: 600
+                  }}
                 >
                   {copiedSha === rel.sha256 ? '✓ Copied' : 'Copy Hash'}
-                </span>
+                </button>
               </div>
             </article>
           ))}
