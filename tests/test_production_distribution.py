@@ -288,7 +288,14 @@ def test_inno_setup_script_structure():
 # 7. Android Release Preparation & update.json Schema Compatibility
 # ---------------------------------------------------------------------------
 
-def test_android_release_preparation(tmp_path):
+def test_android_release_preparation(tmp_path, monkeypatch):
+    # This test uses a synthetic APK with no AndroidManifest.xml. Production
+    # preparation cross-checks metadata against the APK's real manifest, so
+    # stub that lookup here; the real check is covered by the integrity tests.
+    monkeypatch.setattr(
+        prep_android, "extract_apk_manifest_versions",
+        lambda _path: (10006, "0.4.6"),
+    )
     dummy_apk = tmp_path / "app-release.apk"
     dummy_apk.write_bytes(b"PK\x03\x04Dummy APK Content")
 

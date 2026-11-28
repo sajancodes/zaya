@@ -5,6 +5,7 @@ import pytest
 
 from tools.prepare_android_release import (
     EXPECTED_SIGNER_SHA256,
+    extract_apk_manifest_versions,
     extract_apk_v2_signing_cert_sha256,
     prepare,
 )
@@ -25,9 +26,10 @@ def test_prepare_android_release_rejects_mismatched_signer(tmp_path: Path):
     if not apk_path.exists():
         pytest.skip("dist/android-release/Zaya-Companion.apk not found")
 
+    apk_code, apk_name = extract_apk_manifest_versions(apk_path)
     metadata = tmp_path / "metadata.json"
     metadata.write_text(json.dumps({
-        "elements": [{"versionCode": 10008, "versionName": "0.4.8"}]
+        "elements": [{"versionCode": apk_code, "versionName": apk_name}]
     }), encoding="utf-8")
 
     out_dir = tmp_path / "out"
@@ -47,9 +49,10 @@ def test_prepare_android_release_success(tmp_path: Path):
     if not apk_path.exists():
         pytest.skip("dist/android-release/Zaya-Companion.apk not found")
 
+    apk_code, apk_name = extract_apk_manifest_versions(apk_path)
     metadata = tmp_path / "metadata.json"
     metadata.write_text(json.dumps({
-        "elements": [{"versionCode": 10008, "versionName": "0.4.8"}]
+        "elements": [{"versionCode": apk_code, "versionName": apk_name}]
     }), encoding="utf-8")
 
     out_dir = tmp_path / "out"
@@ -60,8 +63,8 @@ def test_prepare_android_release_success(tmp_path: Path):
         expected_signer=EXPECTED_SIGNER_SHA256,
     )
 
-    assert manifest["version_code"] == 10008
-    assert manifest["version_name"] == "0.4.8"
+    assert manifest["version_code"] == apk_code
+    assert manifest["version_name"] == apk_name
     assert (out_dir / "update.json").exists()
     assert (out_dir / "Zaya-Companion.apk").exists()
     assert (out_dir / "notes.md").exists()

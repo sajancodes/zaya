@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import struct
+import zipfile
 from pathlib import Path
 
 # Production Companion signing certificate fingerprint (matches existing public releases)
@@ -46,6 +47,100 @@ def extract_apk_v2_signing_cert_sha256(apk_path: str | Path) -> str | None:
     return None
 
 
+def _binary_xml_strings(raw: bytes) -> list[str]:
+    """Read the UTF-8/UTF-16 string pool of an Android binary XML document."""
+    off = 8
+    while off + 20 <= len(raw):
+        typ, header_size, size = struct.unpack_from("<HHI", raw, off)
+        if size < header_size or off + size > len(raw):
+            break
+        if typ != 0x0001:  # RES_STRING_POOL_TYPE
+            off += size
+            continue
+        string_count, _styles, flags, strings_start, _styles_start = struct.unpack_from(
+            "<IIIII", raw, off + 8
+        )
+        utf8 = bool(flags & 0x100)
+        offsets = struct.unpack_from(
+            f"<{string_count}I", raw, off + header_size
+        ) if string_count else ()
+        strings: list[str] = []
+        for rel in offsets:
+            pos = off + strings_start + rel
+            try:
+                if utf8:
+                    length = raw[pos]
+                    pos += 1
+                    if length & 0x80:
+                        pos += 1
+                    end = raw.index(0, pos, pos + length) if 0 in raw[pos:pos + length] else pos + length
+                    strings.append(raw[pos:end].decode("utf-8", "replace"))
+                else:
+                    length = struct.unpack_from("<H", raw, pos)[0]
+                    pos += 2
+                    if length & 0x8000:
+                        pos += 2
+                    strings.append(
+                        raw[pos:pos + length * 2].decode("utf-16-le", "replace")
+                    )
+            except (IndexError, ValueError):
+                strings.append("")
+        return strings
+    return []
+
+
+def extract_apk_manifest_versions(apk_path: str | Path) -> tuple[int | None, str | None]:
+    """Read versionCode/versionName from the APK's own binary AndroidManifest.xml."""
+    try:
+        with zipfile.ZipFile(apk_path) as archive:
+            raw = archive.read("AndroidManifest.xml")
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return None, None
+    if raw[:2] != b"\x03\x00":  # RES_XML_TYPE
+        return None, None
+    strings = _binary_xml_strings(raw)
+    if not strings:
+        return None, None
+    off = 8
+    code: int | None = None
+    name: str | None = None
+    while off + 16 <= len(raw):
+        typ, header_size, size = struct.unpack_from("<HHI", raw, off)
+        if size < header_size or off + size > len(raw):
+            break
+        if typ == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+            element_name = struct.unpack_from("<I", raw, off + 20)[0]
+            if element_name < len(strings) and strings[element_name] == "manifest":
+                attr_start, attr_size, attr_count = struct.unpack_from("<HHH", raw, off + 24)
+                base = off + 16 + attr_start
+                for index in range(attr_count):
+                    ao = base + index * attr_size
+                    if ao + 20 > off + size:
+                        break
+                    _ns, attr_name, raw_value = struct.unpack_from("<III", raw, ao)
+                    data_type = raw[ao + 15]
+                    data = struct.unpack_from("<I", raw, ao + 16)[0]
+                    if attr_name >= len(strings):
+                        continue
+                    key = strings[attr_name]
+                    if key == "versionCode":
+                        if data_type == 0x10 and code is None:  # TYPE_INT_DEC
+                            code = data
+                        elif raw_value < len(strings):
+                            try:
+                                code = int(strings[raw_value])
+                            except ValueError:
+                                pass
+                    elif key == "versionName" and name is None:
+                        if raw_value < len(strings):
+                            name = strings[raw_value]
+                        elif data_type == 0x03 and data < len(strings):  # TYPE_STRING
+                            name = strings[data]
+                break
+        off += size
+    return code, name
+
+
 def prepare(
     apk: str | Path,
     metadata: str | Path,
@@ -58,6 +153,20 @@ def prepare(
     code, name = int(element["versionCode"]), str(element["versionName"])
     if code <= 0 or not 0 < apk.stat().st_size <= 100 * 1024 * 1024:
         raise ValueError("Invalid APK version or size")
+
+    # Never trust metadata alone: a stale output-metadata.json must not ship a
+    # different APK under the wrong version number.
+    apk_code, apk_name = extract_apk_manifest_versions(apk)
+    if apk_code is None or apk_name is None:
+        raise ValueError("Could not read versionCode/versionName from the APK manifest.")
+    if apk_code != code:
+        raise ValueError(
+            f"APK versionCode {apk_code} does not match metadata versionCode {code}."
+        )
+    if apk_name != name:
+        raise ValueError(
+            f"APK versionName {apk_name!r} does not match metadata versionName {name!r}."
+        )
 
     # Enforce signing certificate continuity
     if expected_signer:
