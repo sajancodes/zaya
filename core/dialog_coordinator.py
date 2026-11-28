@@ -10,7 +10,7 @@ import logging
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -55,6 +55,10 @@ class DialogCoordinator:
     PRONOUNS_RE = re.compile(r"\b(it|that|this|the file|the server|the project)\b", re.IGNORECASE)
     AFFIRMATIVE_RE = re.compile(r"^(yes|yep|yeah|sure|confirm|proceed|do it|go ahead|ok|okay)\b", re.IGNORECASE)
     NEGATIVE_RE = re.compile(r"^(no|nope|don't|cancel|abort|stop|nevermind|forget it)\b", re.IGNORECASE)
+    # Cancellation phrases can appear anywhere ("please cancel this"), not
+    # just at the start of an utterance.
+    CANCEL_PHRASE_RE = re.compile(
+        r"\b(?:cancel|abort|stop|never\s*mind|forget\s+it)\b", re.IGNORECASE)
     SIDE_QUERY_RE = re.compile(r"^(wait|hold on|by the way|quick question|what time is it|what's the weather)\b", re.IGNORECASE)
 
     def __init__(self) -> None:
@@ -62,8 +66,24 @@ class DialogCoordinator:
         self._context = DialogContext()
 
     def get_context(self) -> DialogContext:
+        """Return a defensive snapshot; callers cannot mutate live dialog state."""
         with self._lock:
-            return self._context
+            pending = None
+            if self._context.pending_action is not None:
+                pending = dict(self._context.pending_action)
+                if isinstance(pending.get("parameters"), dict):
+                    pending["parameters"] = dict(pending["parameters"])
+            suspended = None
+            if self._context.suspended_context is not None:
+                suspended = dict(self._context.suspended_context)
+            return replace(
+                self._context,
+                pending_action=pending,
+                expected_slots=list(self._context.expected_slots),
+                filled_slots=dict(self._context.filled_slots),
+                options=list(self._context.options),
+                suspended_context=suspended,
+            )
 
     def reset(self) -> None:
         with self._lock:
@@ -128,6 +148,18 @@ class DialogCoordinator:
 
             # 2. State: AWAITING_SLOT_FILL
             if cur_state == DialogState.AWAITING_SLOT_FILL.value:
+                # A negative/cancel reply aborts the flow; it must never be
+                # stored as the requested slot value.
+                if self.NEGATIVE_RE.search(clean) or self.CANCEL_PHRASE_RE.search(clean):
+                    entity = self._context.active_entity
+                    self._context = DialogContext(active_entity=entity)
+                    return DialogResolution(
+                        resolved_text=raw,
+                        state=DialogState.IDLE.value,
+                        intent="cancelled",
+                        active_entity=entity,
+                        ready_to_execute=False,
+                    )
                 # User is providing the requested slot value
                 slot_name = self._context.expected_slots[0] if self._context.expected_slots else "value"
                 self._context.filled_slots[slot_name] = raw

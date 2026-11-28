@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import logging
 import re
 import threading
 import time
@@ -24,6 +25,8 @@ from core.execution_policy import (
 )
 from core.task_runtime import Task, TaskRuntime, get_runtime
 from core.tool_result import ToolResult, normalize
+
+logger = logging.getLogger(__name__)
 
 
 class StepStatus:
@@ -132,6 +135,9 @@ class Plan:
     overall_timeout: float = 60.0
     metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    # Wall-clock deadline fixed when the plan is created. Human approval
+    # gates and process recovery must not restart the overall timeout.
+    deadline: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +147,7 @@ class Plan:
             'created_at': self.created_at,
             'updated_at': self.updated_at,
             'overall_timeout': self.overall_timeout,
+            'deadline': self.deadline,
             'metadata': self.metadata,
             'error': self.error,
             'steps': [s.to_dict() for s in self.steps],
@@ -160,6 +167,7 @@ class Plan:
             overall_timeout=data.get('overall_timeout', 60.0),
             metadata=data.get('metadata', {}),
             error=data.get('error'),
+            deadline=data.get('deadline'),
         )
 
     def explain(self) -> str:
@@ -264,6 +272,17 @@ def interpolate_arguments(arguments: dict[str, Any], completed_steps: dict[str, 
 
     pattern = re.compile(r'\{\{steps\.([a-zA-Z0-9_-]+)\.(output|data)(?:\.([a-zA-Z0-9_.-]+))?\}\}')
 
+    def _resolve_field(source_obj: Any, key_path: str, step_id: str) -> Any:
+        """Traverse a dotted path in a step output, raising on any missing key."""
+        curr = source_obj
+        for part in key_path.split('.'):
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            else:
+                raise PlanExecutionError(
+                    f"Field '{key_path}' not found in step '{step_id}' output.")
+        return curr
+
     def _replace_val(val: Any) -> Any:
         if isinstance(val, str):
             match = pattern.fullmatch(val.strip())
@@ -280,14 +299,7 @@ def interpolate_arguments(arguments: dict[str, Any], completed_steps: dict[str, 
                     source_obj = source_obj.get('data', source_obj)
 
                 if key_path:
-                    parts = key_path.split('.')
-                    curr = source_obj
-                    for part in parts:
-                        if isinstance(curr, dict) and part in curr:
-                            curr = curr[part]
-                        else:
-                            raise PlanExecutionError(f"Field '{key_path}' not found in step '{step_id}' output.")
-                    return curr
+                    return _resolve_field(source_obj, key_path, step_id)
                 return source_obj
 
             # Partial string substitution
@@ -298,8 +310,10 @@ def interpolate_arguments(arguments: dict[str, Any], completed_steps: dict[str, 
                 source_obj = completed_steps[step_id].output
                 if isinstance(source_obj, dict) and field_type == 'data':
                     source_obj = source_obj.get('data', source_obj)
-                if key_path and isinstance(source_obj, dict):
-                    return str(source_obj.get(key_path, ''))
+                if key_path:
+                    # Use the same dotted-path traversal as the full-match
+                    # branch. Never silently substitute '' for a missing key.
+                    return str(_resolve_field(source_obj, key_path, step_id))
                 return str(source_obj)
 
             return pattern.sub(sub_match, val)
@@ -320,6 +334,34 @@ class SafeToolExecutionLayer:
 
     def __init__(self, registry: Any = None) -> None:
         self.registry = registry
+        # Workers that outlive a timed-out call are detached: we keep a handle
+        # so they can be inspected/cancelled without ever joining them on the
+        # caller's thread.
+        self._orphan_lock = threading.Lock()
+        self._orphan_work: dict[concurrent.futures.Future, concurrent.futures.ThreadPoolExecutor] = {}
+
+    def _track_orphan(
+        self,
+        executor: concurrent.futures.ThreadPoolExecutor,
+        future: concurrent.futures.Future,
+    ) -> None:
+        """Keep a (bounded) record of still-running, timed-out tool workers."""
+        with self._orphan_lock:
+            for done in [f for f in self._orphan_work if f.done()]:
+                self._orphan_work.pop(done, None)
+            self._orphan_work[future] = executor
+
+    def cancel_orphaned_work(self) -> int:
+        """Best-effort cancellation of detached tool workers. Returns the count
+        of futures that were successfully cancelled before they started."""
+        with self._orphan_lock:
+            cancelled = 0
+            for future, executor in list(self._orphan_work.items()):
+                if future.cancel():
+                    cancelled += 1
+                executor.shutdown(wait=False)
+            self._orphan_work.clear()
+            return cancelled
 
     def _get_registry(self) -> Any:
         if self.registry is not None:
@@ -395,12 +437,15 @@ class SafeToolExecutionLayer:
                 retryable=False,
             )
 
-        # 4. Enforce timeout using thread worker
+        # 4. Enforce timeout using a detached thread worker. A timeout must
+        #    return immediately: joining the worker here would block the
+        #    caller for as long as the hung tool call takes to finish.
         def _invoke() -> Any:
             return reg.run(tool_name, arguments)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(_invoke)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(_invoke)
             try:
                 raw_result = future.result(timeout=timeout)
                 normalized = normalize(raw_result)
@@ -420,6 +465,8 @@ class SafeToolExecutionLayer:
                     f"Tool '{tool_name}' timed out after {timeout} seconds. "
                     + ("The outcome is uncertain, so it will not be retried." if uncertain else "")
                 )
+                # Track the still-running worker for telemetry/cancellation.
+                self._track_orphan(executor, future)
                 return ToolResult(
                     status='failed',
                     summary=summary.strip(),
@@ -432,6 +479,10 @@ class SafeToolExecutionLayer:
                     summary=f"Tool execution failed with {type(e).__name__}: {e}",
                     retryable=False,
                 )
+        finally:
+            # wait=False never joins the worker; it only releases executor
+            # bookkeeping. On timeout the worker keeps running detached.
+            executor.shutdown(wait=False)
 
 
 class AgentEngine:
@@ -480,6 +531,9 @@ class AgentEngine:
             overall_timeout=overall_timeout or self.default_plan_timeout,
             metadata=metadata or {},
         )
+        # Fix the wall-clock deadline at creation time so approval gates and
+        # recovery cannot silently extend the overall timeout.
+        plan.deadline = time.time() + plan.overall_timeout
 
         validate_plan(plan)
 
@@ -487,13 +541,17 @@ class AgentEngine:
             self._active_plans[pid] = plan
             self._cancellation_events[pid] = threading.Event()
 
-        # Record in durable TaskRuntime
+        # Record in durable TaskRuntime. The runtime id must be on the plan
+        # before it is serialized so every persisted snapshot can be traced.
         try:
             task = self.task_runtime.create(goal=goal)
-            self.task_runtime.transition(task.id, 'planning', plan=plan.to_dict())
             plan.metadata['runtime_task_id'] = task.id
-        except Exception:
-            pass
+            self.task_runtime.transition(task.id, 'planning', plan=plan.to_dict())
+        except Exception as e:
+            logger.warning(
+                "Failed to record plan '%s' in TaskRuntime: %s: %s",
+                pid, type(e).__name__, e,
+            )
 
         bus.publish('agent.plan_created', plan=plan.to_dict())
         return plan
@@ -506,6 +564,7 @@ class AgentEngine:
         for task in self.task_runtime.list(limit=100):
             if task.plan and task.plan.get('plan_id') == plan_id:
                 recovered = Plan.from_dict(task.plan)
+                recovered.metadata['runtime_task_id'] = task.id
                 with self._lock:
                     self._active_plans[plan_id] = recovered
                 return recovered
@@ -605,6 +664,7 @@ class AgentEngine:
             'PENDING': 'planning',
             'RUNNING': 'executing',
             'WAITING_FOR_APPROVAL': 'waiting_confirmation',
+            'PAUSED': 'paused',
             'SUCCEEDED': 'completed',
             'FAILED': 'failed',
             'CANCELLED': 'cancelled',
@@ -612,8 +672,11 @@ class AgentEngine:
         target_state = state_map.get(plan.status, 'executing')
         try:
             self.task_runtime.transition(runtime_id, target_state, plan=plan.to_dict(), error=plan.error)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(
+                "Failed to persist plan '%s' state '%s': %s: %s",
+                plan.plan_id, target_state, type(e).__name__, e,
+            )
 
     def execute_plan(self, plan: Plan, auto_approve_low_risk: bool = True) -> Plan:
         """Executes plan steps respecting dependency ordering, approval gates,
@@ -629,7 +692,10 @@ class AgentEngine:
 
         plan.status = 'RUNNING'
         plan.updated_at = time.time()
-        start_time = time.time()
+        # Reuse the deadline fixed at creation. A resumed/approved plan keeps
+        # the original wall-clock budget instead of restarting the timer.
+        if plan.deadline is None:
+            plan.deadline = time.time() + plan.overall_timeout
 
         while True:
             # Check overall plan timeout or cancellation
@@ -638,7 +704,7 @@ class AgentEngine:
                 plan.error = "Plan execution cancelled."
                 break
 
-            if (time.time() - start_time) > plan.overall_timeout:
+            if time.time() >= plan.deadline:
                 plan.status = 'FAILED'
                 plan.error = f"Overall plan timed out after {plan.overall_timeout} seconds."
                 for s in plan.steps:
@@ -779,6 +845,8 @@ class AgentEngine:
             if task.plan and task.state in {'planning', 'executing', 'waiting_confirmation', 'paused'}:
                 try:
                     plan = Plan.from_dict(task.plan)
+                    # Rebind to the durable row so persistence works after restart.
+                    plan.metadata['runtime_task_id'] = task.id
                     # Mark any in-flight step as uncertain/paused
                     for s in plan.steps:
                         if s.status == StepStatus.RUNNING:
@@ -789,6 +857,9 @@ class AgentEngine:
                     plan.error = "Interrupted by process restart. Inspect steps before resuming."
                     self._persist_plan(plan)
                     recovered_plans.append(plan)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(
+                        "Failed to recover task %s: %s: %s",
+                        task.id, type(e).__name__, e,
+                    )
         return recovered_plans

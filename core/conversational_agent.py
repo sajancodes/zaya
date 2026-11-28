@@ -38,6 +38,16 @@ class ConversationalAgent:
 
     MAX_HISTORY_TURNS = 5
     ECHO_WINDOW_SECONDS = 8.0
+    # Control commands spoken while Zaya is talking are real commands, not
+    # echoes. They are resolved before the acoustic echo guard.
+    STOP_SPEECH_RE = re.compile(
+        r"^(?:stop\s+speaking|be\s+quiet|silence|stop\s+talking|shut\s+up|mute)$", re.IGNORECASE)
+    CANCEL_TASK_RE = re.compile(
+        r"^(?:cancel\s+task|abort\s+task|stop\s+the\s+task|cancel\s+running\s+task|stop\s+task)$", re.IGNORECASE)
+    BARE_CONTROL_RE = re.compile(r"^(?:cancel|stop|abort)$", re.IGNORECASE)
+    CONTINUE_RE = re.compile(r"^(?:continue|go\s+ahead|proceed|yes\s+continue)$", re.IGNORECASE)
+    CONFIRM_YES_RE = re.compile(r"^(?:yes|yep|yeah|sure|confirm|confirmed|ok|okay)\b", re.IGNORECASE)
+    CONFIRM_NO_RE = re.compile(r"^(?:no|nope|never\s*mind|forget\s+it|don't)\b", re.IGNORECASE)
 
     def __init__(self) -> None:
         self.history: list[ConversationTurn] = []
@@ -73,29 +83,98 @@ class ConversationalAgent:
         if len(self.history) > self.MAX_HISTORY_TURNS:
             self.history = self.history[-self.MAX_HISTORY_TURNS:]
 
+    @staticmethod
+    def _normalize_for_echo(text: str) -> str:
+        """Lowercase, drop punctuation and collapse whitespace for comparison."""
+        return " ".join(re.sub(r"[^\w\s]", " ", str(text or "").lower()).split())
+
     def is_acoustic_feedback_loop(self, recognized_text: str) -> bool:
-        """Detects if incoming speech is an acoustic echo of what Zaya just spoke."""
-        clean = recognized_text.strip().lower()
-        if not clean or len(clean) < 4:
+        """Detects if incoming speech is a substantial acoustic echo of what
+        Zaya just spoke. Short control words are handled before this guard by
+        ``resolve_follow_up`` so a real "stop" is never mistaken for an echo.
+        """
+        clean = self._normalize_for_echo(recognized_text)
+        if len(clean) < 4:
+            return False
+        clean_tokens = set(clean.split())
+        if not clean_tokens:
             return False
 
         now = time.time()
         for utterance, timestamp in self._recent_zaya_utterances:
-            if now - timestamp <= self.ECHO_WINDOW_SECONDS:
-                if clean in utterance or utterance in clean:
-                    return True
-                # Similarity for substrings of 4+ words
-                words = clean.split()
-                if len(words) >= 4 and " ".join(words[:4]) in utterance:
-                    return True
+            if now - timestamp > self.ECHO_WINDOW_SECONDS:
+                continue
+            spoken = self._normalize_for_echo(utterance)
+            if not spoken:
+                continue
+            spoken_tokens = set(spoken.split())
+            length_ratio = min(len(clean), len(spoken)) / max(len(clean), len(spoken))
+            token_overlap = len(clean_tokens & spoken_tokens) / len(clean_tokens)
+            # Require substantial overlap before treating input as an echo.
+            if length_ratio < 0.6 and token_overlap < 0.8:
+                continue
+            if (clean in spoken or spoken in clean
+                    or token_overlap >= 0.8):
+                return True
         return False
+
+    def _resolve_control_intent(
+        self,
+        raw: str,
+        clean: str,
+        is_task_running: bool,
+        last_zaya: ConversationTurn | None,
+    ) -> FollowUpResolution | None:
+        """Resolve owner control commands before the echo guard can swallow
+        them; an echo of Zaya saying "stop" must not suppress a real stop.
+        """
+        if self.STOP_SPEECH_RE.match(clean):
+            return FollowUpResolution(resolved_text="stop speaking", intent="stop_speech", confidence=1.0)
+        if self.CANCEL_TASK_RE.match(clean):
+            return FollowUpResolution(resolved_text="cancel task", intent="cancel_task", confidence=1.0)
+        if self.BARE_CONTROL_RE.match(clean):
+            if is_task_running:
+                return FollowUpResolution(resolved_text="cancel task", intent="cancel_task", confidence=0.9)
+            return FollowUpResolution(resolved_text="stop speaking", intent="stop_speech", confidence=0.9)
+
+        if self.CONTINUE_RE.match(clean):
+            is_consequential = bool(
+                last_zaya and last_zaya.action_pending
+                and last_zaya.action_pending.get('consequential', False)
+            )
+            return FollowUpResolution(
+                resolved_text="continue",
+                intent="continue",
+                requires_confirmation=is_consequential,
+                confirmation_reason=(
+                    "Please explicitly confirm the specific action before proceeding."
+                    if is_consequential else None
+                ),
+                confidence=0.9 if (last_zaya and last_zaya.action_pending) else 0.8,
+            )
+
+        # Explicit confirmation of a pending, potentially consequential action.
+        if last_zaya is not None and last_zaya.action_pending:
+            if self.CONFIRM_YES_RE.match(clean):
+                return FollowUpResolution(resolved_text="confirm", intent="confirm", confidence=0.95)
+            if self.CONFIRM_NO_RE.match(clean):
+                return FollowUpResolution(resolved_text="cancel", intent="cancel", confidence=0.95)
+        return None
 
     def resolve_follow_up(self, user_input: str, is_task_running: bool = False) -> FollowUpResolution:
         """Resolves follow-up queries against conversation context and task state."""
         raw = user_input.strip()
         clean = raw.lower()
 
-        # 1. Acoustic echo guard
+        last_zaya = next((t for t in reversed(self.history) if t.speaker == "zaya"), None)
+
+        # 1. Control intents first: "stop"/"cancel"/"continue"/confirmation
+        #    are commands even if Zaya recently spoke the same words.
+        control = self._resolve_control_intent(raw, clean, is_task_running, last_zaya)
+        if control is not None:
+            return control
+
+        # 2. Acoustic echo guard (requires substantial overlap)
         if self.is_acoustic_feedback_loop(raw):
             return FollowUpResolution(
                 resolved_text="",
@@ -103,37 +182,7 @@ class ConversationalAgent:
                 confidence=0.0
             )
 
-        # 2. Audio Playback Stop / Silence
-        if clean in {"stop speaking", "be quiet", "silence", "stop talking", "shut up", "mute"}:
-            return FollowUpResolution(
-                resolved_text="stop speaking",
-                intent="stop_speech",
-                confidence=1.0
-            )
-
-        # 3. Task Cancellation (distinct from speech stop)
-        if clean in {"cancel task", "abort task", "stop the task", "cancel running task", "stop task"}:
-            return FollowUpResolution(
-                resolved_text="cancel task",
-                intent="cancel_task",
-                confidence=1.0
-            )
-
-        # Single word "cancel" or "stop"
-        if clean in {"cancel", "stop", "abort"}:
-            if is_task_running:
-                return FollowUpResolution(
-                    resolved_text="cancel task",
-                    intent="cancel_task",
-                    confidence=0.9
-                )
-            return FollowUpResolution(
-                resolved_text="stop speaking",
-                intent="stop_speech",
-                confidence=0.9
-            )
-
-        # 4. Memory Operations (Consent, Query, Update, Exclusion, Clear)
+        # 3. Memory Operations (Consent, Query, Update, Exclusion, Clear)
         if clean.startswith("remember this preference") or clean.startswith("remember that") or clean.startswith("remember to") or clean.startswith("remember "):
             content = re.sub(r"(?i)^remember\s+(?:this\s+preference[:\s]*|that\s+|to\s+)?", "", raw).strip()
             return FollowUpResolution(
@@ -182,9 +231,6 @@ class ConversationalAgent:
                 confidence=0.95
             )
 
-        # Find the last assistant turn
-        last_zaya = next((t for t in reversed(self.history) if t.speaker == "zaya"), None)
-
         # 4. "Explain that again" / "Say that again"
         if clean in {"explain that again", "explain again", "say that again", "repeat that", "what did you say", "repeat"}:
             if last_zaya:
@@ -232,24 +278,6 @@ class ConversationalAgent:
                     confirmation_reason=f"Option '{chosen}' involves permanent changes or side effects." if consequential else None,
                     confidence=0.95
                 )
-
-        # 7. Ambiguous "Continue" / "Go ahead"
-        if clean in {"continue", "go ahead", "proceed", "yes continue"}:
-            if last_zaya and last_zaya.action_pending:
-                # If there is a pending consequential action, continue CANNOT bypass confirmation!
-                is_consequential = last_zaya.action_pending.get('consequential', False)
-                return FollowUpResolution(
-                    resolved_text="continue",
-                    intent="continue",
-                    requires_confirmation=is_consequential,
-                    confirmation_reason="Please explicitly confirm the specific action before proceeding." if is_consequential else None,
-                    confidence=0.9
-                )
-            return FollowUpResolution(
-                resolved_text="continue",
-                intent="continue",
-                confidence=0.8
-            )
 
         # Default: normal conversation turn
         return FollowUpResolution(

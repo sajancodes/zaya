@@ -210,18 +210,9 @@ class LocalConversationPipeline:
                 utterance = await self._utterances.get()
                 if utterance is None:
                     break
-                if self._turn_task and not self._turn_task.done():
-                    self._turn_task.cancel()
-                    try:
-                        await self._turn_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-                    self.speech.interrupt()
-                    if self.callbacks.on_barge_in:
-                        try:
-                            self.callbacks.on_barge_in()
-                        except Exception as error:
-                            logger.debug("on_barge_in callback failed: %s", error)
+                await self._cancel_active_turn()
+                if self._closed:
+                    break
                 self._turn_task = asyncio.create_task(self._handle_utterance(utterance))
         finally:
             self._running = False
@@ -262,6 +253,33 @@ class LocalConversationPipeline:
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
 
+    async def _cancel_active_turn(self) -> None:
+        """Cancel and await an in-flight turn exactly once, then signal barge-in.
+
+        The audio loop and submit_text() both use this path. Clearing
+        ``_turn_task`` before awaiting means a second caller cannot
+        double-cancel the task or emit on_barge_in twice.
+        """
+        task = self._turn_task
+        if task is None:
+            return
+        self._turn_task = None
+        if task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            logger.debug("cancelled turn task failed: %s", error)
+        self.speech.interrupt()
+        if self.callbacks.on_barge_in:
+            try:
+                self.callbacks.on_barge_in()
+            except Exception as error:
+                logger.debug("on_barge_in callback failed: %s", error)
+
     # ── input ────────────────────────────────────────────────────────────────
 
     async def submit_text(self, text: str, *, source: str = "typed") -> bool:
@@ -274,9 +292,10 @@ class LocalConversationPipeline:
                 exit_standby(reason="wake word in typed input")
             else:
                 return False
-        if self._turn_task and not self._turn_task.done():
-            self._turn_task.cancel()
-            self.speech.interrupt()
+        # A deliberate typed turn supersedes the current one. Await the
+        # cancellation so the barge-in signal happens here, once, before the
+        # replacement turn is queued.
+        await self._cancel_active_turn()
         item = Utterance(text=value, source=source)
         while True:
             try:
