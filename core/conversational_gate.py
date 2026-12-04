@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional
 
@@ -56,15 +56,40 @@ class GateDecision:
     reason: str
 
 
-_DIRECT_WAKE_RE = re.compile(r"\b(zaya|hey zaya|ok zaya|jarvis)\b", re.IGNORECASE)
+# Vocative wake-word patterns: only match direct addressing, NOT third-person mentions like "about Zaya"
+_VOCATIVE_START_RE = re.compile(
+    r"^(?:hey|ok|okay|hi|yo|hello|namaste|sunana|oye)?\s*(?:zaya|jarvis)(?:[,:!\s?]|$)",
+    re.IGNORECASE,
+)
+_VOCATIVE_END_RE = re.compile(r",\s*(?:zaya|jarvis)[?!.\s]*$", re.IGNORECASE)
+
 _COMMAND_PREFIX_RE = re.compile(
-    r"^(open|close|play|pause|stop|mute|unmute|set|check|what|who|when|where|why|how|can you|could you|please|tell me|remind|send|call|search|run)\b",
+    r"^(open|close|play|pause|stop|mute|unmute|set|check|what|who|when|where|why|how|"
+    r"can you|could you|please|tell me|remind|send|call|search|run|"
+    r"k\s*xa|ke\s*xa|sanchai|khol|banda|batao|sunana|kya)\b",
     re.IGNORECASE,
 )
 _AMBIENT_CHATTER_RE = re.compile(
-    r"\b(he said|she said|they were|i told him|i told her|pass the|excuse me|are you guys|everyone on the call|let's sync)\b",
+    r"\b(he said|she said|they were|i told him|i told her|about zaya|about jarvis|"
+    r"pass the|excuse me|are you guys|everyone on the call|let's sync|in the movie)\b",
     re.IGNORECASE,
 )
+
+
+_THIRD_PERSON_FOLLOW_RE = re.compile(
+    r"^(?:zaya|jarvis)\s+(?:is|was|are|were|in|on|at|has|had|said|did|does|will|would|can't|couldn't)\b",
+    re.IGNORECASE,
+)
+
+
+def is_vocative_wake(text: str) -> bool:
+    """Return True only when Zaya/JARVIS is directly addressed, not merely mentioned."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    if _THIRD_PERSON_FOLLOW_RE.match(clean):
+        return False
+    return bool(_VOCATIVE_START_RE.match(clean) or _VOCATIVE_END_RE.search(clean))
 
 
 class ConversationalGate:
@@ -90,6 +115,8 @@ class ConversationalGate:
         self._last_addressed_at: float = 0.0
         self._last_playback_ended_at: float = 0.0
         self._cooldown_until: float = 0.0
+        self._last_event_ts: float = 0.0
+        self._active_speaker_id: Optional[str] = None
         self._recent_turns: list[tuple[float, str]] = []
 
     @property
@@ -105,6 +132,8 @@ class ConversationalGate:
                 self._last_playback_ended_at = ts
             if new_state == GateState.COOLDOWN:
                 self._cooldown_until = ts + self.cooldown_s
+            if new_state == GateState.IDLE:
+                self._active_speaker_id = None
             self._state = new_state
             if prev != new_state:
                 bus.publish("voice.gate.state", prev=prev.value, state=new_state.value, ts=ts)
@@ -118,18 +147,35 @@ class ConversationalGate:
     ) -> GateDecision:
         """Evaluate whether speech is directed at Zaya, who is speaking, and if action is authorized.
 
-        Note: speaker_confidence / speaker_identity NEVER grants action_authorized on its own;
+        speaker_confidence / speaker_identity NEVER grants action_authorized on its own;
         action_authorized strictly requires explicit policy/owner authorization.
         """
         now = signals.timestamp if signals.timestamp is not None else time.time()
         text = (signals.asr_text or "").strip()
 
         with self._lock:
+            # Reject stale / out-of-order audio events
+            if self._last_event_ts > 0.0 and now < (self._last_event_ts - 0.25):
+                return GateDecision(
+                    state=self._state,
+                    speaker_identity="unknown",
+                    is_addressed=False,
+                    action_authorized=False,
+                    should_respond=False,
+                    should_clarify=False,
+                    cancel_playback=False,
+                    addressee_confidence=0.0,
+                    reason="stale_out_of_order_timestamp",
+                )
+            self._last_event_ts = max(self._last_event_ts, now)
+
             # Expire follow-up window or cooldown
             if self._state == GateState.COOLDOWN and now >= self._cooldown_until:
                 self._state = GateState.IDLE
+                self._active_speaker_id = None
             elif self._state == GateState.FOLLOW_UP and (now - self._last_addressed_at) > self.follow_up_window_s:
                 self._state = GateState.IDLE
+                self._active_speaker_id = None
 
             speaker_id = (
                 signals.speaker_id
@@ -169,21 +215,25 @@ class ConversationalGate:
                     reason="no_voice_activity",
                 )
 
-            # 2. Genuine owner barge-in while Zaya is SPEAKING
+            has_vocative = is_vocative_wake(text)
+            has_wake = signals.wake_word_confidence >= 0.65 or has_vocative
+
+            # 2. Genuine owner barge-in while Zaya is SPEAKING (never attribute unknown speaker to owner)
             if self._state == GateState.SPEAKING:
+                is_verified_owner = speaker_id == "owner" and signals.speaker_confidence >= 0.72
                 barge_in = (
-                    signals.wake_word_confidence >= 0.65
-                    or bool(_DIRECT_WAKE_RE.search(text))
+                    (has_wake and signals.echo_similarity < 0.45)
                     or (
-                        signals.echo_similarity < 0.25
+                        is_verified_owner
+                        and signals.echo_similarity < 0.25
                         and signals.asr_confidence >= 0.70
                         and signals.device_directed_score >= 0.65
-                        and len(text.split()) >= 1
                     )
                 )
                 if barge_in:
                     self._state = GateState.INTERRUPTED
                     self._last_addressed_at = now
+                    self._active_speaker_id = speaker_id if speaker_id != "unknown" else None
                     return GateDecision(
                         state=GateState.INTERRUPTED,
                         speaker_identity=speaker_id,
@@ -207,14 +257,22 @@ class ConversationalGate:
                     reason="background_speech_during_playback",
                 )
 
-            # 3. Compute addressee confidence
+            # 3. Follow-up participant binding & ambient invalidation
+            looks_like_ambient = bool(_AMBIENT_CHATTER_RE.search(text))
+            if self._state == GateState.FOLLOW_UP and looks_like_ambient and not has_wake:
+                self._state = GateState.IDLE
+                self._active_speaker_id = None
+
+            speaker_matches_followup = (
+                self._active_speaker_id is None
+                or speaker_id == self._active_speaker_id
+            )
             in_follow_up = (
                 self._state in {GateState.FOLLOW_UP, GateState.LISTENING, GateState.ADDRESSED}
                 and (now - self._last_addressed_at) <= self.follow_up_window_s
+                and speaker_matches_followup
             )
-            has_wake = signals.wake_word_confidence >= 0.65 or bool(_DIRECT_WAKE_RE.search(text))
             looks_like_command = bool(_COMMAND_PREFIX_RE.match(text))
-            looks_like_ambient = bool(_AMBIENT_CHATTER_RE.search(text))
 
             score = 0.0
             if has_wake:
@@ -229,7 +287,7 @@ class ConversationalGate:
             if signals.asr_confidence > 0.0 and signals.asr_confidence < 0.35 and not has_wake:
                 score -= 0.18
             if looks_like_ambient and not has_wake:
-                score -= 0.35
+                score -= 0.40
             if (signals.in_meeting or signals.media_playing) and not has_wake and not in_follow_up:
                 score -= 0.25
 
@@ -238,6 +296,8 @@ class ConversationalGate:
             if score >= self.address_threshold:
                 self._state = GateState.ADDRESSED
                 self._last_addressed_at = now
+                if speaker_id != "unknown":
+                    self._active_speaker_id = speaker_id
                 self._recent_turns.append((now, text))
                 self._recent_turns = self._recent_turns[-10:]
                 return GateDecision(
@@ -252,7 +312,6 @@ class ConversationalGate:
                     reason="addressed_to_zaya",
                 )
 
-            # Uncertain borderline direct request -> clarify only if plausible command & not in meeting/media
             if (
                 score >= self.clarify_threshold
                 and looks_like_command
@@ -284,6 +343,43 @@ class ConversationalGate:
                 addressee_confidence=round(score, 3),
                 reason="suppressed_unrelated_speech",
             )
+
+    def evaluate_from_echo_guard(
+        self,
+        echo_guard: Any,
+        pcm: Any,
+        sr: int,
+        level: float,
+        *,
+        asr_text: str = "",
+        asr_confidence: float = 0.0,
+        wake_word_confidence: float = 0.0,
+        device_directed_score: float = 0.0,
+        speaker_id: str = "unknown",
+        speaker_confidence: float = 0.0,
+        playback_active: bool = False,
+        policy_allows_action: bool = False,
+        now: Optional[float] = None,
+    ) -> GateDecision:
+        """Bridge real PCM audio + EchoGuard similarity into ConversationalGate."""
+        ts = now if now is not None else time.time()
+        is_user = echo_guard.is_user_speech(pcm, sr, level, when=ts)
+        sim = float(getattr(echo_guard, "last_similarity", 0.0))
+        return self.evaluate(
+            SpeechSignals(
+                vad_active=bool(is_user),
+                asr_text=asr_text,
+                asr_confidence=asr_confidence,
+                wake_word_confidence=wake_word_confidence,
+                echo_similarity=sim,
+                playback_active=playback_active,
+                device_directed_score=device_directed_score,
+                speaker_id=speaker_id,
+                speaker_confidence=speaker_confidence,
+                timestamp=ts,
+            ),
+            policy_allows_action=policy_allows_action,
+        )
 
 
 _global_gate: Optional[ConversationalGate] = None
