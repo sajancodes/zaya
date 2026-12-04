@@ -23,28 +23,25 @@ android {
         getByName("main").assets.srcDirs("src/main/assets", "assets")
     }
 
-    signingConfigs {
-        create("updates") {
-            val storeEnv = providers.environmentVariable("ZAYA_SIGNING_STORE").orNull
-            if (!storeEnv.isNullOrBlank()) {
-                val store = file(storeEnv)
-                if (store.exists()) {
-                    storeFile = store
-                } else {
-                    throw GradleException("ZAYA_SIGNING_STORE file does not exist: $storeEnv")
-                }
-            } else {
-                storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            }
-            storePassword = providers.environmentVariable("ZAYA_STORE_PASSWORD").orElse("android").get()
-            keyAlias = providers.environmentVariable("ZAYA_KEY_ALIAS").orElse("androiddebugkey").get()
-            keyPassword = providers.environmentVariable("ZAYA_KEY_PASSWORD").orElse("android").get()
-        }
-    }
-
+    val releaseStorePath = providers.environmentVariable("ZAYA_SIGNING_STORE").orNull
+    if (!releaseStorePath.isNullOrBlank()) {
+        signingConfigs {
+            create("updates") {
+                val store = file(releaseStorePath)
+                if (!store.isFile) {
+                    throw GradleException("ZAYA_SIGNING_STORE must point to an existing keystore file")
+                }
+                storeFile = store
+                storePassword = providers.environmentVariable("ZAYA_STORE_PASSWORD").orElse("android").get()
+                keyAlias = providers.environmentVariable("ZAYA_KEY_ALIAS").orElse("androiddebugkey").get()
+                keyPassword = providers.environmentVariable("ZAYA_KEY_PASSWORD").orElse("android").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("updates")
+            signingConfig = signingConfigs.findByName("updates")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
