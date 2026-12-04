@@ -4,13 +4,46 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import shutil
 import struct
+import subprocess
 import zipfile
 from pathlib import Path
 
 # Production Companion signing certificate fingerprint (matches existing public releases)
 EXPECTED_SIGNER_SHA256 = "b54d592e8e1e7da30cc07a6937cb9a399e012dbfc0aa7634d2fd19248c86a8e2"
+
+
+def verify_apk_signing_certificate(apk: Path, expected_signer: str) -> None:
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if not sdk and os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        sdk = str(Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk")
+    candidates = []
+    if sdk:
+        for jar in (Path(sdk) / "build-tools").glob("*/lib/apksigner.jar"):
+            version = jar.parents[1].name
+            if re.fullmatch(r"\d+\.\d+\.\d+", version):
+                candidates.append((tuple(map(int, version.split("."))), jar))
+    if not candidates:
+        raise ValueError("Android SDK build tools with apksigner are required for release verification.")
+
+    java_home = os.environ.get("JAVA_HOME")
+    java = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java") if java_home else "java"
+    command = [str(java), "-jar", str(max(candidates)[1]), "verify", "--print-certs", str(apk.resolve())]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("Could not run the Android APK signature verifier.") from error
+    if result.returncode:
+        raise ValueError("Android APK signature verification failed.")
+    signers = re.findall(
+        r"^(?:Signer #\d+|V\d+(?:\.\d+)? Signer(?: #\d+)?:) certificate SHA-256 digest: ([0-9a-f]{64})\s*$",
+        result.stdout, re.MULTILINE | re.IGNORECASE,
+    )
+    if {digest.lower() for digest in signers} != {expected_signer.lower()}:
+        raise ValueError("APK signing certificate mismatch with the expected release identity.")
 
 
 def extract_apk_v2_signing_cert_sha256(apk_path: str | Path) -> str | None:
@@ -168,14 +201,8 @@ def prepare(
             f"APK versionName {apk_name!r} does not match metadata versionName {name!r}."
         )
 
-    # Enforce signing certificate continuity
     if expected_signer:
-        actual_signer = extract_apk_v2_signing_cert_sha256(apk)
-        if actual_signer != expected_signer:
-            raise ValueError(
-                f"APK signing certificate mismatch! Expected {expected_signer}, but APK is signed with {actual_signer}. "
-                "Publishing this APK would break in-app updates for all existing installations."
-            )
+        verify_apk_signing_certificate(apk, expected_signer)
 
     destination.mkdir(parents=True, exist_ok=True)
     with apk.open("rb") as stream:
