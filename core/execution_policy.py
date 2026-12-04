@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextvars
 import re
 import shlex
-import os
 from dataclasses import dataclass
 
 from contextlib import contextmanager
@@ -17,17 +16,8 @@ TRUST_TOOL_OUTPUT = 'tool_output'
 TRUST_SYSTEM_EVENT = 'system_event'
 TRUST_UNKNOWN = 'unknown'
 
-# Test-runner trust must be opt-in via explicit environment markers, never
-# inferred merely from a "pytest" substring in argv (which an untrusted command
-# could supply to grant itself owner privileges).
-_in_test = bool(
-    os.environ.get('PYTEST_CURRENT_TEST')
-    or os.environ.get('ZAYA_TEST_RUN') == '1'
-)
-
-# Fail-closed: default to TRUST_UNKNOWN in production. Privileged execution requires explicit owner context.
-# Under test runners, default to TRUST_LOCAL_OWNER so test assertions run with owner privileges.
-trust_context = contextvars.ContextVar('zaya_trust', default=TRUST_LOCAL_OWNER if _in_test else TRUST_UNKNOWN)
+# New threads and requests start untrusted until an authenticated entry point sets a scope.
+trust_context = contextvars.ContextVar('zaya_trust', default=TRUST_UNKNOWN)
 
 
 def set_trust(source: str):

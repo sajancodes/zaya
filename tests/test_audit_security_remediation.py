@@ -197,3 +197,18 @@ def test_pc_ecosystem_terminate_escalates_on_timeout():
         assert res["ok"] is True
         mock_proc.terminate.assert_called_once()
         mock_proc.kill.assert_called_once()
+
+
+
+def test_runner_environment_cannot_grant_privileged_trust():
+    import os
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, '-c', 'from core.execution_policy import get_trust; print(get_trust())'],
+        env={**os.environ, 'ZAYA_TEST_RUN': '1', 'PYTEST_CURRENT_TEST': 'fixture'},
+        capture_output=True, text=True, check=True,
+    )
+
+    assert result.stdout.strip() == 'unknown'
