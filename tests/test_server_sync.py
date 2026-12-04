@@ -61,6 +61,8 @@ def test_server_sync_worker_ingestion():
         "alerts": [
             {
                 "alert_id": "alert_201",
+                "message_id": "server_msg_101",
+                "score": 75,
                 "chat_id": "9779811111111@s.whatsapp.net",
                 "reason": "Contact asked for urgent collaboration",
             }
@@ -72,6 +74,9 @@ def test_server_sync_worker_ingestion():
 
         synced_count = worker.sync_offline_messages()
         assert synced_count == 2
+        from core.proactive_manager import ProactiveManager
+        assert ProactiveManager(store).next() is None
+        assert len(store.rows("SELECT alert_id FROM wa_alerts")) == 1
         mock_ack.assert_called_once_with(["server_msg_101", "server_msg_102"], ["alert_201"])
 
         # Verify ingested in WhatsAppStore (store.conversation returns newest first)
@@ -80,3 +85,25 @@ def test_server_sync_worker_ingestion():
         texts = [m["text"] for m in chat_msgs]
         assert "Hello Sajan, this is an offline test message" in texts
         assert "Hello! Zaya here, Sajan's AI assistant. Sajan is currently offline..." in texts
+
+
+
+def test_sync_routes_instagram_and_defers_unmatched_whatsapp_alert():
+    from services.instagram.store import InstagramStore
+
+    whatsapp = WhatsAppStore(":memory:")
+    instagram = InstagramStore(":memory:")
+    worker = ServerSyncWorker(
+        store=whatsapp, instagram_store=instagram,
+        config={"url": "http://127.0.0.1:3456", "token": "test-token"},
+    )
+    data = {
+        "messages": [{"message_id": "ig-provider-id", "chat_id": "ig_123", "text": "Hi"}],
+        "alerts": [{"alert_id": "wa-pending", "chat_id": "contact@s.whatsapp.net", "message_id": "not-yet-imported"}],
+    }
+    with patch.object(worker.client, "fetch_offline_messages", return_value=data), \
+         patch.object(worker.client, "acknowledge_sync", return_value=True) as ack:
+        assert worker.sync_offline_messages() == 1
+        ack.assert_called_once_with(["ig-provider-id"], [])
+    assert instagram.get_conversation("123")[0]["handled"]
+    assert not whatsapp.rows("SELECT message_id FROM wa_messages")

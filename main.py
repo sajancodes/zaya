@@ -1795,7 +1795,10 @@ class ZayaLive:
 
         unsub_wa = bus.subscribe('whatsapp.alert.created', _on_notify_signal)
         unsub_rem = bus.subscribe('reminder.created', _on_notify_signal)
+        from core.server_sync import ServerSyncWorker
+        server_sync = ServerSyncWorker(store=service.store)
         try:
+            server_sync.start()
             while True:
                 try:
                     await asyncio.wait_for(notify_event.wait(), timeout=2.0)
@@ -1880,6 +1883,7 @@ class ZayaLive:
                             last_voice_error = time.monotonic()
                         continue  # retain notification until a live session accepts it
         finally:
+            await asyncio.to_thread(server_sync.stop)
             try:
                 unsub_wa()
             except Exception:

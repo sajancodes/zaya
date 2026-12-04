@@ -274,8 +274,11 @@ class WhatsAppStore:
             self.db.execute("UPDATE wa_chats SET last_message_at=MAX(COALESCE(last_message_at,0),?), unread_count=unread_count+CASE WHEN ?='incoming' AND ?>read_through AND ? IS NULL THEN 1 ELSE 0 END WHERE chat_id=?",
                             (message.timestamp, message.direction, message.timestamp, seen_at, message.chat_id))
             if message.direction == 'incoming':
-                self.db.execute("UPDATE wa_messages SET notified_at=? WHERE message_id=? AND EXISTS(SELECT 1 FROM wa_chats WHERE chat_id=? AND mode='auto')",
-                                (time.time(), message.message_id, message.chat_id))
+                self.db.execute(
+                    "UPDATE wa_messages SET notified_at=? WHERE message_id=? AND "
+                    "(?='server_sync' OR EXISTS(SELECT 1 FROM wa_chats WHERE chat_id=? AND mode='auto'))",
+                    (time.time(), message.message_id, message.source, message.chat_id),
+                )
                 self.db.execute('UPDATE wa_messages SET notified_at=? WHERE message_id=? AND timestamp<=(SELECT read_through FROM wa_chats WHERE chat_id=?)',
                                 (time.time(), message.message_id, message.chat_id))
             if message.direction == 'outgoing':
