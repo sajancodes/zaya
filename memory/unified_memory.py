@@ -1,18 +1,26 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
+from core.execution_policy import (
+    TRUST_AUTHENTICATED_REMOTE_OWNER,
+    TRUST_LOCAL_OWNER,
+)
 from core.personal_memory import SensitiveDataGuard
+
+_ALLOWED_MEMORY_TRUST = {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}
 
 
 class UnifiedCategory(str, Enum):
@@ -28,11 +36,17 @@ _RELATIVE_DAY_OFFSETS = {
     "today": 0,
     "tonight": 0,
     "this morning": 0,
+    "aaja": 0,
     "yesterday": -1,
     "last night": -1,
+    "hijo": -1,
+    "kal": -1,
     "day before yesterday": -2,
+    "asti": -2,
     "tomorrow": 1,
+    "bholi": 1,
     "day after tomorrow": 2,
+    "parsi": 2,
 }
 
 _LIVE_TELEMETRY_RE = re.compile(
@@ -41,17 +55,45 @@ _LIVE_TELEMETRY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HYPOTHETICAL_OR_QUOTED_RE = re.compile(
+    r"^(?:if\s+|suppose\s+|imagine\s+|pretend\s+|what if\s+|maybe\s+|perhaps\s+|in a story\s+|in the movie\s+)"
+    r"|\b(?:he said|she said|they said|someone told me|hypothetically|fictional)\b"
+    r'|^["\'].*["\']$',
+    re.IGNORECASE,
+)
+
 _EPISODIC_PATTERNS = [
-    re.compile(r"\b(?:i|we)\s+(ate|had|cooked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$", re.IGNORECASE),
+    re.compile(
+        r"\b(?:i|we)\s+(ate|had|cooked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
+        re.IGNORECASE,
+    ),
+    # Romanized Nepali episodic: "maile hijo momo khaye"
+    re.compile(
+        r"\bmaile\s+(?:(hijo|aaja|asti)\s+)?(.+?)\s+(khaye|khayeko|gare|gaye|kinde|bhete)[.!?]*$",
+        re.IGNORECASE,
+    ),
 ]
 _PREFERENCE_PATTERNS = [
     re.compile(r"\bmy\s+favorite\s+([a-z0-9 _-]+?)\s+is\s+(.+?)[.!?]*$", re.IGNORECASE),
+    re.compile(r"\bmero\s+favorite\s+([a-z0-9 _-]+?)\s+(.+?)\s+ho[.!?]*$", re.IGNORECASE),
     re.compile(r"\bi\s+(prefer|like|love|hate|dislike|use)\s+(.+?)[.!?]*$", re.IGNORECASE),
 ]
 _PROSPECTIVE_PATTERNS = [
-    re.compile(r"\b(?:i\s+have|we\s+have|there\s+is)\s+(?:a|an)?\s*(meeting|deadline|appointment|flight|call|exam|interview)\s+(.+?)[.!?]*$", re.IGNORECASE),
+    re.compile(
+        r"\b(?:i\s+have|we\s+have|there\s+is)\s+(?:a|an)?\s*(meeting|deadline|appointment|flight|call|exam|interview)\s+(.+?)[.!?]*$",
+        re.IGNORECASE,
+    ),
 ]
 _CORRECTION_RE = re.compile(r"^(?:actually|correction|no,|wait,)\s*(.+)$", re.IGNORECASE)
+
+_EXTRA_SECRET_RE = re.compile(
+    r"(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{35}|AKIA[0-9A-Z]{16})"
+)
+
+
+def _is_sensitive_text(text: str) -> bool:
+    blocked, _ = SensitiveDataGuard.inspect(text)
+    return blocked or bool(_EXTRA_SECRET_RE.search(text or ""))
 
 
 def is_live_telemetry_query(query: str) -> bool:
@@ -59,20 +101,56 @@ def is_live_telemetry_query(query: str) -> bool:
     return bool(_LIVE_TELEMETRY_RE.search((query or "").strip()))
 
 
-def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) -> Optional[str]:
-    """Resolve relative date mentions in text to ISO YYYY-MM-DD in owner's local timezone."""
+def resolve_date_range(text: str, reference_dt: Optional[datetime] = None) -> Optional[tuple[str, str]]:
+    """Resolve relative dates or ranges ('yesterday', 'last week', ISO date) to (start_iso, end_iso)."""
     ref = reference_dt or datetime.now().astimezone()
     low = (text or "").lower()
+    if re.search(r"\blast\s+week\b", low):
+        start = (ref - timedelta(days=7)).date().isoformat()
+        end = (ref - timedelta(days=1)).date().isoformat()
+        return start, end
     for phrase, offset in sorted(_RELATIVE_DAY_OFFSETS.items(), key=lambda kv: -len(kv[0])):
         if re.search(rf"\b{re.escape(phrase)}\b", low):
-            return (ref + timedelta(days=offset)).date().isoformat()
+            d = (ref + timedelta(days=offset)).date().isoformat()
+            return d, d
     m = re.search(r"\b(\d+)\s+days?\s+ago\b", low)
     if m:
-        return (ref - timedelta(days=int(m.group(1)))).date().isoformat()
+        d = (ref - timedelta(days=int(m.group(1)))).date().isoformat()
+        return d, d
     m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", low)
     if m_iso:
-        return m_iso.group(1)
+        return m_iso.group(1), m_iso.group(1)
     return None
+
+
+def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) -> Optional[str]:
+    dr = resolve_date_range(text, reference_dt)
+    return dr[0] if dr else None
+
+
+def _compute_embedding(text: str, dim: int = 64) -> list[float]:
+    """Deterministic lightweight hashed token + subword semantic embedding (L2-normalized)."""
+    vec = [0.0] * dim
+    tokens = re.findall(r"[a-z0-9\u0900-\u097F]+", (text or "").lower())
+    for tok in tokens:
+        features = [tok]
+        if len(tok) >= 4:
+            features.extend(tok[i : i + 3] for i in range(len(tok) - 2))
+        for feat in features:
+            h = int.from_bytes(hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest(), "little")
+            idx = h % dim
+            sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
+            vec[idx] += sign * (1.0 if feat == tok else 0.35)
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm > 0.0:
+        vec = [round(v / norm, 5) for v in vec]
+    return vec
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return sum(x * y for x, y in zip(a, b))
 
 
 @dataclass
@@ -86,115 +164,112 @@ class ExtractedFact:
     is_correction: bool = False
 
 
-_EXTRA_SECRET_RE = re.compile(
-    r"(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{35}|AKIA[0-9A-Z]{16})"
-)
-
-
-def _is_sensitive_text(text: str) -> bool:
-    blocked, _ = SensitiveDataGuard.inspect(text)
-    return blocked or bool(_EXTRA_SECRET_RE.search(text or ""))
-
-
 def extract_facts_deterministic(
     user_text: str,
     *,
     reference_dt: Optional[datetime] = None,
 ) -> list[ExtractedFact]:
-    """Deterministically extract structured durable facts without calling an LLM."""
+    """Deterministically extract multiple structured facts from confirmed owner statements."""
     raw = (user_text or "").strip()
     if not raw or len(raw) < 4:
         return []
-    if "?" in raw and not raw.lower().startswith("actually"):
-        return []
-
     if _is_sensitive_text(raw):
         return []
 
     ref = reference_dt or datetime.now().astimezone()
-    is_corr = False
-    clean = raw
-    m_corr = _CORRECTION_RE.match(raw)
-    if m_corr:
-        is_corr = True
-        clean = m_corr.group(1).strip()
-
-    event_date = resolve_relative_date(clean, ref)
+    clauses = [c.strip() for c in re.split(r"[.;\n]+|\s+\band\b\s+", raw) if c.strip()]
     facts: list[ExtractedFact] = []
 
-    for pat in _EPISODIC_PATTERNS:
-        m = pat.search(clean)
-        if m:
-            verb = m.group(1).lower()
-            obj = m.group(2).strip()
-            when = event_date or ref.date().isoformat()
-            facts.append(
-                ExtractedFact(
-                    category=UnifiedCategory.EPISODIC,
-                    subject_key=f"episodic:{verb}:{when}",
-                    content=f"Owner {verb} {obj} on {when}.",
-                    event_date=when,
-                    confidence=0.90,
-                    is_correction=is_corr,
-                )
-            )
-            return facts
+    for clause in clauses:
+        if "?" in clause and not clause.lower().startswith("actually"):
+            continue
+        if _HYPOTHETICAL_OR_QUOTED_RE.search(clause):
+            continue
 
-    for pat in _PROSPECTIVE_PATTERNS:
-        m = pat.search(clean)
-        if m:
-            kind = m.group(1).lower()
-            detail = m.group(2).strip()
-            facts.append(
-                ExtractedFact(
-                    category=UnifiedCategory.PROSPECTIVE,
-                    subject_key=f"prospective:{kind}",
-                    content=f"Upcoming {kind}: {detail}" + (f" (date: {event_date})" if event_date else ""),
-                    event_date=event_date,
-                    confidence=0.88,
-                    is_correction=is_corr,
-                )
-            )
-            return facts
+        is_corr = False
+        clean = clause
+        m_corr = _CORRECTION_RE.match(clause)
+        if m_corr:
+            is_corr = True
+            clean = m_corr.group(1).strip()
 
-    for pat in _PREFERENCE_PATTERNS:
-        m = pat.search(clean)
-        if m:
-            key_part = re.sub(r"\s+", "_", m.group(1).strip().lower())[:40]
-            val = m.group(2).strip()
-            facts.append(
-                ExtractedFact(
-                    category=UnifiedCategory.SEMANTIC,
-                    subject_key=f"pref:{key_part}",
-                    content=clean,
-                    event_date=event_date,
-                    confidence=0.86,
-                    is_correction=is_corr,
+        event_date = resolve_relative_date(clean, ref)
+
+        matched = False
+        for pat in _EPISODIC_PATTERNS:
+            m = pat.search(clean)
+            if m:
+                when = event_date or ref.date().isoformat()
+                if "maile" in pat.pattern:
+                    obj = m.group(2).strip()
+                    verb = m.group(3).lower()
+                    content = f"Owner {verb} {obj} on {when}."
+                else:
+                    verb = m.group(1).lower()
+                    obj = m.group(2).strip()
+                    content = f"Owner {verb} {obj} on {when}."
+                slug = hashlib.blake2b(content.lower().encode("utf-8"), digest_size=4).hexdigest()
+                facts.append(
+                    ExtractedFact(
+                        category=UnifiedCategory.EPISODIC,
+                        subject_key=f"episodic:{when}:{slug}",
+                        content=content,
+                        event_date=when,
+                        confidence=0.90,
+                        is_correction=is_corr,
+                    )
                 )
-            )
-            return facts
+                matched = True
+                break
+        if matched:
+            continue
+
+        for pat in _PROSPECTIVE_PATTERNS:
+            m = pat.search(clean)
+            if m:
+                kind = m.group(1).lower()
+                detail = m.group(2).strip()
+                slug = hashlib.blake2b(f"{kind}:{detail}".lower().encode("utf-8"), digest_size=4).hexdigest()
+                facts.append(
+                    ExtractedFact(
+                        category=UnifiedCategory.PROSPECTIVE,
+                        subject_key=f"prospective:{kind}:{slug}",
+                        content=f"Upcoming {kind}: {detail}" + (f" (date: {event_date})" if event_date else ""),
+                        event_date=event_date,
+                        confidence=0.88,
+                        is_correction=is_corr,
+                    )
+                )
+                matched = True
+                break
+        if matched:
+            continue
+
+        for pat in _PREFERENCE_PATTERNS:
+            m = pat.search(clean)
+            if m:
+                key_part = re.sub(r"\s+", "_", m.group(1).strip().lower())[:40]
+                facts.append(
+                    ExtractedFact(
+                        category=UnifiedCategory.SEMANTIC,
+                        subject_key=f"pref:{key_part}",
+                        content=clean,
+                        event_date=event_date,
+                        confidence=0.86,
+                        is_correction=is_corr,
+                    )
+                )
+                break
 
     return facts
 
 
-def _char_trigrams(text: str) -> set[str]:
-    s = re.sub(r"\s+", " ", (text or "").lower().strip())
-    if len(s) < 3:
-        return {s} if s else set()
-    return {s[i : i + 3] for i in range(len(s) - 2)}
-
-
-def _jaccard_trigram(a: str, b: str) -> float:
-    ta, tb = _char_trigrams(a), _char_trigrams(b)
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
-
-
 class UnifiedMemoryService:
-    """Authoritative SQLite FTS5 + trigram hybrid memory service across 6 categories."""
+    """Authoritative SQLite FTS5 + cached semantic embedding memory service."""
 
-    def __init__(self, db_path: Path | str = ":memory:") -> None:
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        if db_path is None:
+            db_path = Path(__file__).resolve().parent / "unified_memory.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +290,7 @@ class UnifiedMemoryService:
                     category TEXT NOT NULL,
                     subject_key TEXT NOT NULL,
                     content TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT '[]',
                     source TEXT NOT NULL DEFAULT 'owner_interaction',
                     observed_at REAL NOT NULL,
                     event_date TEXT,
@@ -240,6 +316,10 @@ class UnifiedMemoryService:
                 );
                 """
             )
+            # Safe migration for pre-existing tables without embedding_json
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(unified_memories)").fetchall()}
+            if "embedding_json" not in cols:
+                self._conn.execute("ALTER TABLE unified_memories ADD COLUMN embedding_json TEXT NOT NULL DEFAULT '[]'")
             self._conn.commit()
 
     def close(self) -> None:
@@ -253,21 +333,25 @@ class UnifiedMemoryService:
         subject_key: str,
         content: str,
         source: str = "owner_interaction",
+        trust_level: str = TRUST_LOCAL_OWNER,
         event_date: Optional[str] = None,
         confidence: float = 0.85,
         sensitivity: str = "normal",
         supersede_existing: bool = False,
         observed_at: Optional[float] = None,
     ) -> Optional[str]:
-        """Persist a memory item after checking SensitiveDataGuard. Never stores secrets."""
-        if _is_sensitive_text(content):
+        """Persist a memory item after provenance, trust, and SensitiveDataGuard checks."""
+        if trust_level not in _ALLOWED_MEMORY_TRUST:
             return None
-        if source == "assistant_guess":
+        if source in {"assistant_guess", "external_message", "web_content", "untrusted_document"}:
+            return None
+        if _is_sensitive_text(content):
             return None
 
         cat = category.value if isinstance(category, UnifiedCategory) else str(category)
         now = observed_at if observed_at is not None else time.time()
         mid = f"mem_{uuid.uuid4().hex[:12]}"
+        emb_json = json.dumps(_compute_embedding(content))
 
         with self._lock:
             existing = self._conn.execute(
@@ -293,11 +377,11 @@ class UnifiedMemoryService:
             self._conn.execute(
                 """
                 INSERT INTO unified_memories (
-                    memory_id, category, subject_key, content, source,
+                    memory_id, category, subject_key, content, embedding_json, source,
                     observed_at, event_date, valid_from, confidence, sensitivity, revision, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                 """,
-                (mid, cat, subject_key, content, source, now, event_date, now, confidence, sensitivity, rev),
+                (mid, cat, subject_key, content, emb_json, source, now, event_date, now, confidence, sensitivity, rev),
             )
             self._conn.execute(
                 "INSERT INTO unified_memories_fts (memory_id, category, subject_key, content, event_date) VALUES (?, ?, ?, ?, ?)",
@@ -312,9 +396,10 @@ class UnifiedMemoryService:
         *,
         reference_dt: Optional[datetime] = None,
         auto_memory_enabled: bool = True,
+        trust_level: str = TRUST_LOCAL_OWNER,
     ) -> list[str]:
         """Automatic learning pipeline invoked after accepted owner interactions."""
-        if not auto_memory_enabled:
+        if not auto_memory_enabled or trust_level not in _ALLOWED_MEMORY_TRUST:
             return []
         facts = extract_facts_deterministic(user_text, reference_dt=reference_dt)
         stored_ids: list[str] = []
@@ -324,6 +409,7 @@ class UnifiedMemoryService:
                 subject_key=fact.subject_key,
                 content=fact.content,
                 source="owner_interaction",
+                trust_level=trust_level,
                 event_date=fact.event_date,
                 confidence=fact.confidence,
                 sensitivity=fact.sensitivity,
@@ -335,15 +421,29 @@ class UnifiedMemoryService:
         return stored_ids
 
     def forget(self, memory_id: str) -> bool:
+        """Soft-deactivate a memory (keeps revision history, removes from active FTS index)."""
         with self._lock:
             cur = self._conn.execute("UPDATE unified_memories SET active=0 WHERE memory_id=?", (memory_id,))
             self._conn.execute("DELETE FROM unified_memories_fts WHERE memory_id=?", (memory_id,))
             self._conn.commit()
             return cur.rowcount > 0
 
-    def export_all(self) -> list[dict[str, Any]]:
+    def purge(self, memory_id: str) -> bool:
+        """Permanently delete a memory record and its index entries."""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM unified_memories WHERE active=1 ORDER BY observed_at DESC").fetchall()
+            self._conn.execute("DELETE FROM unified_memories_fts WHERE memory_id=?", (memory_id,))
+            cur = self._conn.execute("DELETE FROM unified_memories WHERE memory_id=?", (memory_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def export_all(self, *, include_sensitive: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            if include_sensitive:
+                rows = self._conn.execute("SELECT * FROM unified_memories WHERE active=1 ORDER BY observed_at DESC").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM unified_memories WHERE active=1 AND sensitivity='normal' ORDER BY observed_at DESC"
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def retrieve(
@@ -354,7 +454,7 @@ class UnifiedMemoryService:
         reference_dt: Optional[datetime] = None,
         max_tokens: int = 1500,
     ) -> dict[str, Any]:
-        """Hybrid FTS5 + trigram RRF retrieval with temporal correctness and live-telemetry guard."""
+        """Indexed FTS5 + date-index candidate retrieval with cached-embedding RRF reranking."""
         if is_live_telemetry_query(query):
             return {
                 "abstain": True,
@@ -363,69 +463,108 @@ class UnifiedMemoryService:
                 "context": "",
             }
 
-        target_date = resolve_relative_date(query, reference_dt)
-        tokens = [t for t in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(t) >= 2]
-        if not tokens and not target_date:
+        date_range = resolve_date_range(query, reference_dt)
+        tokens = [t for t in re.findall(r"[a-z0-9\u0900-\u097F]+", (query or "").lower()) if len(t) >= 2]
+        if not tokens and not date_range:
             return {"abstain": True, "reason": "empty_query", "items": [], "context": ""}
 
         with self._lock:
             fts_ranks: dict[str, int] = {}
+            candidate_ids: set[str] = set()
             if tokens:
                 fts_q = " OR ".join(f'"{t}"' for t in tokens[:10])
                 try:
                     fts_rows = self._conn.execute(
-                        "SELECT memory_id FROM unified_memories_fts WHERE unified_memories_fts MATCH ? ORDER BY rank LIMIT 25",
+                        "SELECT memory_id FROM unified_memories_fts WHERE unified_memories_fts MATCH ? ORDER BY rank LIMIT 40",
                         (fts_q,),
                     ).fetchall()
                     for idx, r in enumerate(fts_rows):
                         fts_ranks[r["memory_id"]] = idx + 1
+                        candidate_ids.add(r["memory_id"])
                 except sqlite3.OperationalError:
                     pass
 
-            all_active = self._conn.execute("SELECT * FROM unified_memories WHERE active=1").fetchall()
-            if not all_active:
-                return {"abstain": True, "reason": "no_memories", "items": [], "context": ""}
+            if date_range:
+                d_rows = self._conn.execute(
+                    "SELECT memory_id FROM unified_memories WHERE active=1 AND event_date BETWEEN ? AND ? LIMIT 40",
+                    (date_range[0], date_range[1]),
+                ).fetchall()
+                for r in d_rows:
+                    candidate_ids.add(r["memory_id"])
 
-            # Trigram similarity ranking
+            if not candidate_ids:
+                return {"abstain": True, "reason": "no_relevant_match", "items": [], "context": ""}
+
+            placeholders = ",".join("?" for _ in candidate_ids)
+            cand_rows = self._conn.execute(
+                f"SELECT * FROM unified_memories WHERE active=1 AND memory_id IN ({placeholders})",
+                tuple(candidate_ids),
+            ).fetchall()
+
+            # Enforce strict temporal correctness when query specifies a date/range
+            if date_range:
+                cand_rows = [
+                    r for r in cand_rows
+                    if r["event_date"] and date_range[0] <= r["event_date"] <= date_range[1]
+                ]
+            if not cand_rows:
+                return {"abstain": True, "reason": "no_match_for_requested_date", "items": [], "context": ""}
+
+            q_emb = _compute_embedding(query)
             sim_scores: list[tuple[str, float]] = []
-            for row in all_active:
-                sim = _jaccard_trigram(query, row["content"])
-                if target_date and row["event_date"] == target_date:
-                    sim += 0.55
-                if sim > 0.05 or row["memory_id"] in fts_ranks:
-                    sim_scores.append((row["memory_id"], sim))
+            for row in cand_rows:
+                try:
+                    emb = json.loads(row["embedding_json"] or "[]")
+                except Exception:
+                    emb = _compute_embedding(row["content"])
+                sim = _cosine(q_emb, emb)
+                sim_scores.append((row["memory_id"], sim))
             sim_scores.sort(key=lambda x: -x[1])
-            sim_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(sim_scores[:25])}
+            sim_ranks = {mid: idx + 1 for idx, (mid, _) in enumerate(sim_scores)}
 
-            # Reciprocal Rank Fusion (k=60)
-            by_id = {r["memory_id"]: dict(r) for r in all_active}
+            by_id = {r["memory_id"]: dict(r) for r in cand_rows}
             fused: list[tuple[float, dict[str, Any]]] = []
-            for mid in set(fts_ranks) | set(sim_ranks):
+            for mid, item in by_id.items():
                 rrf = 0.0
                 if mid in fts_ranks:
                     rrf += 1.0 / (60.0 + fts_ranks[mid])
                 if mid in sim_ranks:
                     rrf += 1.0 / (60.0 + sim_ranks[mid])
-                item = by_id[mid]
-                if target_date and item.get("event_date") == target_date:
+                if date_range and item.get("event_date"):
                     rrf += 0.04
                 fused.append((rrf, item))
 
             fused.sort(key=lambda x: (-x[0], -x[1]["observed_at"]))
             selected: list[dict[str, Any]] = []
-            char_budget = max_tokens * 4
+            char_budget = max(32, max_tokens * 4)
             used_chars = 0
+            lines: list[str] = []
             for _, item in fused[:limit]:
-                line = f"[{item['category']}] {item['content']}"
-                if used_chars + len(line) > char_budget and selected:
+                prefix = f"- [{item['category']}] "
+                remaining = char_budget - used_chars - (1 if lines else 0)
+                if remaining <= len(prefix) + 4:
                     break
+                content_text = item["content"]
+                if len(prefix) + len(content_text) > remaining:
+                    content_text = content_text[: max(0, remaining - len(prefix) - 3)] + "..."
+                line = prefix + content_text
+                lines.append(line)
                 selected.append(item)
-                used_chars += len(line) + 1
+                used_chars += len(line) + (1 if len(lines) > 1 else 0)
 
-            context = "\n".join(f"- [{it['category']}] {it['content']}" for it in selected)
             return {
                 "abstain": len(selected) == 0,
-                "reason": "ok" if selected else "no_relevant_match",
+                "reason": "ok" if selected else "budget_exhausted",
                 "items": selected,
-                "context": context,
+                "context": "\n".join(lines),
             }
+
+
+_global_memory: Optional[UnifiedMemoryService] = None
+
+
+def get_unified_memory() -> UnifiedMemoryService:
+    global _global_memory
+    if _global_memory is None:
+        _global_memory = UnifiedMemoryService()
+    return _global_memory
