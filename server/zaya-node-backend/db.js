@@ -114,16 +114,20 @@ class ServerStore {
       ON CONFLICT(message_id) DO UPDATE SET
         text = excluded.text,
         synced_to_desktop = 0
+      WHERE messages.text IS NOT excluded.text
+        AND messages.chat_id = excluded.chat_id
     `);
-    stmt.run(messageId, chatId, senderId, direction, text, ts, replyToId, aiGenerated ? 1 : 0);
+    const { changes } = stmt.run(messageId, chatId, senderId, direction, text, ts, replyToId, aiGenerated ? 1 : 0);
+    if (changes === 0) return false;
 
     const chatStmt = this.db.prepare(`
       INSERT INTO chats (chat_id, last_message_at)
       VALUES (?, ?)
       ON CONFLICT(chat_id) DO UPDATE SET
-        last_message_at = excluded.last_message_at
+        last_message_at = MAX(chats.last_message_at, excluded.last_message_at)
     `);
     chatStmt.run(chatId, ts);
+    return true;
   }
 
   getRecentChatMessages(chatId, limit = 50) {
