@@ -1800,9 +1800,11 @@ class ZayaLive:
             service.start()
         except Exception as error:
             self.ui.write_log(f"ERR: WhatsApp event receiver unavailable: {error}")
+        ig_store = None
         try:
             from services.instagram.service import get_service as get_ig_service
             ig_service = get_ig_service()
+            ig_store = ig_service.store
             if ig_service.config.page_access_token:
                 ig_service.start()
         except Exception as error:
@@ -1819,9 +1821,12 @@ class ZayaLive:
                 notify_event.set()
 
         unsub_wa = bus.subscribe('whatsapp.alert.created', _on_notify_signal)
+        unsub_ig = bus.subscribe('instagram.alert', _on_notify_signal)
+        unsub_relay = bus.subscribe('owner.relay.created', _on_notify_signal)
         unsub_rem = bus.subscribe('reminder.created', _on_notify_signal)
+        phone_notified_alerts: set[str] = set()
         from core.server_sync import ServerSyncWorker
-        server_sync = ServerSyncWorker(store=service.store)
+        server_sync = ServerSyncWorker(store=service.store, instagram_store=ig_store)
         try:
             server_sync.start()
             while True:
@@ -1835,6 +1840,21 @@ class ZayaLive:
                 from core.mobile_calls import get_call_manager
                 await asyncio.to_thread(get_reminders().deliver_due_call, get_call_manager())
                 if not self.session or self.ui.muted:
+                    pending_relay = manager.next_relay(busy=False, instagram_store=ig_store)
+                    if pending_relay and self._dashboard:
+                        new_ids = [aid for aid in pending_relay.get('ids', []) if aid not in phone_notified_alerts]
+                        if new_ids:
+                            phone_notified_alerts.update(new_ids)
+                            try:
+                                await self._dashboard.broadcast({
+                                    "type": "notification",
+                                    "platform": pending_relay.get("platform", "whatsapp"),
+                                    "title": "Owner Relay",
+                                    "text": pending_relay.get("summary", ""),
+                                    "ts": datetime.now().isoformat(),
+                                })
+                            except Exception:
+                                pass
                     continue
                 busy = self._notifications_busy()
                 busy_sleep = self._notifications_busy(allow_sleep=True)
@@ -1842,7 +1862,7 @@ class ZayaLive:
                 item = reminders.next_due() if not busy_sleep else None
                 reminder_notice = item is not None
                 if not item and not busy_sleep:
-                    item = manager.next_relay()
+                    item = manager.next_relay(instagram_store=ig_store)
                 relay_notice = item is not None and item.get('kind') == 'relay'
                 if not item and not busy:
                     item = manager.next(busy=busy)
@@ -1893,7 +1913,10 @@ class ZayaLive:
                             from core.background_sentinel import get_sentinel
                             get_sentinel().delivered(item)
                         else:
-                            (get_jobs() if coding else manager).delivered(item)
+                            if coding:
+                                get_jobs().delivered(item)
+                            else:
+                                manager.delivered(item, instagram_store=ig_store)
                         self._notification_interrupted = False
                         print(f"[Zaya:Notification] Notice successfully delivered and acknowledged: item_id='{item.get('id', '')}', timestamp={time.time()}")
                     except Exception as error:
@@ -1909,14 +1932,11 @@ class ZayaLive:
                         continue  # retain notification until a live session accepts it
         finally:
             await asyncio.to_thread(server_sync.stop)
-            try:
-                unsub_wa()
-            except Exception:
-                pass
-            try:
-                unsub_rem()
-            except Exception:
-                pass
+            for _unsub in (unsub_wa, unsub_ig, unsub_relay, unsub_rem):
+                try:
+                    _unsub()
+                except Exception:
+                    pass
             manager.close()
             service.close()
 

@@ -40,6 +40,26 @@ _URGENT_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+_PASS_ALONG_CALL_RE = re.compile(
+    r"(?:"
+    r"\b(?:tell|ask|remind|have|let)\s+(?:him|her|them|sajan)\s+(?:to\s+)?(?:call|phone|ring)(?:\s+me)?\b|"
+    r"\bcall\s+(?:me|back)\s+when\s+(?:he(?:'s| is)|you(?:'re| are)|free)\b|"
+    r"\b(?:free\s+bhayesi|pachi|paxi|sajan\s+lai|uslai|uhalai)\s+.*?\b(?:call|phone)\s+(?:garna|gara)\s+(?:bhana|bhandeu|bhandinus|bhannu)\b|"
+    r"\b(?:call|phone)\s+garna\s+(?:bhana|bhandeu|bhandinus)\b|"
+    r"\b(?:usko|unhe|sajan\s+ko)\s+(?:bolna|bol\s+dena|kehna|bata\s+dena)\s+.*?\b(?:call|phone)\s+kare\b|"
+    r"\bmujhe\s+(?:call|phone)\s+kare\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_pass_along_call_request(text: str) -> bool:
+    """Return True when a contact explicitly asks the owner to call them back."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    return bool(_PASS_ALONG_CALL_RE.search(clean))
+
 
 def detect_language_mix(text: str) -> str:
     """Classify text into en, ne, ne-Latn, hi-Latn, or mixed."""
@@ -106,6 +126,16 @@ def classify_urgency_fast(text: str, contact_profile: Optional[dict[str, Any]] =
             "notify_owner": False,
             "needs_owner": False,
         }
+    if is_pass_along_call_request(clean):
+        return {
+            "score": 92,
+            "category": "urgent",
+            "reason": "Explicit call-back pass-along request detected.",
+            "notify_owner": True,
+            "needs_owner": True,
+            "pass_along": True,
+            "call_request": True,
+        }
     if _URGENT_PATTERNS.search(clean):
         return {
             "score": 90,
@@ -113,6 +143,8 @@ def classify_urgency_fast(text: str, contact_profile: Optional[dict[str, Any]] =
             "reason": "Explicit urgency or pass-along request detected.",
             "notify_owner": True,
             "needs_owner": True,
+            "pass_along": True,
+            "call_request": False,
         }
     vip = bool(contact_profile and contact_profile.get("vip"))
     if vip and "?" in clean:

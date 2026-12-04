@@ -82,6 +82,7 @@ class InstagramStore:
                 message_id TEXT UNIQUE,
                 reason TEXT DEFAULT '',
                 created_at REAL,
+                delivered_at REAL,
                 acknowledged_at REAL
             );
 
@@ -424,6 +425,7 @@ class InstagramStore:
 
     def record_alert(self, alert_id: str, chat_id: str, message_id: str, reason: str) -> bool:
         with self.lock, self.db:
+            self._ensure_ig_alerts_delivered_col()
             return self.db.execute(
                 """
                 INSERT OR IGNORE INTO ig_alerts (alert_id, chat_id, message_id, reason, created_at)
@@ -431,6 +433,40 @@ class InstagramStore:
                 """,
                 (alert_id, chat_id, message_id, reason, time.time()),
             ).rowcount == 1
+
+    def _ensure_ig_alerts_delivered_col(self) -> None:
+        cols = {row[1] for row in self.db.execute("PRAGMA table_info(ig_alerts)").fetchall()}
+        if "delivered_at" not in cols:
+            self.db.execute("ALTER TABLE ig_alerts ADD COLUMN delivered_at REAL")
+
+    def next_pending_alerts(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self.lock:
+            self._ensure_ig_alerts_delivered_col()
+            rows = self.db.execute(
+                """
+                SELECT a.alert_id, a.chat_id, a.message_id, a.reason, a.created_at,
+                       m.text, c.username, c.name, c.saved_name
+                FROM ig_alerts a
+                LEFT JOIN ig_messages m ON m.message_id = a.message_id
+                LEFT JOIN ig_contacts c ON c.contact_id = a.chat_id
+                WHERE a.delivered_at IS NULL AND a.acknowledged_at IS NULL
+                ORDER BY a.created_at ASC
+                LIMIT ?
+                """,
+                (max(1, limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_alerts_delivered(self, alert_ids: list[str]) -> None:
+        if not alert_ids:
+            return
+        now = time.time()
+        with self.lock, self.db:
+            self._ensure_ig_alerts_delivered_col()
+            self.db.executemany(
+                "UPDATE ig_alerts SET delivered_at = ? WHERE alert_id = ?",
+                [(now, aid) for aid in alert_ids],
+            )
 
     def set_setting(self, key: str, value: str) -> None:
         with self.lock, self.db:

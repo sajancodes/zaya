@@ -201,7 +201,16 @@ class ServerSyncWorker:
         message_id = alert["message_id"]
         reason = str(alert.get("reason") or "Message received while offline")[:160]
         if chat_id.startswith("ig_"):
-            self._instagram_inbox().record_alert(alert["alert_id"], chat_id.removeprefix("ig_"), message_id, reason)
+            ig_chat_id = chat_id.removeprefix("ig_")
+            if self._instagram_inbox().record_alert(alert["alert_id"], ig_chat_id, message_id, reason):
+                bus.publish(
+                    "instagram.alert",
+                    alert_id=alert["alert_id"],
+                    chat_id=ig_chat_id,
+                    message_id=message_id,
+                    reason=reason,
+                    summary=f"Instagram alert from {ig_chat_id}: {reason}",
+                )
             return True
         if self.store is None:
             return False

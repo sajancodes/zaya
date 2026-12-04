@@ -18,7 +18,7 @@ class ProactiveManager:
             self.store.db.execute('INSERT OR REPLACE INTO wa_settings VALUES(?,?)',
                                   ('alerts_muted_until', str(self.clock() + max(0, min(seconds, 86400)))))
 
-    def next_relay(self, busy: bool = False) -> dict | None:
+    def next_relay(self, busy: bool = False, *, instagram_store=None) -> dict | None:
         now = self.clock()
         if busy or now - self.last_spoken < 5:
             return None
@@ -34,14 +34,40 @@ class ProactiveManager:
         )
         if relays:
             count = len(relays)
-            summary = f"Sir, you have {count} urgent WhatsApp message{'s' if count != 1 else ''} requiring your attention."
+            from services.messaging.conversation import is_pass_along_call_request
+            if count == 1 and is_pass_along_call_request(relays[0].get('text') or ''):
+                summary = f"Sir, {relays[0]['title']} has asked you to call them when you're free."
+            else:
+                summary = f"Sir, you have {count} urgent WhatsApp message{'s' if count != 1 else ''} requiring your attention."
             announcements = []
             for row in relays:
                 ctx = f" - {row['reason']}" if row.get('reason') else ""
                 announcements.append(f"{row['title']} (Urgent request for Sajan{ctx}): {row['text'][:900]}")
-            return {'kind': 'relay', 'ids': [row['alert_id'] for row in relays],
+            return {'kind': 'relay', 'platform': 'whatsapp', 'ids': [row['alert_id'] for row in relays],
                     'summary': summary,
                     'announcement': '\n'.join(announcements)}
+        if instagram_store is not None:
+            ig_relays = instagram_store.next_pending_alerts(limit=5)
+            if ig_relays:
+                from services.messaging.conversation import is_pass_along_call_request
+                first = ig_relays[0]
+                contact_name = (first.get('saved_name') or first.get('name') or first.get('username') or first.get('chat_id') or 'an Instagram contact')
+                first_text = str(first.get('text') or '')
+                if len(ig_relays) == 1 and (
+                    is_pass_along_call_request(first_text)
+                    or 'call' in str(first.get('reason') or '').lower()
+                ):
+                    summary = f"Sir, {contact_name} has asked you to call them when you're free."
+                else:
+                    summary = f"Sir, you have {len(ig_relays)} urgent Instagram message{'s' if len(ig_relays) != 1 else ''} requiring your attention."
+                announcements = []
+                for row in ig_relays:
+                    cname = row.get('saved_name') or row.get('name') or row.get('username') or row.get('chat_id')
+                    ctx = f" - {row['reason']}" if row.get('reason') else ""
+                    announcements.append(f"{cname} on Instagram (Urgent request for Sajan{ctx}): {str(row.get('text') or '')[:900]}")
+                return {'kind': 'relay', 'platform': 'instagram', 'ids': [row['alert_id'] for row in ig_relays],
+                        'summary': summary,
+                        'announcement': '\n'.join(announcements)}
         return None
 
     def next(self, busy: bool = False) -> dict | None:
@@ -78,8 +104,11 @@ class ProactiveManager:
                         'summary': f'Sir, you have {count} important WhatsApp notification' + ('s.' if count != 1 else '.') + ' The observed messages are available in your inbox.'}
         return None
 
-    def delivered(self, item: dict) -> None:
+    def delivered(self, item: dict, *, instagram_store=None) -> None:
         self.last_spoken = self.clock()
+        if item.get('platform') == 'instagram' and instagram_store is not None:
+            instagram_store.mark_alerts_delivered(item['ids'])
+            return
         if item['kind'] == 'inbox':
             with self.store.lock, self.store.db:
                 self.store.db.executemany('UPDATE wa_messages SET notified_at=? WHERE message_id=?', [(self.clock(), mid) for mid in item['ids']])

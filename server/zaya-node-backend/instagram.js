@@ -175,6 +175,8 @@ export async function handleInstagramEvent(req, res) {
   }
 }
 
+const PASS_ALONG_OR_URGENT_RE = /\b(?:urgent|emergency|asap|right now|immediately|call me|tell (?:him|her|sajan) (?:to )?call|ask (?:him|her|sajan) (?:to )?call|call (?:me|back) when (?:he's|he is|free)|free bhayesi call garna|sajan lai (?:phone|call) garna|usko bolna mujhe call kare|turunta|ahile nai)\b/i;
+
 async function handleOfflineInstagramReply({ senderId, chatId, lastMessage }) {
   try {
     if (!store.canReplyOffline(chatId, lastMessage.message_id)) return;
@@ -182,6 +184,16 @@ async function handleOfflineInstagramReply({ senderId, chatId, lastMessage }) {
     const contact = store.getContact(senderId);
     const activity = store.getLastKnownActivity();
 
+    // Persist pass-along / urgent alerts deterministically BEFORE AI reply generation
+    if (PASS_ALONG_OR_URGENT_RE.test(lastMessage.text || '')) {
+      store.saveAlert({
+        alertId: `ig-alert:${lastMessage.message_id}`,
+        chatId,
+        messageId: lastMessage.message_id,
+        reason: 'Explicit call-back or urgent pass-along request.',
+        score: 92,
+      });
+    }
 
     const result = await generateReply({
       incomingMessage: lastMessage,
