@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import copy
+import json
+import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 
@@ -12,19 +15,38 @@ class Observation:
     value: Any
     source: str
     timestamp: float
+    monotonic_ts: float
     confidence: float = 1.0
     ttl_seconds: float = 30.0
+    sensitivity: str = "normal"  # normal | sensitive
 
-    def is_fresh(self, now: Optional[float] = None) -> bool:
-        ts = now if now is not None else time.time()
-        return (ts - self.timestamp) <= self.ttl_seconds
+    def is_fresh(self, now_monotonic: Optional[float] = None) -> bool:
+        m_now = now_monotonic if now_monotonic is not None else time.monotonic()
+        return (m_now - self.monotonic_ts) <= self.ttl_seconds
 
 
 class WorldStateService:
-    """Authoritative situational awareness layer with freshness, TTL expiration, and compact snapshots."""
+    """Authoritative situational awareness layer with monotonic freshness,
+    immutable snapshots, relevance ranking, sensitivity filtering, and bounded state.
+    """
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
-        self._clock = clock
+    def __init__(
+        self,
+        clock: Optional[Callable[[], float]] = None,
+        monotonic_clock: Optional[Callable[[], float]] = None,
+        *,
+        max_observations: int = 256,
+        trusted_sources: Optional[set[str]] = None,
+    ) -> None:
+        self._clock = clock or time.time
+        if monotonic_clock is not None:
+            self._monotonic = monotonic_clock
+        elif clock is not None:
+            self._monotonic = clock
+        else:
+            self._monotonic = time.monotonic
+        self.max_observations = max(16, max_observations)
+        self.trusted_sources = trusted_sources
         self._lock = threading.RLock()
         self._observations: dict[str, Observation] = {}
 
@@ -36,33 +58,50 @@ class WorldStateService:
         source: str,
         confidence: float = 1.0,
         ttl_seconds: float = 30.0,
-    ) -> Observation:
+        sensitivity: str = "normal",
+    ) -> Optional[Observation]:
+        if self.trusted_sources is not None and source not in self.trusted_sources:
+            return None
         now = self._clock()
+        m_now = self._monotonic()
         obs = Observation(
             key=key,
-            value=value,
+            value=copy.deepcopy(value),
             source=source,
             timestamp=now,
+            monotonic_ts=m_now,
             confidence=max(0.0, min(1.0, confidence)),
             ttl_seconds=max(0.5, ttl_seconds),
+            sensitivity="sensitive" if sensitivity == "sensitive" else "normal",
         )
         with self._lock:
             self._observations[key] = obs
-        return obs
+            if len(self._observations) > self.max_observations:
+                self._evict_locked(m_now)
+        return copy.deepcopy(obs)
 
-    def get(self, key: str, *, allow_stale: bool = False) -> Optional[Observation]:
-        now = self._clock()
+    def _evict_locked(self, m_now: float) -> None:
+        stale = [k for k, v in self._observations.items() if not v.is_fresh(m_now)]
+        for k in stale:
+            del self._observations[k]
+        while len(self._observations) > self.max_observations:
+            oldest_k = min(self._observations, key=lambda k: self._observations[k].monotonic_ts)
+            del self._observations[oldest_k]
+
+    def get(self, key: str, *, allow_stale: bool = False, include_sensitive: bool = False) -> Optional[Observation]:
+        m_now = self._monotonic()
         with self._lock:
             obs = self._observations.get(key)
             if obs is None:
                 return None
-            if not allow_stale and not obs.is_fresh(now):
+            if obs.sensitivity == "sensitive" and not include_sensitive:
                 return None
-            return obs
+            if not allow_stale and not obs.is_fresh(m_now):
+                return None
+            return copy.deepcopy(obs)
 
     def get_live_system_metrics(self) -> dict[str, Any]:
-        """Query authoritative live CPU/RAM/disk state on demand and refresh world state."""
-        metrics: dict[str, Any] = {}
+        """Query authoritative live CPU/RAM/disk state on demand; failed telemetry gets confidence=0.0."""
         try:
             import psutil
 
@@ -71,44 +110,73 @@ class WorldStateService:
                 "ram_percent": psutil.virtual_memory().percent,
                 "disk_percent": psutil.disk_usage("/").percent,
             }
+            self.update("system.metrics", metrics, source="psutil_live", confidence=1.0, ttl_seconds=5.0)
+            return metrics
         except Exception as exc:
-            metrics = {"error": str(exc)}
-        self.update("system.metrics", metrics, source="psutil_live", confidence=1.0, ttl_seconds=5.0)
-        return metrics
+            err_metrics = {"error": str(exc)}
+            self.update("system.metrics", err_metrics, source="psutil_live", confidence=0.0, ttl_seconds=5.0)
+            return err_metrics
 
     def purge_stale(self) -> int:
-        now = self._clock()
+        m_now = self._monotonic()
         with self._lock:
-            stale_keys = [k for k, v in self._observations.items() if not v.is_fresh(now)]
+            stale_keys = [k for k, v in self._observations.items() if not v.is_fresh(m_now)]
             for k in stale_keys:
                 del self._observations[k]
             return len(stale_keys)
 
-    def snapshot(self, *, max_chars: int = 1200) -> dict[str, Any]:
-        """Return a compact, fresh snapshot of current situational state."""
+    def snapshot(
+        self,
+        *,
+        query: str = "",
+        max_chars: int = 1200,
+        include_sensitive: bool = False,
+    ) -> dict[str, Any]:
+        """Return a bounded, permission-filtered, relevance-ranked fresh snapshot."""
         now = self._clock()
+        m_now = self._monotonic()
+        q_tokens = set(re.findall(r"[a-z0-9]+", (query or "").lower()))
+
         with self._lock:
-            fresh = {
-                k: {
-                    "value": v.value,
-                    "source": v.source,
-                    "age_s": round(max(0.0, now - v.timestamp), 2),
-                    "confidence": v.confidence,
-                }
-                for k, v in self._observations.items()
-                if v.is_fresh(now)
-            }
-        summary_lines = []
+            candidates = [
+                copy.deepcopy(v)
+                for v in self._observations.values()
+                if v.is_fresh(m_now) and (include_sensitive or v.sensitivity != "sensitive")
+            ]
+
+        def _rank_key(obs: Observation) -> tuple[int, float, float]:
+            hay = f"{obs.key} {obs.value}".lower()
+            rel = sum(1 for t in q_tokens if t in hay) if q_tokens else 0
+            return (rel, obs.confidence, obs.monotonic_ts)
+
+        candidates.sort(key=_rank_key, reverse=True)
+
+        selected: dict[str, dict[str, Any]] = {}
+        summary_lines: list[str] = []
         used = 0
-        for k in sorted(fresh):
-            line = f"{k}: {fresh[k]['value']}"
-            if used + len(line) > max_chars and summary_lines:
+        budget = max(32, max_chars)
+
+        for obs in candidates:
+            val_str = json.dumps(obs.value, default=str) if not isinstance(obs.value, str) else obs.value
+            prefix = f"{obs.key}: "
+            remaining = budget - used - (1 if summary_lines else 0)
+            if remaining <= len(prefix) + 4:
                 break
+            if len(prefix) + len(val_str) > remaining:
+                val_str = val_str[: max(0, remaining - len(prefix) - 3)] + "..."
+            line = prefix + val_str
             summary_lines.append(line)
-            used += len(line) + 1
+            selected[obs.key] = {
+                "value": val_str if len(line) < len(prefix + str(obs.value)) else obs.value,
+                "source": obs.source,
+                "age_s": round(max(0.0, m_now - obs.monotonic_ts), 2),
+                "confidence": obs.confidence,
+            }
+            used += len(line) + (1 if len(summary_lines) > 1 else 0)
+
         return {
             "timestamp": now,
-            "observations": fresh,
+            "observations": selected,
             "summary": "\n".join(summary_lines),
         }
 

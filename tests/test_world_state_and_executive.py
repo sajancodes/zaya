@@ -13,13 +13,24 @@ from memory.unified_memory import UnifiedMemoryService
 
 def test_world_state_freshness_and_live_metrics():
     now = [100.0]
-    ws = WorldStateService(clock=lambda: now[0])
-    ws.update("active_app", "VS Code", source="window_tracker", ttl_seconds=10.0)
-    assert ws.get("active_app").value == "VS Code"
+    ws = WorldStateService(clock=lambda: now[0], max_observations=16, trusted_sources={"window_tracker", "psutil_live", "private_cam"})
+    mutable = {"title": "main.py"}
+    ws.update("active_app", mutable, source="window_tracker", ttl_seconds=10.0)
+    mutable["title"] = "mutated_externally"
+    assert ws.get("active_app").value == {"title": "main.py"}
+
+    # Untrusted source rejected
+    assert ws.update("active_app", "hacked", source="untrusted_plugin") is None
+
+    # Sensitive observation excluded from ordinary snapshot
+    ws.update("screen.password_field", "secret", source="private_cam", sensitivity="sensitive", ttl_seconds=10.0)
+    snap = ws.snapshot(max_chars=60)
+    assert "screen.password_field" not in snap["observations"]
+    assert len(snap["summary"]) <= 60
 
     now[0] = 115.0
     assert ws.get("active_app") is None
-    assert ws.get("active_app", allow_stale=True).value == "VS Code"
+    assert ws.get("active_app", allow_stale=True).value == {"title": "main.py"}
 
     metrics = ws.get_live_system_metrics()
     assert "cpu_percent" in metrics or "error" in metrics
