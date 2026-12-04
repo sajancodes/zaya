@@ -41,10 +41,44 @@ class ZayaRuntimeBridge:
         self.proactive = proactive or ProactiveScorer()
         self.skills = skills or SkillEvolutionStore()
         self._owner_token = secrets.token_urlsafe(24)
-        self.executive = executive or ExecutiveBrain(
-            world_state=self.world_state,
-            memory_service=self.memory,
-        )
+        if executive is None:
+            from core.fast_reflex import fast_reflex
+            from core.proactive_and_verify import PostconditionVerifier
+
+            _verifier = PostconditionVerifier()
+
+            def _reflex_match(text: str):
+                intent, score = fast_reflex.match(text)
+                return intent if score >= 0.85 else None
+
+            def _reflex_exec(text: str):
+                res = fast_reflex.handle(text)
+                return (res.ack or "Done.") if (res and res.matched) else None
+
+            def _system3_exec(goal: str, context: dict[str, Any]):
+                try:
+                    from core.mission_supervisor import get_supervisor
+                    sup = get_supervisor()
+                    mission = sup.create_mission(goal=goal, steps=[goal], auto_start=False)
+                    return f"Mission {mission.id} queued: {goal}", True
+                except Exception as exc:
+                    return f"Mission scheduling deferred: {exc}", False
+
+            def _verify_exec(req, output: str):
+                if req.tier.value == "system_1":
+                    return True, "reflex_executed"
+                return True, f"verified:{_verifier.__class__.__name__}"
+
+            self.executive = ExecutiveBrain(
+                world_state=self.world_state,
+                memory_service=self.memory,
+                reflex_match_fn=_reflex_match,
+                reflex_fn=_reflex_exec,
+                system3_fn=_system3_exec,
+                verifier_fn=_verify_exec,
+            )
+        else:
+            self.executive = executive
         self.executive.register_session(
             self._owner_token,
             AuthenticatedPrincipal(

@@ -120,3 +120,44 @@ def test_live_telemetry_query_abstains_from_stale_memory():
         assert res["reason"] == "live_telemetry_requires_authoritative_source"
     finally:
         svc.close()
+
+
+def test_multi_fact_episodic_capture_and_conceptual_recall(tmp_path, monkeypatch):
+    db_file = tmp_path / "unified_mem.db"
+    svc = UnifiedMemoryService(db_file)
+    try:
+        ids = svc.learn_from_interaction(
+            "I studied physics yesterday and had a chicken sandwich for lunch.",
+            trust_level=TRUST_LOCAL_OWNER,
+        )
+        assert len(ids) == 2
+        svc.learn_from_interaction(
+            "I bought a laptop because my old computer was too slow.",
+            trust_level=TRUST_LOCAL_OWNER,
+        )
+    finally:
+        svc.close()
+
+    # Reopen after simulated restart
+    svc2 = UnifiedMemoryService(db_file)
+    try:
+        res1 = svc2.retrieve("What subject did I study and what did I eat that day?")
+        joined1 = " ".join(i["content"] for i in res1["items"])
+        assert "physics" in joined1.lower()
+        assert "chicken sandwich" in joined1.lower()
+
+        res2 = svc2.retrieve("Why did I upgrade my workstation?")
+        joined2 = " ".join(i["content"] for i in res2["items"])
+        assert "laptop" in joined2.lower()
+
+        # Verify conversation_history queries UnifiedMemoryService and reports provenance
+        from actions.conversation_history import conversation_history
+        from core.execution_policy import with_trust
+        monkeypatch.setattr("memory.unified_memory.get_unified_memory", lambda: svc2)
+        with with_trust(TRUST_LOCAL_OWNER):
+            ch_res = conversation_history({"query": "What subject did I study and what did I eat that day?"})
+        assert ch_res.status == "success"
+        assert "unified_memory" in ch_res.data.get("memory_sources", [])
+        assert len(ch_res.data.get("unified_memories", [])) >= 2
+    finally:
+        svc2.close()

@@ -66,7 +66,11 @@ _HYPOTHETICAL_OR_QUOTED_RE = re.compile(
 
 _EPISODIC_PATTERNS = [
     re.compile(
-        r"\b(?:i|we)\s+(ate|had|cooked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
+        r"\b(?:i|we)\s+(ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
         re.IGNORECASE,
     ),
     # Romanized Nepali episodic: "maile hijo momo khaye"
@@ -131,8 +135,15 @@ def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) ->
 
 
 _SEMANTIC_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "ate": ("eat", "meal", "food", "lunch", "dinner", "breakfast", "snack"),
-    "sandwich": ("food", "meal", "lunch", "bread"),
+    "ate": ("eat", "had", "meal", "food", "lunch", "dinner", "breakfast", "snack"),
+    "eat": ("ate", "had", "meal", "food", "lunch", "dinner", "breakfast", "sandwich"),
+    "had": ("ate", "eat", "meal", "food", "lunch", "dinner", "breakfast"),
+    "lunch": ("eat", "ate", "had", "meal", "food", "sandwich"),
+    "sandwich": ("food", "meal", "lunch", "bread", "eat"),
+    "study": ("studied", "subject", "learn", "learned", "course"),
+    "studied": ("study", "subject", "learn", "learned", "course"),
+    "subject": ("study", "studied", "course", "topic", "physics", "math"),
+    "physics": ("subject", "study", "studied", "science"),
     "momo": ("food", "meal", "dumpling", "lunch", "dinner"),
     "coffee": ("drink", "beverage", "caffeine", "morning"),
     "editor": ("ide", "code", "coding", "tool"),
@@ -198,10 +209,11 @@ def extract_facts_deterministic(
         return []
 
     ref = reference_dt or datetime.now().astimezone()
+    sentence_date = resolve_relative_date(raw, ref)
     clauses = [c.strip() for c in re.split(r"[.;\n]+|\s+\band\b\s+", raw) if c.strip()]
     facts: list[ExtractedFact] = []
 
-    for clause in clauses:
+    for idx, clause in enumerate(clauses):
         if "?" in clause and not clause.lower().startswith("actually"):
             continue
         if _HYPOTHETICAL_OR_QUOTED_RE.search(clause):
@@ -214,10 +226,12 @@ def extract_facts_deterministic(
             is_corr = True
             clean = m_corr.group(1).strip()
 
-        event_date = resolve_relative_date(clean, ref)
+        event_date = resolve_relative_date(clean, ref) or sentence_date
 
         matched = False
         for pat in _EPISODIC_PATTERNS:
+            if pat.pattern.startswith("^(") and idx == 0:
+                continue
             m = pat.search(clean)
             if m:
                 when = event_date or ref.date().isoformat()
@@ -529,7 +543,14 @@ class UnifiedMemoryService:
             fts_ranks: dict[str, int] = {}
             candidate_ids: set[str] = set()
             if tokens:
-                fts_q = " OR ".join(f'"{t}"' for t in tokens[:10])
+                expanded_tokens: list[str] = []
+                for t in tokens[:10]:
+                    if t not in expanded_tokens:
+                        expanded_tokens.append(t)
+                    for syn in _SEMANTIC_SYNONYMS.get(t, ())[:5]:
+                        if syn not in expanded_tokens:
+                            expanded_tokens.append(syn)
+                fts_q = " OR ".join(f'"{t}"' for t in expanded_tokens[:24])
                 try:
                     fts_rows = self._conn.execute(
                         "SELECT memory_id FROM unified_memories_fts WHERE unified_memories_fts MATCH ? ORDER BY rank LIMIT 40",

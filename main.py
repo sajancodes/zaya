@@ -930,6 +930,10 @@ class ZayaLive:
             # before the next answer so the old sentence cannot play over it.
             self.interrupt()
         self.ui.write_log(f"You: {text}")
+        try:
+            self._runtime_bridge.memory.learn_from_interaction(text, trust_level=actual_trust)
+        except Exception:
+            pass
 
         # 1. Check if an armed cue matches this input
         cue_mgr = getattr(self, '_cue_manager', None)
@@ -2643,6 +2647,18 @@ class ZayaLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                try:
+                                    from core.execution_policy import (TRUST_LOCAL_OWNER,
+                                                                       TRUST_AUTHENTICATED_REMOTE_OWNER)
+                                    _mem_trust = (TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
+                                                  else TRUST_LOCAL_OWNER)
+                                    asyncio.create_task(asyncio.to_thread(
+                                        self._runtime_bridge.memory.learn_from_interaction,
+                                        full_in,
+                                        trust_level=_mem_trust,
+                                    ))
+                                except Exception:
+                                    pass
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -3198,6 +3214,10 @@ class ZayaLive:
                      else TRUST_LOCAL_OWNER)
             self._begin_owner_goal(text, trust=trust)
             self.ui.write_log(f"You: {text}")
+        try:
+            self._runtime_bridge.memory.learn_from_interaction(text, trust_level=actual_trust)
+        except Exception:
+            pass
             self._session_log.append(f"User: {text}")
             asyncio.create_task(self._conversation_write("append", "user", text))
             from core.event_bus import bus
