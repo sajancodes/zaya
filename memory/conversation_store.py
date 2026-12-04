@@ -123,11 +123,15 @@ class ConversationStore:
         return list(reversed(result))
 
     def search(self, query, limit=12):
-        query = str(query).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        needle = str(query)
+        pattern = needle.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         with self.connect() as db:
-            rows = db.execute("SELECT id,role,text,created FROM messages WHERE text LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-                              ('%' + query + '%', max(1, min(int(limit), 40)))).fetchall()
-        return [{'id': ident, 'role': role, 'text': text[:2000], 'created': created}
+            rows = db.execute(
+                "SELECT id,role,substr(text,max(1,instr(lower(text),lower(?))-500),2000),created "
+                "FROM messages WHERE text LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
+                (needle, '%' + pattern + '%', max(1, min(int(limit), 40))),
+            ).fetchall()
+        return [{'id': ident, 'role': role, 'text': text, 'created': created}
                 for ident, role, text, created in reversed(rows)]
 
     def restore_content(self):
