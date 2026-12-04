@@ -104,36 +104,43 @@ export async function handleInstagramEvent(req, res) {
   for (const entry of body.entry || []) {
     for (const event of entry.messaging || []) {
       const message = event.message;
-      if (!message || message.is_echo) continue;
+      if (!message?.mid) continue;
 
       const senderId = event.sender?.id;
       const recipientId = event.recipient?.id;
       const myId = config.instagram.instagramAccountId;
       const myPageId = config.instagram.pageId;
 
-      if (!senderId || senderId === myId || senderId === myPageId) {
-        continue;
-      }
+      const outgoing = Boolean(message.is_echo || senderId === myId || senderId === myPageId);
+      const peerId = outgoing ? recipientId : senderId;
+      if (!peerId) continue;
 
       const text = message.text || '';
       if (!text && !message.attachments) continue;
 
-      const messageId = message.mid || `ig_${Date.now()}`;
+      const messageId = message.mid;
       const timestamp = Math.floor(event.timestamp / 1000) || Math.floor(Date.now() / 1000);
-      const chatId = `ig_${senderId}`;
+      const chatId = `ig_${peerId}`;
 
       // Save incoming message in store
       const changed = store.saveMessage({
         messageId,
         chatId,
         senderId,
-        direction: 'incoming',
+        direction: outgoing ? 'outgoing' : 'incoming',
         text,
         timestamp,
         replyToId: message.reply_to?.mid || null,
         aiGenerated: 0,
       });
       if (!changed) continue;
+      if (outgoing) {
+        if (store.getRecentChatMessages(chatId, 1)[0]?.message_id === messageId) {
+          clearTimeout(igQueues.get(peerId)?.timer);
+          igQueues.delete(peerId);
+        }
+        continue;
+      }
 
       // An unverified sender can never reach this point (HMAC is checked above),
       // and a configured contact policy further restricts who gets a reply.
@@ -146,6 +153,8 @@ export async function handleInstagramEvent(req, res) {
         console.log(`[instagram] Message from ${senderId}: Auto-reply is disabled.`);
         continue;
       }
+
+      if (!store.canReplyOffline(chatId, messageId)) continue;
 
       // Debounce and batch rapid messages
       if (igQueues.has(senderId)) {
@@ -168,32 +177,43 @@ export async function handleInstagramEvent(req, res) {
 
 async function handleOfflineInstagramReply({ senderId, chatId, lastMessage }) {
   try {
-    const isOnline = store.isOwnerOnline();
+    if (!store.canReplyOffline(chatId, lastMessage.message_id)) return;
     const history = store.getRecentChatMessages(chatId, 25);
     const contact = store.getContact(senderId);
     const activity = store.getLastKnownActivity();
 
-    console.log(`[instagram] Generating reply for ${senderId} (Owner is ${isOnline ? 'ONLINE' : 'OFFLINE'})...`);
 
     const result = await generateReply({
       incomingMessage: lastMessage,
       history,
       contact,
       activity,
-      isOnline,
+      isOnline: false,
       platform: 'instagram',
     });
 
+    if (result.needs_owner) {
+      store.saveAlert({
+        alertId: `ig-alert:${lastMessage.message_id}`,
+        chatId,
+        messageId: lastMessage.message_id,
+        reason: result.owner_alert_reason || 'Urgent Instagram DM received.',
+        score: alertScoreFor(result, lastMessage.text),
+      });
+    }
     if (!result.should_reply || !result.reply) {
       console.log(`[instagram] Policy determined no reply is needed for ${senderId}.`);
       return;
     }
 
-    // Send reply via Meta Graph API
+    if (!store.canReplyOffline(chatId, lastMessage.message_id)) return;
     const sendResult = await sendInstagramMessage(senderId, result.reply);
-    console.log(`[instagram] Sent auto-reply to ${senderId}: "${result.reply}"`);
 
-    const sentMid = sendResult?.message_id || `ig_ai_${Date.now()}`;
+    const sentMid = sendResult?.message_id;
+    if (!sentMid) {
+      console.warn('[instagram] Reply submission has no provider message ID.');
+      return;
+    }
     const now = Date.now() / 1000;
 
     store.saveMessage({
@@ -207,16 +227,6 @@ async function handleOfflineInstagramReply({ senderId, chatId, lastMessage }) {
       aiGenerated: 1,
     });
 
-    if (result.needs_owner) {
-      store.saveAlert({
-        alertId: `alert_ig_${Date.now()}`,
-        chatId,
-        messageId: lastMessage.message_id,
-        reason: result.owner_alert_reason || 'Urgent Instagram DM received.',
-        score: alertScoreFor(result, lastMessage.text),
-      });
-      console.log(`[instagram] Urgent alert queued for desktop sync: "${result.owner_alert_reason}"`);
-    }
   } catch (err) {
     console.error(`[instagram] Error handling reply for ${senderId}:`, err.message);
   }

@@ -167,6 +167,7 @@ export async function initWhatsApp() {
       }
 
       const messageId = msg.key.id;
+      if (!messageId) continue;
       const timestamp = Number(msg.messageTimestamp || Math.floor(Date.now() / 1000));
       const replyToId = msg.message.extendedTextMessage?.contextInfo?.stanzaId || null;
 
@@ -193,7 +194,7 @@ export async function initWhatsApp() {
 
       // If sent by owner, cancel any pending auto-reply
       if (fromMe) {
-        if (chatQueues.has(chatId)) {
+        if (chatQueues.has(chatId) && store.getRecentChatMessages(chatId, 1)[0]?.message_id === messageId) {
           clearTimeout(chatQueues.get(chatId).timer);
           chatQueues.delete(chatId);
         }
@@ -210,6 +211,8 @@ export async function initWhatsApp() {
         console.log(`[baileys] Message from ${chatId}: Auto-reply is disabled in config.`);
         continue;
       }
+
+      if (!store.canReplyOffline(chatId, messageId)) continue;
 
       // Debounce and batch fast successive messages
       if (chatQueues.has(chatId)) {
@@ -228,11 +231,7 @@ export async function initWhatsApp() {
 
 async function handleOfflineAutoReply({ chatId, senderId, lastMessage }) {
   try {
-    // Re-check owner presence
-    if (store.isOwnerOnline()) {
-      console.log(`[baileys] Owner came online before reply fired for ${chatId}. Cancelling reply.`);
-      return;
-    }
+    if (!store.canReplyOffline(chatId, lastMessage.message_id)) return;
 
     const history = store.getRecentChatMessages(chatId, 30);
     const contact = store.getContact(senderId);
@@ -247,6 +246,16 @@ async function handleOfflineAutoReply({ chatId, senderId, lastMessage }) {
       activity,
     });
 
+    // Flag alert if urgent or needs owner attention
+    if (result.needs_owner) {
+      store.saveAlert({
+        alertId: `wa-alert:${lastMessage.message_id}`,
+        chatId,
+        messageId: lastMessage.message_id,
+        reason: result.owner_alert_reason || 'Urgent contact message received while owner offline.',
+        score: alertScoreFor(result, lastMessage.text),
+      });
+    }
     if (!result.should_reply || !result.reply) {
       console.log(`[baileys] Policy determined no reply is needed for ${chatId}.`);
       return;
@@ -258,16 +267,21 @@ async function handleOfflineAutoReply({ chatId, senderId, lastMessage }) {
       await new Promise((r) => setTimeout(r, 1200));
     } catch {}
 
-    // Send reply
-    const outgoingMsg = await sock.sendMessage(chatId, {
-      text: result.reply,
-    });
-
+    let outgoingMsg;
     try {
-      await sock.sendPresenceUpdate('paused', chatId);
-    } catch {}
+      if (!store.canReplyOffline(chatId, lastMessage.message_id)) return;
+      outgoingMsg = await sock.sendMessage(chatId, { text: result.reply });
+    } finally {
+      try {
+        await sock.sendPresenceUpdate('paused', chatId);
+      } catch {}
+    }
 
-    const sentId = outgoingMsg?.key?.id || `ai_${Date.now()}`;
+    const sentId = outgoingMsg?.key?.id;
+    if (!sentId) {
+      console.warn('[baileys] Reply submission has no provider message ID.');
+      return;
+    }
     const now = Date.now() / 1000;
 
     store.saveMessage({
@@ -281,19 +295,7 @@ async function handleOfflineAutoReply({ chatId, senderId, lastMessage }) {
       aiGenerated: 1,
     });
 
-    console.log(`[baileys] Sent offline auto-reply to ${chatId}: "${result.reply}"`);
 
-    // Flag alert if urgent or needs owner attention
-    if (result.needs_owner) {
-      store.saveAlert({
-        alertId: `alert_${Date.now()}`,
-        chatId,
-        messageId: lastMessage.message_id,
-        reason: result.owner_alert_reason || 'Urgent contact message received while owner offline.',
-        score: alertScoreFor(result, lastMessage.text),
-      });
-      console.log(`[baileys] Urgent alert queued for desktop sync: "${result.owner_alert_reason}"`);
-    }
   } catch (err) {
     console.error(`[baileys] Error handling offline auto-reply for ${chatId}:`, err);
   }
