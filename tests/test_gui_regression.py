@@ -105,6 +105,7 @@ class TestGuiRegressionFailureReplay(unittest.TestCase):
         with patch("actions.computer_control._click", return_value="Clicked (100, 100)"), \
              patch("actions.computer_control.pyautogui.screenshot") as mock_ss, \
              patch("actions.computer_control._find_via_ocr", return_value=(450, 250)), \
+             patch("actions.computer_control._find_via_uia", return_value=None), \
              patch("time.sleep"):
 
             mock_ss.return_value.size = (1920, 1080)
