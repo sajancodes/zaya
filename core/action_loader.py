@@ -322,23 +322,26 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
             continue
         try:
             module_name = f"actions.{path.stem}"
-            # Always execute a fresh module bound to *this* file. Reusing a
-            # stale sys.modules entry can silently register an old handler
-            # (with old constants/state) even after the file changed.
-            spec = importlib.util.spec_from_file_location(module_name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError("could not build import spec")
             old_module = sys.modules.get(module_name)
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception:
-                if old_module is not None:
-                    sys.modules[module_name] = old_module
-                else:
-                    sys.modules.pop(module_name, None)
-                raise
+            old_path = getattr(old_module, "__file__", None)
+            if old_path is not None and Path(old_path).resolve() == path.resolve():
+                # Preserve shared module state for actions already imported by
+                # the app. Explicit action reloads still use load_action_file.
+                module = old_module
+            else:
+                spec = importlib.util.spec_from_file_location(module_name, path)
+                if spec is None or spec.loader is None:
+                    raise ImportError("could not build import spec")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except Exception:
+                    if old_module is not None:
+                        sys.modules[module_name] = old_module
+                    else:
+                        sys.modules.pop(module_name, None)
+                    raise
             _run_module_init(module, logger)
 
             module_tools = []
