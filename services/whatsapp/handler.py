@@ -226,7 +226,6 @@ class ReplyWorker:
                 }
                 eligible = list(messages)
                 relay = False
-                score = 15
                 held_ids = set()
                 generated = fast_reply
             else:
@@ -236,7 +235,7 @@ class ReplyWorker:
                 except Exception:
                     pass
 
-                eligible, relay, score = [], False, 0
+                eligible, relay = [], False
                 for incoming in messages:
                     try:
                         importance = self.classifier(incoming, history, contact_profile)
@@ -264,8 +263,7 @@ class ReplyWorker:
                     if (incoming.message_id in visible_ids and (self._is_auto_mode(state) or state.get('mode') == 'draft') and incoming.complete and incoming.source != 'hermes_hook'
                             and (state.get('mode') == 'draft' or may_reply(incoming, 'auto', importance))):
                         eligible.append(incoming)
-                        relay = relay or notify or bool(importance.get('needs_owner')) or incoming_score >= 70
-                        score = max(score, incoming_score)
+                        relay = relay or notify or incoming_score >= 85
                 if not eligible:
                     return True
                 message = eligible[-1]
@@ -291,10 +289,10 @@ class ReplyWorker:
             needs_owner = generated.get('needs_owner') is True or (generated.get('needs_owner') is not False and not reply)
             if needs_owner:
                 alert_reason = str(generated.get('owner_alert_reason') or 'Reply requires owner judgment or unavailable facts.')
-                self.store.alert(message, max(score, 70), 'important', alert_reason, notify_owner=True)
-                bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=max(score, 70),
+                self.store.alert(message, 70, 'important', alert_reason)
+                bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=70,
                             title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
-                            category='important', reason=alert_reason, needs_owner=True, notify_owner=True)
+                            category='important', reason=alert_reason, needs_owner=True, notify_owner=False)
             # Silence is a deliberate conversational outcome, not a failure.
             if generated.get('should_reply') is False or not reply:
                 return True
