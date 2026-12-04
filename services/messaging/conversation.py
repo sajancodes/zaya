@@ -89,9 +89,23 @@ def should_introduce_assistant(history: list[dict[str, Any]], lookback: int = 8)
     return True
 
 
+_NEGATED_URGENCY_RE = re.compile(
+    r"\b(not urgent|no emergency|nothing urgent|don't worry|dont worry|no rush|just kidding|jk|false alarm|was an emergency yesterday|was urgent last)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_urgency_fast(text: str, contact_profile: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Deterministic urgency & pass-along check separated from reply generation."""
+    """Deterministic urgency & pass-along check separated from reply generation, with negation/historical guards."""
     clean = (text or "").strip()
+    if _NEGATED_URGENCY_RE.search(clean):
+        return {
+            "score": 15,
+            "category": "normal",
+            "reason": "Negated or historical urgency mention.",
+            "notify_owner": False,
+            "needs_owner": False,
+        }
     if _URGENT_PATTERNS.search(clean):
         return {
             "score": 90,

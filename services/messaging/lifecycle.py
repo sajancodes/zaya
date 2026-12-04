@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -33,13 +33,30 @@ TERMINAL_STATES = {
     MessageState.CANCELLED.value,
 }
 
-ACTIVE_INFLIGHT_STATES = {
-    MessageState.RECEIVED.value,
-    MessageState.PENDING.value,
-    MessageState.GENERATING.value,
-    MessageState.DRAFT.value,
-    MessageState.AUTHORIZED.value,
-    MessageState.SENDING.value,
+_VALID_TRANSITIONS: dict[str, set[str]] = {
+    MessageState.RECEIVED.value: {MessageState.PENDING.value, MessageState.INTENTIONALLY_SILENT.value, MessageState.CANCELLED.value},
+    MessageState.PENDING.value: {MessageState.GENERATING.value, MessageState.INTENTIONALLY_SILENT.value, MessageState.CANCELLED.value},
+    MessageState.GENERATING.value: {
+        MessageState.DRAFT.value,
+        MessageState.AUTHORIZED.value,
+        MessageState.INTENTIONALLY_SILENT.value,
+        MessageState.CANCELLED.value,
+        MessageState.PENDING.value,
+    },
+    MessageState.DRAFT.value: {MessageState.AUTHORIZED.value, MessageState.CANCELLED.value},
+    MessageState.AUTHORIZED.value: {MessageState.SENDING.value, MessageState.CANCELLED.value},
+    MessageState.SENDING.value: {
+        MessageState.SUBMITTED.value,
+        MessageState.DELIVERED.value,
+        MessageState.DELIVERY_UNKNOWN.value,
+        MessageState.FAILED.value,
+    },
+    MessageState.SUBMITTED.value: {MessageState.DELIVERED.value},
+    MessageState.DELIVERY_UNKNOWN.value: {MessageState.SUBMITTED.value, MessageState.DELIVERED.value, MessageState.FAILED.value},
+    MessageState.FAILED.value: {MessageState.SENDING.value, MessageState.CANCELLED.value},
+    MessageState.DELIVERED.value: set(),
+    MessageState.INTENTIONALLY_SILENT.value: set(),
+    MessageState.CANCELLED.value: set(),
 }
 
 
@@ -83,17 +100,18 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitPolicy] = {
 class MessagingCoordinator:
     """Authoritative SQLite-backed lifecycle coordinator for social messaging.
 
-    Provides idempotent ingestion, per-conversation revision tracking, atomic
-    desktop/cloud reply leases, pre-dispatch mode/revision checks, bounded
-    retries with exponential backoff, and delivery reconciliation.
+    Uses transactional BEGIN IMMEDIATE lease fencing, strict state transitions,
+    fail-closed unknown-conversation defaults ('manual'), and delivery reconciliation.
     """
 
-    def __init__(self, db_path: Path | str = ":memory:") -> None:
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        if db_path is None:
+            db_path = Path(__file__).resolve().parents[2] / "memory" / "messaging_lifecycle.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -109,7 +127,7 @@ class MessagingCoordinator:
                     account_id TEXT NOT NULL,
                     conversation_id TEXT NOT NULL,
                     revision INTEGER NOT NULL DEFAULT 0,
-                    mode TEXT NOT NULL DEFAULT 'auto',
+                    mode TEXT NOT NULL DEFAULT 'manual',
                     last_owner_takeover_at REAL NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (platform, account_id, conversation_id)
@@ -148,6 +166,7 @@ class MessagingCoordinator:
                     account_id TEXT NOT NULL,
                     conversation_id TEXT NOT NULL,
                     owner_id TEXT NOT NULL,
+                    fence_token INTEGER NOT NULL DEFAULT 1,
                     expires_at REAL NOT NULL,
                     acquired_at REAL NOT NULL,
                     PRIMARY KEY (platform, account_id, conversation_id)
@@ -177,11 +196,28 @@ class MessagingCoordinator:
                 );
                 """
             )
-            self._conn.commit()
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(msg_leases)").fetchall()}
+            if "fence_token" not in cols:
+                self._conn.execute("ALTER TABLE msg_leases ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 1")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _begin(self) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+
+    def _commit(self) -> None:
+        self._conn.execute("COMMIT")
+
+    def _rollback(self) -> None:
+        try:
+            self._conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    def _can_transition(self, current: str, target: str) -> bool:
+        return target in _VALID_TRANSITIONS.get(current, set())
 
     def _ensure_conversation(self, platform: str, account_id: str, conversation_id: str, now: float) -> int:
         row = self._conn.execute(
@@ -190,10 +226,11 @@ class MessagingCoordinator:
         ).fetchone()
         if row is not None:
             return int(row["revision"])
+        # Fail-closed: unknown conversations default to 'manual' until explicitly delegated
         self._conn.execute(
             """
             INSERT INTO msg_conversations (platform, account_id, conversation_id, revision, mode, last_owner_takeover_at, updated_at)
-            VALUES (?, ?, ?, 0, 'auto', 0, ?)
+            VALUES (?, ?, ?, 0, 'manual', 0, ?)
             """,
             (platform, account_id, conversation_id, now),
         )
@@ -210,16 +247,21 @@ class MessagingCoordinator:
     def set_mode(self, platform: str, account_id: str, conversation_id: str, mode: str) -> int:
         now = time.time()
         with self._lock:
-            rev = self._ensure_conversation(platform, account_id, conversation_id, now) + 1
-            self._conn.execute(
-                """
-                UPDATE msg_conversations SET mode=?, revision=?, updated_at=?
-                WHERE platform=? AND account_id=? AND conversation_id=?
-                """,
-                (mode, rev, now, platform, account_id, conversation_id),
-            )
-            self._conn.commit()
-            return rev
+            self._begin()
+            try:
+                rev = self._ensure_conversation(platform, account_id, conversation_id, now) + 1
+                self._conn.execute(
+                    """
+                    UPDATE msg_conversations SET mode=?, revision=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND conversation_id=?
+                    """,
+                    (mode, rev, now, platform, account_id, conversation_id),
+                )
+                self._commit()
+                return rev
+            except Exception:
+                self._rollback()
+                raise
 
     def get_mode(self, platform: str, account_id: str, conversation_id: str) -> str:
         with self._lock:
@@ -227,7 +269,7 @@ class MessagingCoordinator:
                 "SELECT mode FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
                 (platform, account_id, conversation_id),
             ).fetchone()
-            return str(row["mode"]) if row else "auto"
+            return str(row["mode"]) if row else "manual"
 
     def ingest_message(
         self,
@@ -238,57 +280,63 @@ class MessagingCoordinator:
         historical: bool = False,
         metadata: Optional[dict[str, Any]] = None,
     ) -> tuple[bool, int]:
-        """Idempotently ingest a message. Returns (accepted_new, current_revision).
-
-        Duplicate webhooks and historical events are suppressed cleanly.
-        """
+        """Idempotently ingest a message. Duplicate webhooks and historical events are suppressed."""
         now = time.time()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
-                (identity.platform, identity.account_id, identity.message_id),
-            ).fetchone()
-            if existing is not None:
-                rev = self.get_revision(identity.platform, identity.account_id, identity.conversation_id)
-                return False, rev
+            self._begin()
+            try:
+                existing = self._conn.execute(
+                    "SELECT state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (identity.platform, identity.account_id, identity.message_id),
+                ).fetchone()
+                if existing is not None:
+                    row = self._conn.execute(
+                        "SELECT revision FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
+                        (identity.platform, identity.account_id, identity.conversation_id),
+                    ).fetchone()
+                    self._commit()
+                    return False, (int(row["revision"]) if row else 0)
 
-            rev = self._ensure_conversation(identity.platform, identity.account_id, identity.conversation_id, now) + 1
-            self._conn.execute(
-                """
-                UPDATE msg_conversations SET revision=?, updated_at=?
-                WHERE platform=? AND account_id=? AND conversation_id=?
-                """,
-                (rev, now, identity.platform, identity.account_id, identity.conversation_id),
-            )
-            initial_state = (
-                MessageState.INTENTIONALLY_SILENT.value
-                if (historical or direction == "outgoing")
-                else MessageState.PENDING.value
-            )
-            self._conn.execute(
-                """
-                INSERT INTO msg_lifecycle (
-                    platform, account_id, message_id, conversation_id, contact_id,
-                    direction, text, state, revision_at_ingest, metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    identity.platform,
-                    identity.account_id,
-                    identity.message_id,
-                    identity.conversation_id,
-                    identity.contact_id,
-                    direction,
-                    text,
-                    initial_state,
-                    rev,
-                    json.dumps(metadata or {}),
-                    now,
-                    now,
-                ),
-            )
-            self._conn.commit()
-            return True, rev
+                rev = self._ensure_conversation(identity.platform, identity.account_id, identity.conversation_id, now) + 1
+                self._conn.execute(
+                    """
+                    UPDATE msg_conversations SET revision=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND conversation_id=?
+                    """,
+                    (rev, now, identity.platform, identity.account_id, identity.conversation_id),
+                )
+                initial_state = (
+                    MessageState.INTENTIONALLY_SILENT.value
+                    if (historical or direction == "outgoing")
+                    else MessageState.PENDING.value
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO msg_lifecycle (
+                        platform, account_id, message_id, conversation_id, contact_id,
+                        direction, text, state, revision_at_ingest, metadata_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        identity.platform,
+                        identity.account_id,
+                        identity.message_id,
+                        identity.conversation_id,
+                        identity.contact_id,
+                        direction,
+                        text,
+                        initial_state,
+                        rev,
+                        json.dumps(metadata or {}),
+                        now,
+                        now,
+                    ),
+                )
+                self._commit()
+                return True, rev
+            except Exception:
+                self._rollback()
+                raise
 
     def get_message(self, platform: str, account_id: str, message_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -305,54 +353,118 @@ class MessagingCoordinator:
         conversation_id: str,
         owner_id: str,
         ttl_seconds: float = 30.0,
-    ) -> bool:
-        """Atomically acquire or renew a reply ownership lease for a conversation."""
+    ) -> Optional[int]:
+        """Atomically acquire or renew a fenced lease across processes. Returns fence_token or None."""
         now = time.time()
         expires = now + max(1.0, ttl_seconds)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT owner_id, expires_at FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=?",
-                (platform, account_id, conversation_id),
-            ).fetchone()
-            if row is not None and row["owner_id"] != owner_id and float(row["expires_at"]) > now:
-                return False
-            self._conn.execute(
-                """
-                INSERT INTO msg_leases (platform, account_id, conversation_id, owner_id, expires_at, acquired_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(platform, account_id, conversation_id)
-                DO UPDATE SET owner_id=excluded.owner_id, expires_at=excluded.expires_at, acquired_at=excluded.acquired_at
-                """,
-                (platform, account_id, conversation_id, owner_id, expires, now),
-            )
-            self._conn.commit()
-            return True
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT owner_id, fence_token, expires_at FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=?",
+                    (platform, account_id, conversation_id),
+                ).fetchone()
+                if row is not None and row["owner_id"] != owner_id and float(row["expires_at"]) > now:
+                    self._commit()
+                    return None
+                new_token = (int(row["fence_token"]) + 1) if row is not None else 1
+                self._conn.execute(
+                    """
+                    INSERT INTO msg_leases (platform, account_id, conversation_id, owner_id, fence_token, expires_at, acquired_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(platform, account_id, conversation_id)
+                    DO UPDATE SET owner_id=excluded.owner_id, fence_token=excluded.fence_token,
+                                  expires_at=excluded.expires_at, acquired_at=excluded.acquired_at
+                    """,
+                    (platform, account_id, conversation_id, owner_id, new_token, expires, now),
+                )
+                self._commit()
+                return new_token
+            except Exception:
+                self._rollback()
+                raise
 
-    def release_lease(self, platform: str, account_id: str, conversation_id: str, owner_id: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "DELETE FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=?",
-                (platform, account_id, conversation_id, owner_id),
-            )
-            self._conn.commit()
-
-    def begin_generation(self, platform: str, account_id: str, message_id: str, expected_revision: int) -> bool:
+    def verify_lease(
+        self,
+        platform: str,
+        account_id: str,
+        conversation_id: str,
+        owner_id: str,
+        fence_token: int,
+    ) -> bool:
         now = time.time()
         with self._lock:
             row = self._conn.execute(
-                "SELECT conversation_id, state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
-                (platform, account_id, message_id),
+                "SELECT owner_id, fence_token, expires_at FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=?",
+                (platform, account_id, conversation_id),
             ).fetchone()
-            if not row or row["state"] not in {MessageState.RECEIVED.value, MessageState.PENDING.value}:
-                return False
-            if self.get_revision(platform, account_id, row["conversation_id"]) != expected_revision:
-                return False
-            self._conn.execute(
-                "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                (MessageState.GENERATING.value, now, platform, account_id, message_id),
+            return bool(
+                row is not None
+                and row["owner_id"] == owner_id
+                and int(row["fence_token"]) == fence_token
+                and float(row["expires_at"]) > now
             )
-            self._conn.commit()
-            return True
+
+    def release_lease(self, platform: str, account_id: str, conversation_id: str, owner_id: str, fence_token: Optional[int] = None) -> None:
+        with self._lock:
+            self._begin()
+            try:
+                if fence_token is not None:
+                    self._conn.execute(
+                        "UPDATE msg_leases SET expires_at=0, owner_id='' WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=? AND fence_token=?",
+                        (platform, account_id, conversation_id, owner_id, fence_token),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE msg_leases SET expires_at=0, owner_id='' WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=?",
+                        (platform, account_id, conversation_id, owner_id),
+                    )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+    def begin_generation(
+        self,
+        platform: str,
+        account_id: str,
+        message_id: str,
+        expected_revision: int,
+        *,
+        lease_owner: Optional[str] = None,
+        fence_token: Optional[int] = None,
+    ) -> bool:
+        now = time.time()
+        with self._lock:
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT conversation_id, state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (platform, account_id, message_id),
+                ).fetchone()
+                if not row or not self._can_transition(row["state"], MessageState.GENERATING.value):
+                    self._commit()
+                    return False
+                if lease_owner is not None and fence_token is not None:
+                    if not self.verify_lease(platform, account_id, row["conversation_id"], lease_owner, fence_token):
+                        self._commit()
+                        return False
+                conv_row = self._conn.execute(
+                    "SELECT revision FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
+                    (platform, account_id, row["conversation_id"]),
+                ).fetchone()
+                if not conv_row or int(conv_row["revision"]) != expected_revision:
+                    self._commit()
+                    return False
+                self._conn.execute(
+                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=? AND state=?",
+                    (MessageState.GENERATING.value, now, platform, account_id, message_id, row["state"]),
+                )
+                self._commit()
+                return True
+            except Exception:
+                self._rollback()
+                raise
 
     def record_decision(
         self,
@@ -367,36 +479,55 @@ class MessagingCoordinator:
     ) -> MessageState:
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT conversation_id, state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
-                (platform, account_id, message_id),
-            ).fetchone()
-            if not row:
-                return MessageState.CANCELLED
-            if self.get_revision(platform, account_id, row["conversation_id"]) != expected_revision:
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT conversation_id, state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (platform, account_id, message_id),
+                ).fetchone()
+                if not row:
+                    self._commit()
+                    return MessageState.CANCELLED
+                if row["state"] in TERMINAL_STATES:
+                    self._commit()
+                    return MessageState(row["state"])
+
+                conv_row = self._conn.execute(
+                    "SELECT revision FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
+                    (platform, account_id, row["conversation_id"]),
+                ).fetchone()
+                if not conv_row or int(conv_row["revision"]) != expected_revision:
+                    if self._can_transition(row["state"], MessageState.CANCELLED.value):
+                        self._conn.execute(
+                            "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
+                            (MessageState.CANCELLED.value, now, platform, account_id, message_id),
+                        )
+                    self._commit()
+                    return MessageState.CANCELLED
+
+                if not should_reply or not reply_text.strip():
+                    new_state = MessageState.INTENTIONALLY_SILENT
+                elif draft_only:
+                    new_state = MessageState.DRAFT
+                else:
+                    new_state = MessageState.AUTHORIZED
+
+                if not self._can_transition(row["state"], new_state.value):
+                    self._commit()
+                    return MessageState(row["state"])
+
                 self._conn.execute(
-                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                    (MessageState.CANCELLED.value, now, platform, account_id, message_id),
+                    """
+                    UPDATE msg_lifecycle SET state=?, draft_text=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND message_id=?
+                    """,
+                    (new_state.value, reply_text if reply_text else None, now, platform, account_id, message_id),
                 )
-                self._conn.commit()
-                return MessageState.CANCELLED
-
-            if not should_reply or not reply_text.strip():
-                new_state = MessageState.INTENTIONALLY_SILENT
-            elif draft_only:
-                new_state = MessageState.DRAFT
-            else:
-                new_state = MessageState.AUTHORIZED
-
-            self._conn.execute(
-                """
-                UPDATE msg_lifecycle SET state=?, draft_text=?, updated_at=?
-                WHERE platform=? AND account_id=? AND message_id=?
-                """,
-                (new_state.value, reply_text if reply_text else None, now, platform, account_id, message_id),
-            )
-            self._conn.commit()
-            return new_state
+                self._commit()
+                return new_state
+            except Exception:
+                self._rollback()
+                raise
 
     def begin_send(
         self,
@@ -405,53 +536,66 @@ class MessagingCoordinator:
         message_id: str,
         *,
         expected_revision: int,
+        lease_owner: Optional[str] = None,
+        fence_token: Optional[int] = None,
         mode_check_fn: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Verify mode, revision, and rate limit immediately before dispatch, then persist SENDING."""
+        """Verify lease, mode, revision, and rate limit immediately before dispatch, then persist SENDING."""
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT conversation_id, state FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
-                (platform, account_id, message_id),
-            ).fetchone()
-            if not row:
-                return False
-            if row["state"] not in {MessageState.AUTHORIZED.value, MessageState.FAILED.value}:
-                return False
-            if self.get_revision(platform, account_id, row["conversation_id"]) != expected_revision:
-                self._conn.execute(
-                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                    (MessageState.CANCELLED.value, now, platform, account_id, message_id),
-                )
-                self._conn.commit()
-                return False
-            if self.get_mode(platform, account_id, row["conversation_id"]) != "auto":
-                self._conn.execute(
-                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                    (MessageState.CANCELLED.value, now, platform, account_id, message_id),
-                )
-                self._conn.commit()
-                return False
-            if mode_check_fn is not None and not mode_check_fn():
-                self._conn.execute(
-                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                    (MessageState.CANCELLED.value, now, platform, account_id, message_id),
-                )
-                self._conn.commit()
-                return False
-            if not self.check_rate_limit(platform, account_id, row["conversation_id"]):
-                return False
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT conversation_id, state, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (platform, account_id, message_id),
+                ).fetchone()
+                if not row or not self._can_transition(row["state"], MessageState.SENDING.value):
+                    self._commit()
+                    return False
+                if row["state"] == MessageState.FAILED.value and int(row["retry_count"]) > int(row["max_retries"]):
+                    self._commit()
+                    return False
+                if lease_owner is not None and fence_token is not None:
+                    if not self.verify_lease(platform, account_id, row["conversation_id"], lease_owner, fence_token):
+                        self._commit()
+                        return False
 
-            self._conn.execute(
-                "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                (MessageState.SENDING.value, now, platform, account_id, message_id),
-            )
-            self._conn.execute(
-                "INSERT INTO msg_send_log (platform, account_id, conversation_id, sent_at) VALUES (?, ?, ?, ?)",
-                (platform, account_id, row["conversation_id"], now),
-            )
-            self._conn.commit()
-            return True
+                conv = self._conn.execute(
+                    "SELECT revision, mode FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
+                    (platform, account_id, row["conversation_id"]),
+                ).fetchone()
+                if not conv or int(conv["revision"]) != expected_revision or conv["mode"] != "auto":
+                    if self._can_transition(row["state"], MessageState.CANCELLED.value):
+                        self._conn.execute(
+                            "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
+                            (MessageState.CANCELLED.value, now, platform, account_id, message_id),
+                        )
+                    self._commit()
+                    return False
+                if mode_check_fn is not None and not mode_check_fn():
+                    self._conn.execute(
+                        "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
+                        (MessageState.CANCELLED.value, now, platform, account_id, message_id),
+                    )
+                    self._commit()
+                    return False
+                if not self.check_rate_limit(platform, account_id, row["conversation_id"]):
+                    self._commit()
+                    return False
+
+                self._conn.execute(
+                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
+                    (MessageState.SENDING.value, now, platform, account_id, message_id),
+                )
+                self._conn.execute(
+                    "INSERT INTO msg_send_log (platform, account_id, conversation_id, sent_at) VALUES (?, ?, ?, ?)",
+                    (platform, account_id, row["conversation_id"], now),
+                )
+                self._commit()
+                return True
+            except Exception:
+                self._rollback()
+                raise
 
     def complete_send(
         self,
@@ -466,47 +610,56 @@ class MessagingCoordinator:
         """Record actual dispatch outcome. Never marks SUBMITTED/DELIVERED without provider_message_id."""
         now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
-                (platform, account_id, message_id),
-            ).fetchone()
-            if not row:
-                return MessageState.FAILED
+            self._begin()
+            try:
+                row = self._conn.execute(
+                    "SELECT state, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (platform, account_id, message_id),
+                ).fetchone()
+                if not row:
+                    self._commit()
+                    return MessageState.FAILED
+                if row["state"] in TERMINAL_STATES:
+                    self._commit()
+                    return MessageState(row["state"])
 
-            if outcome == "delivered" and provider_message_id:
-                new_state = MessageState.DELIVERED
-                next_retry = None
-            elif outcome == "submitted" and provider_message_id:
-                new_state = MessageState.SUBMITTED
-                next_retry = None
-            elif outcome in {"unknown", "timeout", "partial"} or (outcome in {"submitted", "delivered"} and not provider_message_id):
-                new_state = MessageState.DELIVERY_UNKNOWN
-                next_retry = None
-            else:
-                retries = int(row["retry_count"]) + 1
-                max_retries = int(row["max_retries"])
-                new_state = MessageState.FAILED
-                backoff = min(60.0, 2.0 ** retries)
-                next_retry = (now + backoff) if retries <= max_retries else None
+                if outcome == "delivered" and provider_message_id:
+                    new_state = MessageState.DELIVERED
+                    next_retry = None
+                elif outcome == "submitted" and provider_message_id:
+                    new_state = MessageState.SUBMITTED
+                    next_retry = None
+                elif outcome in {"unknown", "timeout", "partial"} or (outcome in {"submitted", "delivered"} and not provider_message_id):
+                    new_state = MessageState.DELIVERY_UNKNOWN
+                    next_retry = None
+                else:
+                    retries = int(row["retry_count"]) + 1
+                    max_retries = int(row["max_retries"])
+                    new_state = MessageState.FAILED
+                    backoff = min(60.0, 2.0 ** retries)
+                    next_retry = (now + backoff) if retries <= max_retries else None
+                    self._conn.execute(
+                        """
+                        UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, last_error=?, updated_at=?
+                        WHERE platform=? AND account_id=? AND message_id=?
+                        """,
+                        (new_state.value, retries, next_retry, error or "send_failed", now, platform, account_id, message_id),
+                    )
+                    self._commit()
+                    return new_state
+
                 self._conn.execute(
                     """
-                    UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, last_error=?, updated_at=?
+                    UPDATE msg_lifecycle SET state=?, provider_message_id=?, next_retry_at=?, last_error=?, updated_at=?
                     WHERE platform=? AND account_id=? AND message_id=?
                     """,
-                    (new_state.value, retries, next_retry, error or "send_failed", now, platform, account_id, message_id),
+                    (new_state.value, provider_message_id, next_retry, error, now, platform, account_id, message_id),
                 )
-                self._conn.commit()
+                self._commit()
                 return new_state
-
-            self._conn.execute(
-                """
-                UPDATE msg_lifecycle SET state=?, provider_message_id=?, next_retry_at=?, last_error=?, updated_at=?
-                WHERE platform=? AND account_id=? AND message_id=?
-                """,
-                (new_state.value, provider_message_id, next_retry, error, now, platform, account_id, message_id),
-            )
-            self._conn.commit()
-            return new_state
+            except Exception:
+                self._rollback()
+                raise
 
     def reconcile_delivery(
         self,
@@ -515,7 +668,7 @@ class MessagingCoordinator:
         message_id: str,
         check_fn: Callable[[], Optional[str]],
     ) -> MessageState:
-        """Reconcile a DELIVERY_UNKNOWN message with the provider before retrying."""
+        """Reconcile a DELIVERY_UNKNOWN message atomically so competing workers cannot overwrite newer states."""
         now = time.time()
         with self._lock:
             row = self._conn.execute(
@@ -527,96 +680,122 @@ class MessagingCoordinator:
 
         provider_id = check_fn()
         with self._lock:
-            if provider_id:
+            self._begin()
+            try:
+                cur_row = self._conn.execute(
+                    "SELECT state, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    (platform, account_id, message_id),
+                ).fetchone()
+                if not cur_row or cur_row["state"] != MessageState.DELIVERY_UNKNOWN.value:
+                    self._commit()
+                    return MessageState(cur_row["state"]) if cur_row else MessageState.FAILED
+                if provider_id:
+                    self._conn.execute(
+                        "UPDATE msg_lifecycle SET state=?, provider_message_id=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=? AND state=?",
+                        (MessageState.SUBMITTED.value, provider_id, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
+                    )
+                    self._commit()
+                    return MessageState.SUBMITTED
+                retries = int(cur_row["retry_count"]) + 1
+                backoff = min(60.0, 2.0 ** retries)
+                next_retry = (now + backoff) if retries <= int(cur_row["max_retries"]) else None
                 self._conn.execute(
-                    "UPDATE msg_lifecycle SET state=?, provider_message_id=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
-                    (MessageState.SUBMITTED.value, provider_id, now, platform, account_id, message_id),
+                    """
+                    UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND message_id=? AND state=?
+                    """,
+                    (MessageState.FAILED.value, retries, next_retry, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
                 )
-                self._conn.commit()
-                return MessageState.SUBMITTED
-            # Confirmed not delivered: mark FAILED for bounded retry if budget remains
-            retries = int(row["retry_count"]) + 1
-            backoff = min(60.0, 2.0 ** retries)
-            next_retry = (now + backoff) if retries <= int(row["max_retries"]) else None
-            self._conn.execute(
-                """
-                UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, updated_at=?
-                WHERE platform=? AND account_id=? AND message_id=?
-                """,
-                (MessageState.FAILED.value, retries, next_retry, now, platform, account_id, message_id),
-            )
-            self._conn.commit()
-            return MessageState.FAILED
+                self._commit()
+                return MessageState.FAILED
+            except Exception:
+                self._rollback()
+                raise
 
     def confirm_delivery_receipt(self, platform: str, account_id: str, provider_message_id: str) -> bool:
         now = time.time()
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE msg_lifecycle SET state=?, updated_at=?
-                WHERE platform=? AND account_id=? AND provider_message_id=? AND state=?
-                """,
-                (
-                    MessageState.DELIVERED.value,
-                    now,
-                    platform,
-                    account_id,
-                    provider_message_id,
-                    MessageState.SUBMITTED.value,
-                ),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            self._begin()
+            try:
+                cur = self._conn.execute(
+                    """
+                    UPDATE msg_lifecycle SET state=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND provider_message_id=? AND state=?
+                    """,
+                    (
+                        MessageState.DELIVERED.value,
+                        now,
+                        platform,
+                        account_id,
+                        provider_message_id,
+                        MessageState.SUBMITTED.value,
+                    ),
+                )
+                self._commit()
+                return cur.rowcount > 0
+            except Exception:
+                self._rollback()
+                raise
 
     def mark_owner_takeover(self, platform: str, account_id: str, conversation_id: str) -> int:
         """Record manual owner takeover, bump revision, and cancel stale in-flight replies."""
         now = time.time()
         with self._lock:
-            rev = self._ensure_conversation(platform, account_id, conversation_id, now) + 1
-            self._conn.execute(
-                """
-                UPDATE msg_conversations SET revision=?, last_owner_takeover_at=?, updated_at=?
-                WHERE platform=? AND account_id=? AND conversation_id=?
-                """,
-                (rev, now, now, platform, account_id, conversation_id),
-            )
-            self._conn.execute(
-                """
-                UPDATE msg_lifecycle SET state=?, updated_at=?
-                WHERE platform=? AND account_id=? AND conversation_id=?
-                  AND state IN (?, ?, ?)
-                """,
-                (
-                    MessageState.CANCELLED.value,
-                    now,
-                    platform,
-                    account_id,
-                    conversation_id,
-                    MessageState.GENERATING.value,
-                    MessageState.DRAFT.value,
-                    MessageState.AUTHORIZED.value,
-                ),
-            )
-            self._conn.commit()
-            return rev
+            self._begin()
+            try:
+                rev = self._ensure_conversation(platform, account_id, conversation_id, now) + 1
+                self._conn.execute(
+                    """
+                    UPDATE msg_conversations SET revision=?, last_owner_takeover_at=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND conversation_id=?
+                    """,
+                    (rev, now, now, platform, account_id, conversation_id),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE msg_lifecycle SET state=?, updated_at=?
+                    WHERE platform=? AND account_id=? AND conversation_id=?
+                      AND state IN (?, ?, ?)
+                    """,
+                    (
+                        MessageState.CANCELLED.value,
+                        now,
+                        platform,
+                        account_id,
+                        conversation_id,
+                        MessageState.GENERATING.value,
+                        MessageState.DRAFT.value,
+                        MessageState.AUTHORIZED.value,
+                    ),
+                )
+                self._commit()
+                return rev
+            except Exception:
+                self._rollback()
+                raise
 
     def recover_on_restart(self) -> dict[str, int]:
         """Reconcile interrupted states after a process restart."""
         now = time.time()
         with self._lock:
-            gen_cur = self._conn.execute(
-                "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE state=?",
-                (MessageState.PENDING.value, now, MessageState.GENERATING.value),
-            )
-            send_cur = self._conn.execute(
-                "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE state=?",
-                (MessageState.DELIVERY_UNKNOWN.value, now, MessageState.SENDING.value),
-            )
-            self._conn.commit()
-            return {
-                "requeued_generating": gen_cur.rowcount,
-                "uncertain_sending": send_cur.rowcount,
-            }
+            self._begin()
+            try:
+                gen_cur = self._conn.execute(
+                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE state=?",
+                    (MessageState.PENDING.value, now, MessageState.GENERATING.value),
+                )
+                send_cur = self._conn.execute(
+                    "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE state=?",
+                    (MessageState.DELIVERY_UNKNOWN.value, now, MessageState.SENDING.value),
+                )
+                self._commit()
+                return {
+                    "requeued_generating": gen_cur.rowcount,
+                    "uncertain_sending": send_cur.rowcount,
+                }
+            except Exception:
+                self._rollback()
+                raise
 
     def check_rate_limit(self, platform: str, account_id: str, conversation_id: str) -> bool:
         policy = DEFAULT_RATE_LIMITS.get(platform, RateLimitPolicy())
@@ -649,33 +828,39 @@ class MessagingCoordinator:
         """Persist a deduplicated urgency/pass-along alert independently of reply generation."""
         now = time.time()
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT alert_id FROM msg_alerts WHERE alert_id=?",
-                (alert_id,),
-            ).fetchone()
-            if existing is not None:
-                return False
-            self._conn.execute(
-                """
-                INSERT INTO msg_alerts (
-                    alert_id, platform, account_id, conversation_id, message_id,
-                    score, category, reason, notify_owner, accepted_locally, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                """,
-                (
-                    alert_id,
-                    identity.platform,
-                    identity.account_id,
-                    identity.conversation_id,
-                    identity.message_id,
-                    int(score),
-                    category,
-                    reason[:300],
-                    1 if notify_owner else 0,
-                    now,
-                ),
-            )
-            self._conn.commit()
+            self._begin()
+            try:
+                existing = self._conn.execute(
+                    "SELECT alert_id FROM msg_alerts WHERE alert_id=?",
+                    (alert_id,),
+                ).fetchone()
+                if existing is not None:
+                    self._commit()
+                    return False
+                self._conn.execute(
+                    """
+                    INSERT INTO msg_alerts (
+                        alert_id, platform, account_id, conversation_id, message_id,
+                        score, category, reason, notify_owner, accepted_locally, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (
+                        alert_id,
+                        identity.platform,
+                        identity.account_id,
+                        identity.conversation_id,
+                        identity.message_id,
+                        int(score),
+                        category,
+                        reason[:300],
+                        1 if notify_owner else 0,
+                        now,
+                    ),
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
             bus.publish(
                 "messaging.alert.created",
                 alert_id=alert_id,
@@ -693,9 +878,14 @@ class MessagingCoordinator:
     def mark_alert_delivered(self, alert_id: str) -> bool:
         now = time.time()
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE msg_alerts SET delivered_at=? WHERE alert_id=? AND accepted_locally=1",
-                (now, alert_id),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            self._begin()
+            try:
+                cur = self._conn.execute(
+                    "UPDATE msg_alerts SET delivered_at=? WHERE alert_id=? AND accepted_locally=1",
+                    (now, alert_id),
+                )
+                self._commit()
+                return cur.rowcount > 0
+            except Exception:
+                self._rollback()
+                raise
