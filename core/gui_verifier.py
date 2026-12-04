@@ -672,7 +672,7 @@ def act_and_verify(
         from actions.computer_control import _find_via_ocr, _find_via_uia
         w, h = cur_img.size
         ocr_hit = _find_via_ocr(target_text, cur_img, w, h)
-        uia_hit = _find_via_uia(target_text)
+        uia_hit = _find_via_uia(target_text) if ocr_hit is None else None
         found = (ocr_hit is not None) or (uia_hit is not None)
 
         if is_negative:
