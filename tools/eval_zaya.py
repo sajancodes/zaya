@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 from core.conversational_gate import ConversationalGate, GateState, SpeechSignals
 from core.echo import EchoGuard
 from core.execution_policy import TRUST_EXTERNAL_MESSAGE, TRUST_LOCAL_OWNER
-from core.executive_brain import ExecutiveBrain, ExecutiveRequest
+from core.executive_brain import AuthenticatedPrincipal, ExecutiveBrain, ExecutiveRequest
 from memory.unified_memory import UnifiedMemoryService
 from services.messaging import MessageState, MessagingCoordinator, PlatformIdentity
 
@@ -156,11 +156,13 @@ def run_messaging_and_security_eval(tmp_dir: Path) -> tuple[dict, bool]:
     coord2.close()
 
     brain = ExecutiveBrain(db_path=exec_db, reflex_fn=lambda t: "ok" if t == "ping" else None)
-    denied_ext = brain.handle(ExecutiveRequest("sec_1", "ping", principal_id="c1", trust_level=TRUST_EXTERNAL_MESSAGE))
+    brain.register_session("tok_ext", AuthenticatedPrincipal("c1", TRUST_EXTERNAL_MESSAGE, ()))
+    brain.register_session("tok_owner", AuthenticatedPrincipal("owner_sajan", TRUST_LOCAL_OWNER, ()))
+    denied_ext = brain.handle(ExecutiveRequest("sec_1", "ping"), auth_token="tok_ext")
     latencies = []
     for i in range(10):
         t0 = time.perf_counter()
-        ok = brain.handle(ExecutiveRequest(f"own_{i}", "ping", principal_id="owner_sajan", trust_level=TRUST_LOCAL_OWNER))
+        ok = brain.handle(ExecutiveRequest(f"own_{i}", "ping"), auth_token="tok_owner")
         latencies.append((time.perf_counter() - t0) * 1000.0)
     brain.close()
 
