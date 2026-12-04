@@ -962,13 +962,16 @@ class ZayaLive:
                 self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
                 return
 
-        # 3. Check fast local reflexes (media controls, time, screenshot, etc.)
+        # 3. Check fast local reflexes (System 1) through ExecutiveBrain
         reflex = getattr(self, '_fast_reflex', None)
         if reflex:
-            res = reflex.handle(text)
-            if res and res.matched:
-                if res.ack:
-                    self.ui.write_log(f"Zaya: {res.ack}")
+            intent, score = reflex.match(text)
+            if intent and score >= 0.85:
+                from core.executive_brain import ExecutiveRequest
+                req = ExecutiveRequest(request_id=f"typed_{int(time.time()*1000)}", text=text)
+                exec_res = self._runtime_bridge.executive.handle(req, auth_token=self._runtime_bridge.owner_token)
+                if exec_res.status == "completed" and exec_res.response:
+                    self.ui.write_log(f"Zaya: {exec_res.response}")
                 return
 
         asyncio.run_coroutine_threadsafe(

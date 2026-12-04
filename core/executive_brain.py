@@ -442,7 +442,12 @@ class ExecutiveBrain:
         verified = False
         evidence = "unverified_output"
         status = "completed"
-        if self.verifier_fn is not None:
+        if tier == IntelligenceTier.SYSTEM_3 and not callback_verified and (
+            "status: running" in out_text or "status: queued" in out_text
+        ):
+            status = "running"
+            evidence = "mission_in_progress"
+        elif self.verifier_fn is not None:
             verified, evidence = self.verifier_fn(req, out_text)
             if not verified:
                 status = "verification_failed"

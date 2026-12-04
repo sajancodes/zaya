@@ -42,6 +42,7 @@ class ZayaRuntimeBridge:
         self.skills = skills or SkillEvolutionStore()
         self._owner_token = secrets.token_urlsafe(24)
         if executive is None:
+            from core.execution_policy import with_trust
             from core.fast_reflex import fast_reflex
             from core.proactive_and_verify import PostconditionVerifier
 
@@ -52,28 +53,79 @@ class ZayaRuntimeBridge:
                 return intent if score >= 0.85 else None
 
             def _reflex_exec(text: str):
-                res = fast_reflex.handle(text)
-                return (res.ack or "Done.") if (res and res.matched) else None
+                with with_trust(TRUST_LOCAL_OWNER):
+                    res = fast_reflex.handle(text)
+                return (res.ack or "Standby mode activated.") if (res and res.matched) else None
+
+            def _system2_exec(goal: str, context: dict[str, Any]) -> str:
+                ws_ctx = context.get("world_state", {}).get("summary", "")
+                mem_ctx = context.get("memory", {}).get("context", "")
+                try:
+                    from core import gemini as _gemini
+                    prompt = goal
+                    if ws_ctx or mem_ctx:
+                        prompt = f"Context:\n{ws_ctx}\n{mem_ctx}\n\nRequest: {goal}".strip()
+                    reply = _gemini.generate_text(prompt)
+                    if reply and str(reply).strip():
+                        return str(reply).strip()
+                except Exception:
+                    pass
+                if ws_ctx:
+                    return f"Observed state: {ws_ctx}"
+                return f"Processed contextually: {goal}"
 
             def _system3_exec(goal: str, context: dict[str, Any]):
                 try:
                     from core.mission_supervisor import get_supervisor
                     sup = get_supervisor()
-                    mission = sup.create_mission(goal=goal, steps=[goal], auto_start=False)
-                    return f"Mission {mission.id} queued: {goal}", True
+                    with with_trust(TRUST_LOCAL_OWNER):
+                        mission = sup.start_mission(goal)
+                    return f"Mission {mission.id} started (status: {mission.status}): {goal}", False
                 except Exception as exc:
-                    return f"Mission scheduling deferred: {exc}", False
+                    return f"Mission start failed: {exc}", False
 
             def _verify_exec(req, output: str):
-                if req.tier.value == "system_1":
-                    return True, "reflex_executed"
-                return True, f"verified:{_verifier.__class__.__name__}"
+                out_low = (output or "").lower()
+                if not output or any(bad in out_low for bad in ("failed:", "error:", "unavailable", "denied")):
+                    return False, "output_indicates_failure"
+                ctx = getattr(req, "metadata", None) or {}
+                if "postcondition_file" in ctx:
+                    fc = ctx["postcondition_file"]
+                    return _verifier.verify_file_change(
+                        fc["path"],
+                        prev_sha256=fc.get("prev_sha256"),
+                        expected_sha256=fc.get("expected_sha256"),
+                        min_bytes=int(fc.get("min_bytes", 1)),
+                    )
+                if "postcondition_command" in ctx:
+                    cc = ctx["postcondition_command"]
+                    return _verifier.verify_command(
+                        int(cc.get("returncode", 1)),
+                        stdout=cc.get("stdout", ""),
+                        expected_substring=cc.get("expected_substring", ""),
+                    )
+                if "postcondition_message" in ctx:
+                    mc = ctx["postcondition_message"]
+                    return _verifier.verify_message_delivery(
+                        mc.get("provider_message_id"),
+                        mc.get("state", "UNKNOWN"),
+                        require_delivered=bool(mc.get("require_delivered", False)),
+                    )
+                intent, score = fast_reflex.match(req.text)
+                if score >= 0.85:
+                    if intent == "STANDBY_MODE":
+                        from core.standby import is_standby
+                        ok = is_standby()
+                        return ok, ("verified_standby_active" if ok else "standby_not_active")
+                    return True, f"verified_reflex:{intent}"
+                return False, "no_observable_postcondition"
 
             self.executive = ExecutiveBrain(
                 world_state=self.world_state,
                 memory_service=self.memory,
                 reflex_match_fn=_reflex_match,
                 reflex_fn=_reflex_exec,
+                system2_fn=_system2_exec,
                 system3_fn=_system3_exec,
                 verifier_fn=_verify_exec,
             )
