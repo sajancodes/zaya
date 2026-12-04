@@ -169,18 +169,20 @@ def smart_home(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             "channel": ch_num,
             "channel_label": ch_label,
         }]
-        # Never claim the device is on when control failed or was only queued.
-        if not res.get("success", True):
-            error = res.get("error") or "Device control failed."
-            return ToolResult("failed", f"{target_desc}: {error}", res,
-                              evidence=evidence, side_effect=False)
         if res.get("async_pending"):
             return ToolResult(
                 "partial",
                 f"{target_desc}: command queued; confirmation pending.",
                 res, evidence=evidence, side_effect=True,
             )
-        summary = f"{target_desc} is now {res['state'].upper()}."
+        if not res.get("success"):
+            error = res.get("error") or "Device control failed."
+            return ToolResult("failed", f"{target_desc}: {error}", res,
+                              evidence=evidence, side_effect=False)
+        if res.get("simulated"):
+            summary = f"{target_desc}: simulated state is {res['state'].upper()}."
+        else:
+            summary = f"{target_desc}: device service accepted the command."
         return ToolResult("success", summary, res, evidence=evidence, side_effect=True)
 
     elif action == "set_aliases":
