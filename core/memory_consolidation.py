@@ -56,7 +56,7 @@ class MemoryConsolidationEngine:
     def consolidate(self, dry_run: bool = False) -> ConsolidationReport:
         """Execute a memory consolidation dream pass."""
         with self._lock:
-            memories = self.brain.get_all_memories()
+            memories = [MemoryItem.from_dict(item.to_dict()) for item in self.brain.get_all_memories()]
             before_count = len(memories)
 
             contradictions_count = 0
@@ -151,16 +151,7 @@ class MemoryConsolidationEngine:
             )
 
             if not dry_run:
-                # Re-read under lock immediately before replacing. Another
-                # component may have remembered/confirmed a fact since our
-                # snapshot; merge it (newest wins) so the dream pass cannot
-                # silently discard it.
-                current = self.brain.get_all_memories()
-                for item in current:
-                    existing = retained_memories.get(item.id)
-                    if existing is None or (item.updated_at or "") > (existing.updated_at or ""):
-                        retained_memories[item.id] = item
-                self.brain.replace_all_memories(list(retained_memories.values()))
+                self.brain.replace_all_memories(list(retained_memories.values()), expected=memories)
                 self._history.append(report)
                 logger.info(
                     "[MemoryConsolidation] Pass completed: before=%d, after=%d, contradictions=%d, pruned=%d",

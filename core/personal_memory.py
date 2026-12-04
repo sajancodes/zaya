@@ -289,15 +289,8 @@ class PersonalMemoryBrain:
 
     def _save_collection(self, path: Path, data: List[Dict[str, Any]], valid_attr: str, prefix: str) -> None:
         """Atomically replace one store, refreshing .bak only from valid data."""
-        had_valid_snapshot = getattr(self, valid_attr)
         bak_path = path.with_suffix(".json.bak")
         path.parent.mkdir(parents=True, exist_ok=True)
-
-        if had_valid_snapshot and path.exists():
-            try:
-                shutil.copy2(path, bak_path)
-            except OSError as exc:
-                logger.warning("Could not refresh backup %s: %s", bak_path, exc)
 
         temp_fd, temp_path = tempfile.mkstemp(dir=str(path.parent), prefix=prefix, suffix=".tmp")
         try:
@@ -310,11 +303,17 @@ class PersonalMemoryBrain:
             raise
 
         setattr(self, valid_attr, True)
-        if had_valid_snapshot:
-            try:
-                shutil.copy2(path, bak_path)
-            except OSError as exc:
-                logger.warning("Could not refresh backup %s: %s", bak_path, exc)
+        backup_temp = None
+        try:
+            fd, backup_temp = tempfile.mkstemp(dir=str(path.parent), prefix=prefix, suffix=".bak.tmp")
+            os.close(fd)
+            shutil.copy2(path, backup_temp)
+            os.replace(backup_temp, bak_path)
+        except OSError as exc:
+            logger.warning("Could not refresh backup %s: %s", bak_path, exc)
+        finally:
+            if backup_temp:
+                Path(backup_temp).unlink(missing_ok=True)
 
     def _save_to_disk(self) -> None:
         """Atomic persistence using tempfile+replace, with a validated .bak."""
@@ -559,8 +558,10 @@ class PersonalMemoryBrain:
         with self._lock:
             return list(self._memories.values())
 
-    def replace_all_memories(self, items: List[MemoryItem]) -> None:
+    def replace_all_memories(self, items: List[MemoryItem], *, expected: List[MemoryItem]) -> None:
         with self._lock:
+            if self._memories != {item.id: item for item in expected}:
+                raise RuntimeError("Memories changed during consolidation. Please try again.")
             self._memories = {item.id: item for item in items}
             self._save_to_disk()
 
