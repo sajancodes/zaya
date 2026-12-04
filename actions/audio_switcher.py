@@ -119,6 +119,121 @@ def _control_app_audio(app_name: str, volume: Optional[int] = None, mute: Option
     }
 
 
+def _set_default_playback_device(device_id: str) -> None:
+    """Set Windows default playback device for Console, Multimedia, and Communications roles."""
+    import comtypes
+    from comtypes import GUID, COMMETHOD, HRESULT
+    from ctypes import POINTER
+    from ctypes.wintypes import DWORD, LPCWSTR
+
+    class IPolicyConfig(comtypes.IUnknown):
+        _iid_ = GUID("{f8679f50-850a-41cf-9c72-430f290290c8}")
+        _methods_ = (
+            COMMETHOD([], HRESULT, "GetMixFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["out"], POINTER(comtypes.c_void_p), "ppFormat")),
+            COMMETHOD([], HRESULT, "GetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_int, "bDefault"), (["out"], POINTER(comtypes.c_void_p), "ppFormat")),
+            COMMETHOD([], HRESULT, "ResetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId")),
+            COMMETHOD([], HRESULT, "SetDeviceFormat", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_void_p, "pEndpointFormat"), (["in"], comtypes.c_void_p, "MixFormat")),
+            COMMETHOD([], HRESULT, "GetProcessingPeriod", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_int, "bDefault"), (["out"], POINTER(comtypes.c_longlong), "pmftDefaultPeriod"), (["out"], POINTER(comtypes.c_longlong), "pmftMinimumPeriod")),
+            COMMETHOD([], HRESULT, "SetProcessingPeriod", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], POINTER(comtypes.c_longlong), "pmftPeriod")),
+            COMMETHOD([], HRESULT, "GetShareMode", (["in"], LPCWSTR, "pwstrDeviceId"), (["out"], POINTER(comtypes.c_void_p), "pMode")),
+            COMMETHOD([], HRESULT, "SetShareMode", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_void_p, "mode")),
+            COMMETHOD([], HRESULT, "GetPropertyValue", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_void_p, "key"), (["out"], POINTER(comtypes.c_void_p), "pv")),
+            COMMETHOD([], HRESULT, "SetPropertyValue", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_void_p, "key"), (["in"], comtypes.c_void_p, "pv")),
+            COMMETHOD([], HRESULT, "SetDefaultEndpoint", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], DWORD, "role")),
+            COMMETHOD([], HRESULT, "SetEndpointVisibility", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], comtypes.c_int, "bVisible")),
+        )
+
+    comtypes.CoInitialize()
+    try:
+        policy_config = comtypes.CoCreateInstance(
+            GUID("{870af99c-171d-4f9e-af0d-e63df40c2bc9}"),
+            interface=IPolicyConfig,
+            clsctx=comtypes.CLSCTX_ALL,
+        )
+        for role in (0, 1, 2):
+            policy_config.SetDefaultEndpoint(device_id, role)
+    finally:
+        try:
+            comtypes.CoUninitialize()
+        except Exception:
+            pass
+
+
+def _select_playback_endpoint(target: str, devices: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Select the best matching physical playback endpoint for 'headphone', 'speaker', or device name."""
+    query = (target or "").lower().strip()
+    if not query:
+        return None
+    playback = [d for d in devices if d.get("type") == "playback" and d.get("id")]
+    if not playback:
+        return None
+
+    headphone_aliases = ("headphone", "headphones", "headset", "earphone", "earphones", "airpods", "buds")
+    speaker_aliases = ("speaker", "speakers")
+    wants_virtual = "virtual" in query or "cable" in query
+
+    def _is_virtual(name: str) -> bool:
+        low = name.lower()
+        return any(v in low for v in ("virtual", "cable", "audiorelay", "nahimic"))
+
+    pool = playback if wants_virtual else ([d for d in playback if not _is_virtual(d["name"])] or playback)
+
+    if query in headphone_aliases:
+        for d in pool:
+            if any(k in d["name"].lower() for k in ("headphone", "headset", "earphone", "airpods", "buds")):
+                return d
+    elif query in speaker_aliases:
+        for d in pool:
+            if "speaker" in d["name"].lower():
+                return d
+
+    for d in pool:
+        if query in d["name"].lower():
+            return d
+    return None
+
+
+def _switch_output_device(target: str) -> Dict[str, Any]:
+    """Switch Windows default playback device and Zaya's output device, then verify the active endpoint."""
+    devs = _list_active_devices()
+    chosen = _select_playback_endpoint(target, devs)
+    if not chosen:
+        playback_names = [d["name"] for d in devs if d.get("type") == "playback"]
+        return {
+            "status": "error",
+            "message": f"No active playback device matching '{target}'. Available: {', '.join(playback_names) or 'none'}.",
+        }
+    try:
+        _set_default_playback_device(chosen["id"])
+    except Exception as exc:
+        return {"status": "error", "message": f"Failed to switch Windows audio output to '{chosen['name']}': {exc}"}
+
+    current = _get_default_speakers()
+    active_name = str(current.get("device") or "")
+    if chosen["name"].lower() not in active_name.lower() and active_name.lower() not in chosen["name"].lower():
+        return {
+            "status": "error",
+            "message": f"Audio switch unverified: requested '{chosen['name']}', active default is '{active_name}'.",
+        }
+
+    try:
+        from memory.config_manager import save_output_device
+        save_output_device(chosen["name"])
+    except Exception:
+        pass
+    try:
+        from core.event_bus import bus
+        bus.publish("audio.output.changed", device=chosen["name"])
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "summary": f"Switched audio output to {chosen['name']}.",
+        "data": {"device": chosen["name"], "id": chosen["id"], "verified_default": active_name},
+    }
+
+
 def audio_switcher(parameters: dict, **_kwargs) -> str:
     """Dispatches audio device discovery and per-app volume adjustments."""
     require_owner()
@@ -174,7 +289,14 @@ def audio_switcher(parameters: dict, **_kwargs) -> str:
             res["summary"] = f"Unmuted {app_name}."
         return json.dumps(res, indent=2)
 
-    # 6. Audio Ecosystem Summary
+    # 6. Switch Playback Output Device (Headphones / Speakers)
+    if action in ("switch_output", "switch_device", "set_output", "switch"):
+        target_dev = str(parameters.get("device") or parameters.get("target") or parameters.get("output_device") or "").strip()
+        if not target_dev:
+            return json.dumps({"status": "error", "message": "Must provide 'device' (e.g. 'headphones' or 'speakers')."}, indent=2)
+        return json.dumps(_switch_output_device(target_dev), indent=2)
+
+    # 7. Audio Ecosystem Summary
     if action == "summary":
         spk = _get_default_speakers()
         devs = _list_active_devices()
@@ -195,20 +317,24 @@ def audio_switcher(parameters: dict, **_kwargs) -> str:
 
     return json.dumps({
         "status": "error",
-        "message": f"Unknown action '{action}'. Choose from: summary, devices, app_sessions, set_app_volume, mute_app, unmute_app."
+        "message": f"Unknown action '{action}'. Choose from: summary, devices, switch_output, app_sessions, set_app_volume, mute_app, unmute_app."
     }, indent=2)
 
 
 TOOL = {
     "name": "audio_switcher",
-    "description": "Inspect active hardware audio playback and recording endpoints, list applications playing audio, and control individual application volumes or mute states.",
+    "description": "Switch Windows and Zaya audio output between headphones and speakers, inspect active hardware audio playback and recording endpoints, list applications playing audio, and control individual application volumes or mute states.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "enum": ["summary", "devices", "app_sessions", "set_app_volume", "mute_app", "unmute_app"],
-                "description": "Audio management action (default: 'summary').",
+                "enum": ["summary", "devices", "switch_output", "app_sessions", "set_app_volume", "mute_app", "unmute_app"],
+                "description": "Audio management action (default: 'summary'). Use 'switch_output' to switch sound to headphones or speakers.",
+            },
+            "device": {
+                "type": "STRING",
+                "description": "Target playback device for 'switch_output' (e.g. 'headphones', 'speakers', or device name).",
             },
             "app": {
                 "type": "STRING",

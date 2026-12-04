@@ -554,6 +554,25 @@ REFLEX_INTENTS: Dict[str, Dict[str, Any]] = {
         "args": {"action": "sleep_display"},
         "ack": "Display turned off, sir.",
     },
+    "SWITCH_TO_HEADPHONES": {
+        "phrases": [
+            "switch sound to headphones", "switch audio to headphones", "switch to headphones",
+            "use headphones", "play on headphones", "output to headphones", "switch sound to headphone",
+        ],
+        "tool": "audio_switcher",
+        "args": {"action": "switch_output", "device": "headphones"},
+        "ack": "Switched audio output to headphones, sir.",
+    },
+    "SWITCH_TO_SPEAKERS": {
+        "phrases": [
+            "switch sound to speakers", "switch sound to speaker", "switch audio to speakers",
+            "switch audio to speaker", "switch to speakers", "switch to speaker",
+            "use speakers", "use speaker", "play on speakers", "output to speakers",
+        ],
+        "tool": "audio_switcher",
+        "args": {"action": "switch_output", "device": "speakers"},
+        "ack": "Switched audio output to speakers, sir.",
+    },
     "STANDBY_MODE": {
         "phrases": [
             "enter standby mode", "standby mode", "go to standby",

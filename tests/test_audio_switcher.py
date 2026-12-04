@@ -117,3 +117,57 @@ def test_tool_router_maps_audio_switcher():
     routed = router.route("mute spotify app and switch headphones", declarations)
     names = [d["name"] for d in routed.declarations]
     assert "audio_switcher" in names
+
+
+def test_switch_output_headphone_and_speaker_with_verification(monkeypatch):
+    fake_devices = [
+        {"name": "Virtual Speakers (Virtual Speakers for AudioRelay)", "id": "id_virt", "type": "playback"},
+        {"name": "Speakers (Realtek(R) Audio)", "id": "id_spk", "type": "playback"},
+        {"name": "Headphones (Realtek(R) Audio)", "id": "id_hp", "type": "playback"},
+        {"name": "Microphone (Realtek(R) Audio)", "id": "id_mic", "type": "recording"},
+    ]
+    active_default = {"device": "Speakers (Realtek(R) Audio)", "volume_percent": 50}
+    set_calls = []
+    saved_devices = []
+
+    def fake_set(dev_id: str):
+        set_calls.append(dev_id)
+        for d in fake_devices:
+            if d["id"] == dev_id:
+                active_default["device"] = d["name"]
+
+    monkeypatch.setattr("actions.audio_switcher._list_active_devices", lambda: fake_devices)
+    monkeypatch.setattr("actions.audio_switcher._set_default_playback_device", fake_set)
+    monkeypatch.setattr("actions.audio_switcher._get_default_speakers", lambda: dict(active_default))
+    monkeypatch.setattr("memory.config_manager.save_output_device", lambda name: saved_devices.append(name))
+
+    with with_trust(TRUST_LOCAL_OWNER):
+        res_hp = json.loads(audio_switcher({"action": "switch_output", "device": "headphone"}))
+        assert res_hp["status"] == "success"
+        assert res_hp["data"]["device"] == "Headphones (Realtek(R) Audio)"
+        assert set_calls[-1] == "id_hp"
+        assert saved_devices[-1] == "Headphones (Realtek(R) Audio)"
+
+        res_spk = json.loads(audio_switcher({"action": "switch_output", "device": "speaker"}))
+        assert res_spk["status"] == "success"
+        assert res_spk["data"]["device"] == "Speakers (Realtek(R) Audio)"
+        assert set_calls[-1] == "id_spk"
+        assert saved_devices[-1] == "Speakers (Realtek(R) Audio)"
+
+    # Postcondition failure must return error
+    monkeypatch.setattr("actions.audio_switcher._set_default_playback_device", lambda _id: None)
+    with with_trust(TRUST_LOCAL_OWNER):
+        res_fail = json.loads(audio_switcher({"action": "switch_output", "device": "headphone"}))
+        assert res_fail["status"] == "error"
+        assert "unverified" in res_fail["message"].lower()
+
+
+def test_fast_reflex_headphone_and_speaker_switch():
+    router = FastReflexRouter()
+    i_hp, s_hp = router.match("switch sound to headphones")
+    assert i_hp == "SWITCH_TO_HEADPHONES"
+    assert s_hp >= 0.88
+
+    i_spk, s_spk = router.match("switch sound to speaker")
+    assert i_spk == "SWITCH_TO_SPEAKERS"
+    assert s_spk >= 0.88

@@ -581,6 +581,11 @@ class ZayaLive:
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_credentials_change = lambda: self.request_reconnect(keep_context=False, reason='Gemini API keys')
         self.ui.on_audio_device_change = self._on_audio_device_change
+        try:
+            from core.event_bus import bus
+            bus.subscribe("audio.output.changed", lambda _ev=None: self._on_audio_device_change())
+        except Exception:
+            pass
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
         from core.cue_manager import cue_manager
