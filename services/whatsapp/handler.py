@@ -109,6 +109,7 @@ class ReplyWorker:
         return self.quiet_seconds
 
     def _drain(self, chat_id) -> None:
+        released = False
         try:
             while True:
                 quiet_delay = self._effective_quiet_delay(chat_id)
@@ -140,15 +141,18 @@ class ReplyWorker:
                     pending['in_flight'] = 0
                     if not pending['messages'] or self.closed:
                         self._pending.pop(chat_id, None)
+                        self.slots.release()
+                        released = True
                         self._condition.notify_all()
                         return
         except Exception as drain_err:
             logger.error("Unhandled error in WhatsApp drain worker for %s: %s", chat_id, drain_err)
         finally:
-            with self._condition:
-                self._pending.pop(chat_id, None)
-                self._condition.notify_all()
-            self.slots.release()
+            if not released:
+                with self._condition:
+                    self._pending.pop(chat_id, None)
+                    self.slots.release()
+                    self._condition.notify_all()
 
     def close(self) -> None:
         with self._condition:

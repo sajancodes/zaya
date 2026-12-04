@@ -1,6 +1,8 @@
 import unittest
 import time
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 from services.whatsapp.models import Message
 from services.whatsapp.handler import ReplyWorker
@@ -35,6 +37,38 @@ class ReplyWorkerDrainRecoveryTests(unittest.TestCase):
         self.assertNotIn('chat_retry@s.whatsapp.net', worker._pending)
         self.assertEqual(worker.slots._value, 50)
         worker.close()
+
+    def test_reenqueue_during_drain_exit_keeps_the_new_worker(self):
+        store = MagicMock()
+        store.canonical_chat.side_effect = lambda chat_id: chat_id
+        chat = 'chat_retry@s.whatsapp.net'
+        worker = ReplyWorker(store, MagicMock(), quiet_seconds=0)
+        worker.pool.shutdown()
+        worker.pool = ThreadPoolExecutor(max_workers=1)
+        processed = []
+        done = threading.Event()
+
+        def process(messages):
+            processed.extend(message.message_id for message in messages)
+            if 'second' in processed:
+                done.set()
+            return True
+
+        notify = worker._condition.notify_all
+
+        def enqueue_during_exit():
+            if processed == ['first'] and chat not in worker._pending:
+                worker.enqueue(Message('second', chat, 'sender', 'Second', 101.0))
+            notify()
+
+        worker._process_messages = process
+        worker._condition.notify_all = enqueue_during_exit
+        try:
+            worker.enqueue(Message('first', chat, 'sender', 'First', 100.0))
+            self.assertTrue(done.wait(2))
+            self.assertEqual(processed, ['first', 'second'])
+        finally:
+            worker.close()
 
 if __name__ == '__main__':
     unittest.main()
