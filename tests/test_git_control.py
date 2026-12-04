@@ -24,7 +24,7 @@ def temp_repo():
     with with_trust(TRUST_LOCAL_OWNER):
         repo = GitRepo(repo_path, must_exist=False, create_if_missing=True)
         res = repo.operate("init", {"branch": "main"})
-        assert res.status == "success"
+        assert res.status == "success", res.data.get("stderr") or res.summary
 
         # Configure dummy user for commits in test repo
         repo.run("config", "user.name", "sajancodes")
