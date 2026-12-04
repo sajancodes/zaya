@@ -313,11 +313,14 @@ def test_admin_metrics_authentication(client, monkeypatch):
     assert resp_unauth.status_code == 401
 
     # Login with invalid password fails (401)
-    resp_bad = client.post("/api/admin/login", json={"username": "owner", "password": "wrongpassword"})
+    origin = {"Origin": "https://testserver"}
+    resp_bad = client.post("https://testserver/api/admin/login", headers=origin,
+                           json={"username": "owner", "password": "wrongpassword"})
     assert resp_bad.status_code == 401
 
     # Login with valid credentials succeeds (200)
-    resp_login = client.post("https://testserver/api/admin/login", json={"username": "owner", "password": strong_pw})
+    resp_login = client.post("https://testserver/api/admin/login", headers=origin,
+                             json={"username": "owner", "password": strong_pw})
     assert resp_login.status_code == 200
     # Cookie must be marked secure
     set_cookie = resp_login.headers.get("set-cookie", "")
