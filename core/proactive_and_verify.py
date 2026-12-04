@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 class ProactiveAction(str, Enum):
@@ -21,22 +24,54 @@ class CandidateIntervention:
     key: str
     kind: str  # deadline | failed_task | blocker | anomaly | urgent_message | routine
     summary: str
-    urgency: float  # 0..1
-    relevance: float  # 0..1
-    confidence: float  # 0..1
-    benefit: float  # 0..1
-    interruption_cost: float  # 0..1
+    urgency: float
+    relevance: float
+    confidence: float
+    benefit: float
+    interruption_cost: float
     authorized_routine: bool = False
+    authorization_valid: bool = True
 
 
 class ProactiveScorer:
-    """Deterministic proactive intervention scorer with cooldowns, quiet hours, and deduplication."""
+    """Persistent, atomic proactive intervention scorer with bounded history,
+    cooldowns (including critical-alert flooding protection), and delivery tracking.
+    """
 
-    def __init__(self, *, cooldown_s: float = 300.0, max_per_hour: int = 6) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = ":memory:",
+        *,
+        cooldown_s: float = 300.0,
+        critical_cooldown_s: float = 30.0,
+        max_per_hour: int = 6,
+        retention_s: float = 86400.0,
+    ) -> None:
         self.cooldown_s = cooldown_s
+        self.critical_cooldown_s = critical_cooldown_s
         self.max_per_hour = max_per_hour
-        self._last_sent: dict[str, float] = {}
-        self._sent_times: list[float] = []
+        self.retention_s = retention_s
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS proactive_interventions (
+                intervention_key TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                claimed_at REAL NOT NULL,
+                delivered_at REAL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 
     def select(
         self,
@@ -47,71 +82,145 @@ class ProactiveScorer:
         now: Optional[float] = None,
     ) -> ProactiveAction:
         ts = now if now is not None else time.time()
-        self._sent_times = [t for t in self._sent_times if (ts - t) <= 3600.0]
+        with self._lock:
+            # Prune expired keys (bounded storage)
+            self._conn.execute("DELETE FROM proactive_interventions WHERE claimed_at < ?", (ts - self.retention_s,))
 
-        if candidate.authorized_routine and candidate.confidence >= 0.85:
-            return ProactiveAction.RUN_AUTHORIZED_ROUTINE
+            row = self._conn.execute(
+                "SELECT claimed_at FROM proactive_interventions WHERE intervention_key=?",
+                (candidate.key,),
+            ).fetchone()
+            last = float(row["claimed_at"]) if row else None
 
-        # Deduplicate & respect cooldown unless critical emergency
-        last = self._last_sent.get(candidate.key)
-        is_critical = candidate.urgency >= 0.92 and candidate.confidence >= 0.85
-        if last is not None and (ts - last) < self.cooldown_s and not is_critical:
+            # Authorized routines still respect deduplication, cooldown, and fresh authorization
+            if candidate.authorized_routine:
+                if not candidate.authorization_valid or candidate.confidence < 0.85:
+                    return ProactiveAction.SILENT
+                if last is not None and (ts - last) < self.cooldown_s:
+                    return ProactiveAction.SILENT
+                self._claim(candidate.key, ProactiveAction.RUN_AUTHORIZED_ROUTINE, ts)
+                return ProactiveAction.RUN_AUTHORIZED_ROUTINE
+
+            is_critical = candidate.urgency >= 0.92 and candidate.confidence >= 0.85
+            if last is not None:
+                min_gap = self.critical_cooldown_s if is_critical else self.cooldown_s
+                if (ts - last) < min_gap:
+                    return ProactiveAction.SILENT
+
+            hour_count = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM proactive_interventions WHERE claimed_at >= ? AND action IN (?, ?, ?)",
+                (ts - 3600.0, ProactiveAction.NOTIFY_OWNER.value, ProactiveAction.SUGGEST.value, ProactiveAction.RUN_AUTHORIZED_ROUTINE.value),
+            ).fetchone()["cnt"]
+            if hour_count >= self.max_per_hour and not is_critical:
+                return ProactiveAction.PREPARE_CONTEXT
+
+            utility = (
+                0.35 * candidate.urgency
+                + 0.25 * candidate.relevance
+                + 0.20 * candidate.confidence
+                + 0.20 * candidate.benefit
+                - 0.35 * candidate.interruption_cost
+                - (0.25 if quiet_hours else 0.0)
+                - (0.15 if owner_busy else 0.0)
+            )
+
+            if is_critical:
+                self._claim(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
+                return ProactiveAction.NOTIFY_OWNER
+            if utility >= 0.55 and not quiet_hours:
+                self._claim(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
+                return ProactiveAction.NOTIFY_OWNER
+            if utility >= 0.35 and not quiet_hours and not owner_busy:
+                self._claim(candidate.key, ProactiveAction.SUGGEST, ts)
+                return ProactiveAction.SUGGEST
+            if utility >= 0.20:
+                return ProactiveAction.PREPARE_CONTEXT
             return ProactiveAction.SILENT
 
-        if len(self._sent_times) >= self.max_per_hour and not is_critical:
-            return ProactiveAction.PREPARE_CONTEXT
-
-        utility = (
-            0.35 * candidate.urgency
-            + 0.25 * candidate.relevance
-            + 0.20 * candidate.confidence
-            + 0.20 * candidate.benefit
-            - 0.35 * candidate.interruption_cost
-            - (0.25 if quiet_hours else 0.0)
-            - (0.15 if owner_busy else 0.0)
+    def _claim(self, key: str, action: ProactiveAction, ts: float) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO proactive_interventions (intervention_key, action, claimed_at, delivered_at)
+            VALUES (?, ?, ?, NULL)
+            ON CONFLICT(intervention_key) DO UPDATE SET action=excluded.action, claimed_at=excluded.claimed_at, delivered_at=NULL
+            """,
+            (key, action.value, ts),
         )
+        self._conn.commit()
 
-        if is_critical:
-            self._record(candidate.key, ts)
-            return ProactiveAction.NOTIFY_OWNER
-        if utility >= 0.55 and not quiet_hours:
-            self._record(candidate.key, ts)
-            return ProactiveAction.NOTIFY_OWNER
-        if utility >= 0.35 and not quiet_hours and not owner_busy:
-            self._record(candidate.key, ts)
-            return ProactiveAction.SUGGEST
-        if utility >= 0.20:
-            return ProactiveAction.PREPARE_CONTEXT
-        return ProactiveAction.SILENT
+    def confirm_delivered(self, key: str, now: Optional[float] = None) -> bool:
+        ts = now if now is not None else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE proactive_interventions SET delivered_at=? WHERE intervention_key=?",
+                (ts, key),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
-    def _record(self, key: str, ts: float) -> None:
-        self._last_sent[key] = ts
-        self._sent_times.append(ts)
+    def is_delivered(self, key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT delivered_at FROM proactive_interventions WHERE intervention_key=?",
+                (key,),
+            ).fetchone()
+            return bool(row and row["delivered_at"] is not None)
 
 
 class PostconditionVerifier:
-    """Independent postcondition verifier—never trusts generated text alone."""
+    """Independent postcondition verifier—verifies actual file changes, command outcomes,
+    and distinguishes message submission from confirmed delivery.
+    """
 
     @staticmethod
-    def verify_file_exists(path: Path | str, *, min_bytes: int = 1) -> tuple[bool, str]:
+    def verify_file_change(
+        path: Path | str,
+        *,
+        prev_sha256: Optional[str] = None,
+        expected_sha256: Optional[str] = None,
+        min_bytes: int = 1,
+    ) -> tuple[bool, str]:
         p = Path(path)
         if not p.is_file():
             return False, f"missing_file:{p}"
-        size = p.stat().st_size
-        if size < min_bytes:
-            return False, f"empty_or_small_file:{size}"
-        return True, f"verified_file:{size}_bytes"
+        data = p.read_bytes()
+        if len(data) < min_bytes:
+            return False, f"empty_or_small_file:{len(data)}"
+        actual = hashlib.sha256(data).hexdigest()
+        if expected_sha256 and actual != expected_sha256:
+            return False, f"hash_mismatch:{actual}"
+        if prev_sha256 and actual == prev_sha256:
+            return False, "file_unchanged"
+        return True, f"verified_file:{len(data)}_bytes:{actual[:12]}"
 
     @staticmethod
-    def verify_command(returncode: int, stdout: str = "", expected_substring: str = "") -> tuple[bool, str]:
+    def verify_command(
+        returncode: int,
+        stdout: str = "",
+        expected_substring: str = "",
+        check_fn: Optional[Callable[[str], bool]] = None,
+    ) -> tuple[bool, str]:
         if returncode != 0:
             return False, f"nonzero_exit:{returncode}"
         if expected_substring and expected_substring not in (stdout or ""):
             return False, f"missing_output:{expected_substring}"
+        if check_fn is not None and not check_fn(stdout or ""):
+            return False, "custom_postcondition_failed"
         return True, "verified_command_ok"
 
     @staticmethod
-    def verify_message_delivery(provider_message_id: Optional[str], state: str) -> tuple[bool, str]:
-        if state in {"SUBMITTED", "DELIVERED"} and provider_message_id:
-            return True, f"verified_message:{provider_message_id}"
+    def verify_message_delivery(
+        provider_message_id: Optional[str],
+        state: str,
+        *,
+        require_delivered: bool = False,
+    ) -> tuple[bool, str]:
+        if not provider_message_id:
+            return False, f"missing_provider_id:{state}"
+        if require_delivered:
+            if state == "DELIVERED":
+                return True, f"verified_delivered:{provider_message_id}"
+            return False, f"not_delivered_yet:{state}"
+        if state in {"SUBMITTED", "DELIVERED"}:
+            return True, f"verified_{state.lower()}:{provider_message_id}"
         return False, f"unverified_message_state:{state}"
