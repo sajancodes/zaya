@@ -288,9 +288,6 @@ class ReplyWorker:
                 return True
             if self._incoming_version(message.chat_id) != watermark:
                 return False
-            for incoming in eligible:
-                if not self.store.claim_message(incoming.message_id):
-                    return True
             reply = str(generated.get('reply', '')).strip()
             needs_owner = generated.get('needs_owner') is True or (generated.get('needs_owner') is not False and not reply)
             if needs_owner:
@@ -301,6 +298,8 @@ class ReplyWorker:
                             category='important', reason=alert_reason, needs_owner=True, notify_owner=False)
             # Silence is a deliberate conversational outcome, not a failure.
             if generated.get('should_reply') is False or not reply:
+                for incoming in eligible:
+                    self.store.claim_message(incoming.message_id)
                 return True
             reply_to = generated.get('reply_to_id')
             if reply_to == '':
@@ -312,6 +311,8 @@ class ReplyWorker:
             reply = 'Zaya · Sajan Rai’s AI assistant:\n' + reply
             self.store.save_draft(message.message_id, reply)
             if draft_only:
+                for incoming in eligible:
+                    self.store.claim_message(incoming.message_id)
                 return True
             # Owner may pause or reply while the model is generating. Re-read
             # authoritative mode immediately before any transport side effect.
@@ -319,7 +320,14 @@ class ReplyWorker:
             if (self.closed or not self._is_auto_mode(latest) or latest['started_at'] != state['started_at']
                     or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
                 return True
+            if self._incoming_version(message.chat_id) != watermark:
+                return False
             result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
+            if result.status in {'success', 'partial'}:
+                # The transport's request ID records accepted or uncertain sends.
+                # Resolve both here to keep an uncertain send out of automatic recovery.
+                for incoming in eligible:
+                    self.store.claim_message(incoming.message_id)
             bus.publish('whatsapp.message.sent' if result.status == 'success' else 'tool.failed',
                         tool='whatsapp', chat_id=message.chat_id, message_id=message.message_id, result=result.to_dict())
         except Exception as error:
