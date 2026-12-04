@@ -75,7 +75,9 @@ export function handleInstagramVerify(req, res) {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  if (mode === 'subscribe' && token === config.instagram.verifyToken) {
+  const expected = config.instagram.verifyToken;
+  if (mode === 'subscribe' && typeof challenge === 'string' && challenge
+      && expected && expected !== 'zaya_ig_webhook_verify_token' && token === expected) {
     console.log('[instagram] Webhook verification handshake successful!');
     return res.status(200).send(challenge);
   }

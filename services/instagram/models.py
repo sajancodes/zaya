@@ -16,10 +16,10 @@ class InstagramConfig:
     instagram_account_id: str = ""
     page_id: str = ""
     app_secret: str = ""
-    verify_token: str = "zaya_ig_webhook_verify_token"
+    verify_token: str = ""
     webhook_port: int = 8085
     webhook_path: str = "/webhook/instagram"
-    ngrok_domain: str = "nikolai-terministic-accessarily.ngrok-free.dev"
+    ngrok_domain: str = ""
     auto_tunnel: bool = True
     auto_reply: bool = True
     quiet_seconds: float = 2.0
@@ -34,10 +34,10 @@ class InstagramConfig:
             instagram_account_id=str(data.get("instagram_account_id") or "").strip(),
             page_id=str(data.get("page_id") or "").strip(),
             app_secret=str(data.get("app_secret") or "").strip(),
-            verify_token=str(data.get("verify_token") or "zaya_ig_webhook_verify_token").strip(),
+            verify_token=str(data.get("verify_token") or "").strip(),
             webhook_port=int(data.get("webhook_port") or 8085),
             webhook_path=str(data.get("webhook_path") or "/webhook/instagram").strip(),
-            ngrok_domain=str(data.get("ngrok_domain") or "nikolai-terministic-accessarily.ngrok-free.dev").strip(),
+            ngrok_domain=str(data.get("ngrok_domain") or "").strip(),
             auto_tunnel=bool(data.get("auto_tunnel", True)),
             auto_reply=bool(data.get("auto_reply", True)),
             quiet_seconds=float(data.get("quiet_seconds", 2.0)),
