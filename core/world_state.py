@@ -117,6 +117,74 @@ class WorldStateService:
             self.update("system.metrics", err_metrics, source="psutil_live", confidence=0.0, ttl_seconds=5.0)
             return err_metrics
 
+    def refresh_live_observations(self, *, include_metrics: bool = True) -> dict[str, Any]:
+        """Query authoritative live desktop, media, task, mission, and system sources."""
+        result: dict[str, Any] = {}
+
+        # 1. Foreground application, window title, and active project
+        try:
+            from core.workspace_context import tracker
+            fg = tracker.update()
+            fg_clean = {
+                "process_name": fg.get("process_name", ""),
+                "window_title": fg.get("window_title", ""),
+                "project_name": fg.get("project_name", ""),
+            }
+            self.update("desktop.foreground", fg_clean, source="workspace_tracker", confidence=1.0 if fg_clean["process_name"] else 0.3, ttl_seconds=10.0)
+            result["foreground"] = fg_clean
+        except Exception as exc:
+            result["foreground_error"] = str(exc)
+
+        # 2. Active session activities / media playback
+        try:
+            from core.session_activity import activity
+            acts = activity.snapshot()
+            self.update("activity.session", acts, source="session_activity", confidence=0.95, ttl_seconds=15.0)
+            media_items = [a for a in acts if a.get("kind") == "media"]
+            self.update(
+                "media",
+                {"playing": bool(media_items), "items": media_items},
+                source="session_activity",
+                confidence=0.95,
+                ttl_seconds=15.0,
+            )
+            result["activities"] = acts
+            result["media_playing"] = bool(media_items)
+        except Exception as exc:
+            result["activity_error"] = str(exc)
+
+        # 3. Active runtime tasks & missions (never report completed/historical goals as active)
+        try:
+            from core.task_runtime import get_runtime
+            active_tasks = [
+                {"id": t.id, "goal": t.goal, "state": t.state}
+                for t in get_runtime().list()
+                if t.state in ("queued", "executing", "waiting_confirmation", "waiting_clarification")
+            ]
+            self.update("tasks.active", active_tasks, source="task_runtime", confidence=1.0, ttl_seconds=10.0)
+            result["active_tasks"] = active_tasks
+        except Exception:
+            result["active_tasks"] = []
+
+        try:
+            from core.mission_supervisor import get_supervisor
+            sup = get_supervisor()
+            active_missions = [
+                {"id": m.id, "goal": m.goal, "status": m.status}
+                for m in getattr(sup, "_missions", {}).values()
+                if getattr(m, "status", "") in ("running", "planning", "paused")
+            ]
+            self.update("missions.active", active_missions, source="mission_supervisor", confidence=1.0, ttl_seconds=10.0)
+            result["active_missions"] = active_missions
+        except Exception:
+            result["active_missions"] = []
+
+        # 4. Live system metrics
+        if include_metrics:
+            result["system_metrics"] = self.get_live_system_metrics()
+
+        return result
+
     def purge_stale(self) -> int:
         m_now = self._monotonic()
         with self._lock:

@@ -15,8 +15,15 @@ def session_activity(parameters, **_):
             activity.clear(parameters.get('kind'))
         elif action != 'status':
             raise ValueError('Unknown activity action.')
-        return ToolResult('success', 'Current session activity updated.' if action != 'status' else 'Current shared activity inspected.',
-                          {'activities': activity.snapshot()}, side_effect=action != 'status')
+        live = {}
+        if action == 'status':
+            try:
+                from core.world_state import get_world_state
+                live = get_world_state().refresh_live_observations(include_metrics=True)
+            except Exception:
+                live = {}
+        return ToolResult('success', 'Current session activity updated.' if action != 'status' else 'Current live activity inspected.',
+                          {'activities': activity.snapshot(), 'live_observations': live}, side_effect=action != 'status')
     except (ValueError, TypeError) as error:
         return ToolResult('failed', str(error))
 

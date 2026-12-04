@@ -121,3 +121,23 @@ def test_executive_verifier_failure_marks_verification_failed():
     assert res.verified is False
     assert res.error == "postcondition_missing"
     brain.close()
+
+
+def test_world_state_live_situational_awareness():
+    from actions.session_activity import session_activity
+    from core.execution_policy import TRUST_LOCAL_OWNER, with_trust
+    from core.world_state import get_world_state
+
+    ws = get_world_state()
+    live = ws.refresh_live_observations(include_metrics=True)
+    assert "foreground" in live
+    assert "system_metrics" in live
+    snap = ws.snapshot(query="foreground system")
+    assert "desktop.foreground" in snap["observations"]
+    assert "system.metrics" in snap["observations"]
+
+    with with_trust(TRUST_LOCAL_OWNER):
+        res = session_activity({"action": "status"})
+    assert res.status == "success"
+    assert "live_observations" in res.data
+    assert "foreground" in res.data["live_observations"]

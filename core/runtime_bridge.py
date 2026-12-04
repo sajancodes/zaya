@@ -55,12 +55,54 @@ class ZayaRuntimeBridge:
         )
         self._bootstrapped = False
         self._lock = threading.Lock()
+        self._bus_unsubs: list[Any] = []
+
+    def _wire_world_state_events(self) -> None:
+        if self._bus_unsubs:
+            return
+        from core.event_bus import bus
+
+        def _on_workspace_changed(**data):
+            self.world_state.update(
+                "desktop.foreground",
+                {
+                    "process_name": data.get("process_name", ""),
+                    "window_title": data.get("window_title", ""),
+                    "project_name": data.get("project_name", ""),
+                },
+                source="workspace_tracker",
+                confidence=1.0,
+                ttl_seconds=15.0,
+            )
+
+        def _on_standby_entered(**data):
+            self.world_state.update("assistant.standby", {"active": True, "reason": data.get("reason", "")}, source="standby", confidence=1.0, ttl_seconds=3600.0)
+
+        def _on_standby_exited(**data):
+            self.world_state.update("assistant.standby", {"active": False, "reason": data.get("reason", "")}, source="standby", confidence=1.0, ttl_seconds=60.0)
+
+        def _on_gate_state(**data):
+            self.world_state.update("voice.attention", {"state": data.get("state", "IDLE")}, source="conversational_gate", confidence=1.0, ttl_seconds=15.0)
+
+        self._bus_unsubs.extend([
+            bus.subscribe("workspace.changed", _on_workspace_changed),
+            bus.subscribe("zaya.standby.entered", _on_standby_entered),
+            bus.subscribe("zaya.standby.exited", _on_standby_exited),
+            bus.subscribe("voice.gate.state", _on_gate_state),
+        ])
 
     def bootstrap(self) -> dict[str, Any]:
         """Recover interrupted messaging/executive state and migrate legacy memories if needed."""
         with self._lock:
             if self._bootstrapped:
                 return {"already_bootstrapped": True}
+            self._wire_world_state_events()
+            try:
+                from core.workspace_context import tracker
+                tracker.start_polling()
+                self.world_state.refresh_live_observations(include_metrics=False)
+            except Exception as exc:
+                logger.debug("Workspace tracker start skipped: %s", exc)
             msg_rec = self.messaging.recover_on_restart()
             exec_rec = self.executive.recover_inflight()
             migrated = 0
@@ -84,6 +126,17 @@ class ZayaRuntimeBridge:
         return self._owner_token
 
     def close(self) -> None:
+        for unsub in self._bus_unsubs:
+            try:
+                unsub()
+            except Exception:
+                pass
+        self._bus_unsubs.clear()
+        try:
+            from core.workspace_context import tracker
+            tracker.stop_polling()
+        except Exception:
+            pass
         for comp in (self.executive, self.proactive, self.skills):
             try:
                 comp.close()
