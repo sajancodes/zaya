@@ -3706,6 +3706,13 @@ def main():
             import logging
             logging.getLogger("zaya.main").warning("Telemetry/updater start failed: %s", error)
 
+        try:
+            from core.runtime_bridge import bootstrap_runtime
+            bootstrap_runtime()
+        except Exception as error:
+            import logging
+            logging.getLogger("zaya.main").warning("Runtime bridge bootstrap failed: %s", error)
+
         stopping = threading.Event()
 
         worker = threading.Thread(target=_run_desktop_agent, args=(ui, stopping), daemon=True)
@@ -3726,6 +3733,11 @@ def main():
                 close_ig_if_started()
             except Exception as error:
                 ui.write_log(f'ERR: Instagram shutdown cleanup failed: {type(error).__name__}')
+            try:
+                from core.runtime_bridge import shutdown_runtime
+                shutdown_runtime()
+            except Exception as error:
+                ui.write_log(f'ERR: Runtime bridge shutdown failed: {type(error).__name__}')
     finally:
         # Keep the lock until UI shutdown has restored audio and hidden Zaya.
         instance.close()
