@@ -1,15 +1,22 @@
-process.env.NODE_ENV = 'test';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { app } from '../server.js';
-import { config } from '../config.js';
+import { createHmac } from 'node:crypto';
+
+process.env.NODE_ENV = 'test';
+process.env.DB_PATH = ':memory:';
+process.env.SERVER_AUTH_TOKEN = 'api-test-token';
+process.env.INSTAGRAM_APP_SECRET = 'api-test-signing-key';
+process.env.INSTAGRAM_VERIFY_TOKEN = 'api-test-verify-token';
+
+const { app } = await import('../server.js');
+const { config } = await import('../config.js');
 
 let testServer = null;
 let baseUrl = '';
 
 test.before(async () => {
   await new Promise((resolve) => {
-    testServer = app.listen(0, () => {
+    testServer = app.listen(0, '127.0.0.1', () => {
       const port = testServer.address().port;
       baseUrl = `http://127.0.0.1:${port}`;
       resolve();
@@ -107,16 +114,20 @@ test('GET /webhook/instagram verifies Meta challenge handshake', async () => {
   assert.equal(text, challenge);
 });
 
-test('POST /webhook/instagram acknowledges events with 200', async () => {
-  const res = await fetch(`${baseUrl}/webhook/instagram`, {
+test('POST /webhook/instagram rejects unsigned events and accepts signed events', async () => {
+  const url = `${baseUrl}/webhook/instagram`;
+  const body = JSON.stringify({ object: 'instagram', entry: [] });
+  const headers = { 'Content-Type': 'application/json' };
+
+  const rejected = await fetch(url, { method: 'POST', headers, body });
+  assert.equal(rejected.status, 403);
+
+  const signature = createHmac('sha256', config.instagram.appSecret).update(body).digest('hex');
+  const accepted = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      object: 'instagram',
-      entry: [],
-    }),
+    headers: { ...headers, 'X-Hub-Signature-256': `sha256=${signature}` },
+    body,
   });
-  assert.equal(res.status, 200);
-  const text = await res.text();
-  assert.equal(text, 'EVENT_RECEIVED');
+  assert.equal(accepted.status, 200);
+  assert.equal(await accepted.text(), 'EVENT_RECEIVED');
 });
