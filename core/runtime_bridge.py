@@ -148,7 +148,8 @@ class ZayaRuntimeBridge:
             return
         from core.event_bus import bus
 
-        def _on_workspace_changed(**data):
+        def _on_workspace_changed(event=None):
+            data = event if isinstance(event, dict) else (getattr(event, "data", None) or {})
             self.world_state.update(
                 "desktop.foreground",
                 {
@@ -161,13 +162,16 @@ class ZayaRuntimeBridge:
                 ttl_seconds=15.0,
             )
 
-        def _on_standby_entered(**data):
+        def _on_standby_entered(event=None):
+            data = event if isinstance(event, dict) else (getattr(event, "data", None) or {})
             self.world_state.update("assistant.standby", {"active": True, "reason": data.get("reason", "")}, source="standby", confidence=1.0, ttl_seconds=3600.0)
 
-        def _on_standby_exited(**data):
+        def _on_standby_exited(event=None):
+            data = event if isinstance(event, dict) else (getattr(event, "data", None) or {})
             self.world_state.update("assistant.standby", {"active": False, "reason": data.get("reason", "")}, source="standby", confidence=1.0, ttl_seconds=60.0)
 
-        def _on_gate_state(**data):
+        def _on_gate_state(event=None):
+            data = event if isinstance(event, dict) else (getattr(event, "data", None) or {})
             self.world_state.update("voice.attention", {"state": data.get("state", "IDLE")}, source="conversational_gate", confidence=1.0, ttl_seconds=15.0)
 
         self._bus_unsubs.extend([
