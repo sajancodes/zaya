@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fastGreetingReflex, canReplyToConversation } from '../policy.js';
-import { store } from '../db.js';
+process.env.DB_PATH = ':memory:';
+const { store } = await import('../db.js');
 
 test('fastGreetingReflex: handles standard greeting with offline note', () => {
   const reflex = fastGreetingReflex('Hello', null, [{ summary: 'working on code' }]);
