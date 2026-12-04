@@ -8,7 +8,6 @@ import logging
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
-import uuid
 
 from core.event_bus import bus
 from services.instagram.client import InstagramClient
@@ -110,16 +109,26 @@ class InstagramReplyWorker:
                 self.store.mark_handled(m.message_id)
             return
 
-        # Mark seen & start typing indicator
         try:
             self.client.send_action(chat_id, "mark_seen")
             self.client.send_action(chat_id, "typing_on")
         except Exception:
-            pass
+            logger.debug("Instagram typing indicator could not be started", exc_info=True)
 
+        try:
+            self._generate_and_dispatch(chat_id, messages, combined_text)
+        except Exception:
+            logger.exception("Instagram reply batch failed")
+        finally:
+            try:
+                self.client.send_action(chat_id, "typing_off")
+            except Exception:
+                logger.debug("Instagram typing indicator could not be stopped", exc_info=True)
+
+    def _generate_and_dispatch(self, chat_id, messages, combined_text) -> None:
         # Retrieve conversation history & contact details
         history = self.store.get_conversation(chat_id, limit=15)
-        contact = self.store.get_contact(chat_id)
+        contact = self.store.get_contact(chat_id) or {}
 
         # Double check: Never reply if the last message in the thread is already mine (outgoing)
         last_msg = self.store.get_last_message(chat_id)
@@ -137,43 +146,45 @@ class InstagramReplyWorker:
         needs_owner = decision.get("needs_owner", False)
         alert_reason = decision.get("owner_alert_reason", "")
 
-        # Dispatch reply via client
-        if should_reply and reply_body:
-            res = self.client.send_message(chat_id, reply_body)
-            if res.get("success"):
-                out_msg = InstagramMessage(
-                    message_id=res.get("message_id") or f"out_{uuid.uuid4().hex[:12]}",
-                    chat_id=chat_id,
-                    sender_id="me",
-                    recipient_id=chat_id,
-                    text=reply_body,
-                    timestamp=time.time(),
-                    direction="outgoing",
-                    ai_generated=True,
-                    handled=True,
-                )
-                self.store.save_message(out_msg)
-                bus.publish("instagram.message.sent", chat_id=chat_id, text=reply_body)
-            else:
-                logger.error(f"Failed to send Instagram reply: {res.get('error')}")
-
-        # If owner action is needed, record alert
+        # Persist review requests independently of the outbound transport result.
         if needs_owner:
-            alert_id = f"ig_alert_{uuid.uuid4().hex[:8]}"
             last_mid = messages[-1].message_id
-            self.store.record_alert(
-                alert_id=alert_id,
+            alert_id = f"ig_alert_{last_mid}"
+            if self.store.record_alert(
+                alert_id, chat_id, last_mid,
+                alert_reason or "Instagram contact requested owner attention.",
+            ):
+                bus.publish(
+                    "instagram.alert",
+                    alert_id=alert_id,
+                    chat_id=chat_id,
+                    reason=alert_reason,
+                    summary=f"Instagram message from {contact.get('username') or chat_id} needs your attention: {combined_text[:80]}",
+                )
+
+        if should_reply and reply_body:
+            latest = self.store.get_last_message(chat_id)
+            chat = self.store.get_chat(chat_id) or {}
+            batch_ids = {message.message_id for message in messages}
+            if (self.closed or chat.get("mode", "auto") != "auto" or not latest
+                    or latest["direction"] != "incoming" or latest["message_id"] not in batch_ids):
+                return
+            result = self.client.send_message(chat_id, reply_body)
+            if not (result.get("success") and result.get("message_id")):
+                logger.warning("Instagram reply submission could not be confirmed")
+                return
+            self.store.save_message(InstagramMessage(
+                message_id=result["message_id"],
                 chat_id=chat_id,
-                message_id=last_mid,
-                reason=alert_reason or "Instagram contact requested owner attention.",
-            )
-            bus.publish(
-                "instagram.alert",
-                alert_id=alert_id,
-                chat_id=chat_id,
-                reason=alert_reason,
-                summary=f"Instagram message from {contact.get('username') or chat_id} needs your attention: {combined_text[:80]}",
-            )
+                sender_id="me",
+                recipient_id=chat_id,
+                text=reply_body,
+                timestamp=time.time(),
+                direction="outgoing",
+                ai_generated=True,
+                handled=True,
+            ))
+            bus.publish("instagram.message.sent", chat_id=chat_id, text=reply_body)
 
         # Mark all messages in this batch as handled
         for m in messages:

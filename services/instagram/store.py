@@ -422,15 +422,15 @@ class InstagramStore:
             ).fetchone()
             return dict(row) if row else None
 
-    def record_alert(self, alert_id: str, chat_id: str, message_id: str, reason: str) -> None:
+    def record_alert(self, alert_id: str, chat_id: str, message_id: str, reason: str) -> bool:
         with self.lock, self.db:
-            self.db.execute(
+            return self.db.execute(
                 """
                 INSERT OR IGNORE INTO ig_alerts (alert_id, chat_id, message_id, reason, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (alert_id, chat_id, message_id, reason, time.time()),
-            )
+            ).rowcount == 1
 
     def set_setting(self, key: str, value: str) -> None:
         with self.lock, self.db:

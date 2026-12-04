@@ -254,6 +254,33 @@ class TestInstagramWebhook:
 
 
 class TestInstagramHandlerAndWorker:
+    @pytest.mark.parametrize("scenario", ["generation_error", "transport_error", "missing_receipt", "takeover", "new_arrival"])
+    def test_unconfirmed_reply_keeps_incoming_pending_and_clears_typing(self, mem_store, scenario):
+        message = InstagramMessage("first", "chat", "sender", "me", "A question")
+        mem_store.save_message(message)
+        client = MagicMock()
+        client.send_message.return_value = {"success": scenario == "missing_receipt"}
+
+        def generate(*args):
+            if scenario == "generation_error":
+                raise RuntimeError("provider offline")
+            if scenario == "takeover":
+                mem_store.set_chat_mode("chat", "manual")
+            if scenario == "new_arrival":
+                mem_store.save_message(InstagramMessage("second", "chat", "sender", "me", "Follow-up"))
+            return {"should_reply": True, "reply": "Hello", "needs_owner": True}
+
+        worker = InstagramReplyWorker(mem_store, client, reply_generator=generate)
+        try:
+            worker._process_batch("chat", [message])
+            history = mem_store.get_conversation("chat")
+            assert not history[0]["handled"]
+            assert all(row["direction"] == "incoming" for row in history)
+            assert client.send_message.call_count == int(scenario in {"transport_error", "missing_receipt"})
+            client.send_action.assert_called_with("chat", "typing_off")
+        finally:
+            worker.close()
+
     def test_reply_worker_debounces_and_replies(self, mem_store, dummy_config):
         mock_client = MagicMock()
         mock_client.send_message.return_value = {"success": True, "message_id": "out_001"}
