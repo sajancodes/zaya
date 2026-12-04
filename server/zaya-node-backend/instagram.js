@@ -121,7 +121,7 @@ export async function handleInstagramEvent(req, res) {
       const chatId = `ig_${senderId}`;
 
       // Save incoming message in store
-      store.saveMessage({
+      const changed = store.saveMessage({
         messageId,
         chatId,
         senderId,
@@ -131,6 +131,7 @@ export async function handleInstagramEvent(req, res) {
         replyToId: message.reply_to?.mid || null,
         aiGenerated: 0,
       });
+      if (!changed) continue;
 
       // An unverified sender can never reach this point (HMAC is checked above),
       // and a configured contact policy further restricts who gets a reply.

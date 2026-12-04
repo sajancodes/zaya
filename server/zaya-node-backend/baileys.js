@@ -171,7 +171,7 @@ export async function initWhatsApp() {
       const replyToId = msg.message.extendedTextMessage?.contextInfo?.stanzaId || null;
 
       // Save message to store
-      store.saveMessage({
+      const changed = store.saveMessage({
         messageId,
         chatId,
         senderId,
@@ -181,6 +181,7 @@ export async function initWhatsApp() {
         replyToId,
         aiGenerated: 0,
       });
+      if (!changed) continue;
 
       // Update contact name if provided
       if (!fromMe && msg.pushName) {

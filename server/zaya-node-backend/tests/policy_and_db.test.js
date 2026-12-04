@@ -102,3 +102,16 @@ test('db: alert queueing and acknowledgment', () => {
   const pendingAfter = store.getUnacknowledgedAlerts(50);
   assert.equal(pendingAfter.some(a => a.alert_id === testAlertId), false);
 });
+
+test('db: replaying an acknowledged message does not queue it for another sync', () => {
+  const event = {
+    messageId: 'duplicate-sync', chatId: 'duplicate-chat',
+    senderId: 'peer', direction: 'incoming', text: 'Original', timestamp: 123,
+  };
+  assert.equal(store.saveMessage(event), true);
+  store.markMessagesSynced([event.messageId]);
+  assert.equal(store.saveMessage(event), false);
+  assert.ok(!store.getUnsyncedMessages().some(row => row.message_id === event.messageId));
+  assert.equal(store.saveMessage({ ...event, text: 'Edited' }), true);
+  assert.ok(store.getUnsyncedMessages().some(row => row.message_id === event.messageId && row.text === 'Edited'));
+});
