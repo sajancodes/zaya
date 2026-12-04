@@ -64,7 +64,7 @@ _VOCATIVE_START_RE = re.compile(
 _VOCATIVE_END_RE = re.compile(r",\s*(?:zaya|jarvis)[?!.\s]*$", re.IGNORECASE)
 
 _COMMAND_PREFIX_RE = re.compile(
-    r"^(open|close|play|pause|stop|mute|unmute|set|check|what|who|when|where|why|how|"
+    r"^(open|close|play|pause|stop|mute|unmute|set|check|status|what|who|when|where|why|how|"
     r"can you|could you|would you|will you|please|tell me|remind|send|call|search|run|"
     r"go|enter|activate|switch|turn|show|find|create|write|type|save|remember|forget|"
     r"delete|read|explain|help|summarize|list|lock|restart|shutdown|standby|"
@@ -369,7 +369,7 @@ class ConversationalGate:
                     and not signals.in_meeting
                     and not looks_like_ambient
                     and signals.device_directed_score >= 0.65
-                    and len(text.split()) >= 3
+                    and len(text.split()) >= 2
                 ):
                     score += 0.25
             if signals.visual_attention_score >= 0.6:
@@ -384,7 +384,7 @@ class ConversationalGate:
             score = max(0.0, min(1.0, score))
 
             word_count = len(text.split())
-            if word_count <= 2 and not has_wake and not in_follow_up and not (looks_like_command and signals.device_directed_score >= 0.85):
+            if word_count <= 2 and not has_wake and not in_follow_up and not (looks_like_command and (not require_wake or signals.device_directed_score >= 0.85)):
                 score = min(score, 0.30)
 
             if score >= self.address_threshold:

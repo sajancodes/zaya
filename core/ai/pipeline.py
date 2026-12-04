@@ -456,8 +456,11 @@ class LocalConversationPipeline:
                 self._set_state("STANDBY")
                 return
         if utterance.source == "microphone":
-            from core.conversational_gate import GateState, SpeechSignals, get_conversational_gate, is_vocative_wake
-            gate = get_conversational_gate()
+            from core.conversational_gate import ConversationalGate, GateState, SpeechSignals, is_vocative_wake
+            gate = getattr(self, "_conversational_gate", None)
+            if gate is None:
+                gate = ConversationalGate()
+                self._conversational_gate = gate
             has_vocative = is_vocative_wake(text)
             decision = gate.evaluate(
                 SpeechSignals(
@@ -466,10 +469,10 @@ class LocalConversationPipeline:
                     asr_confidence=float(getattr(result, "confidence", 0.0) or 0.0) if utterance.pcm else 0.0,
                     wake_word_confidence=0.85 if has_vocative else 0.0,
                     playback_active=self.tts.is_playing() if hasattr(self.tts, "is_playing") else False,
-                    device_directed_score=0.80 if has_vocative else 0.70,
+                    device_directed_score=0.80 if has_vocative else 0.72,
                 ),
                 policy_allows_action=not is_standby(),
-                require_wake=not has_vocative and bool(getattr(self, "_wake_enabled", False)),
+                require_wake=bool(getattr(self, "_wake_enabled", False)),
             )
             if not decision.should_respond:
                 self._set_state("LISTENING")
