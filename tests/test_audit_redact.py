@@ -30,3 +30,12 @@ class AuditRedactTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_fine_grained_github_token_is_redacted_in_task_text():
+    from core.audit import redact
+
+    token = 'github_' + 'pat_' + 'A1_' * 24
+    assert redact({'summary': f'Credential printed by a command: {token}'}) == {
+        'summary': 'Credential printed by a command: [REDACTED]',
+    }

@@ -21,7 +21,7 @@ def redact(value):
     if isinstance(value, (list, tuple)):
         return [redact(v) for v in value]
     if isinstance(value, str):
-        value = re.sub(r'(?:AIza[\w-]{25,}|gh[pousr]_[\w]{20,}|sk-[\w-]{20,})', '[REDACTED]', value)
+        value = re.sub(r'(?:AIza[\w-]{25,}|gh[pousr]_[\w]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[\w-]{20,})', '[REDACTED]', value)
         value = re.sub(r'(?i)(bearer\s+|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*)[^\s,;]+', r'\1[REDACTED]', value)
         for key, secret in os.environ.items():
             if _secret_name.search(key) and len(secret) >= 6:
