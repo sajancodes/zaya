@@ -233,6 +233,21 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         finally:
             worker.close()
 
+    def test_classifier_and_reply_omit_private_owner_context(self):
+        from services.whatsapp.importance import classify
+        import json
+
+        chat = 'context@s.whatsapp.net'
+        message = Message('context-id', chat, chat, 'Quick question', time.time(), 'incoming', 'native_bridge')
+        history = [{'direction': 'outgoing', 'text': 'private owner text', 'raw_payload': 'private transport data'}]
+        contact = {'relationship': 'friend', 'notes': 'private owner notes'}
+        with patch('core.gemini.as_json', return_value={}) as provider:
+            classify(message, history, contact)
+            generate_reply(message, history, contact)
+        for call in provider.call_args_list:
+            data = json.loads(call.args[0])
+            self.assertNotIn('private', json.dumps(data))
+
     def test_store_init_migrates_manual_chats_to_auto(self):
         """When global mode is auto, existing chats marked manual by old takeover are migrated to auto."""
         # Directly insert a chat with mode='manual'

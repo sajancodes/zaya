@@ -31,7 +31,7 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
         elif id(row) in topic_ids:
             conversation.append({
                 'message_id': row.get('message_id'), 'direction': row.get('direction'),
-                'text': str(row.get('text') or '')[:160],
+                'text': str(row.get('text') or '')[:160] if row.get('direction') == 'incoming' else '',
                 'reply_to_id': row.get('reply_to_id'),
                 'pending_reply': False, 'redacted': True,
             })
@@ -40,7 +40,6 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
         'kinship': (contact or {}).get('kinship') or '',
         'relationship': (contact or {}).get('relationship') or '',
         'emotional_tone': (contact or {}).get('emotional_tone') or '',
-        'notes': (contact or {}).get('notes') or '',
     }
     try:
         from google.genai import types
