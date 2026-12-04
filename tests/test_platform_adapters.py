@@ -56,12 +56,15 @@ class TestPlatformAdapters:
         linux = LinuxAdapter()
         assert linux.platform_name == "linux"
 
-        with patch.dict("os.environ", {"XDG_SESSION_TYPE": "wayland"}):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("XDG_SESSION_TYPE", "wayland")
             assert linux.is_wayland() is True
             # Window listing should gracefully return empty on Wayland due to sandbox
             assert linux.list_windows() == []
 
-        with patch.dict("os.environ", {"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": ""}):
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("XDG_SESSION_TYPE", "x11")
+            env.setenv("WAYLAND_DISPLAY", "")
             assert linux.is_wayland() is False
 
     def test_linux_adapter_notification(self):

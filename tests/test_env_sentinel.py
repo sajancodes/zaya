@@ -33,7 +33,8 @@ def test_audit_path_clean(tmp_path):
     os.makedirs(p1)
     os.makedirs(p2)
 
-    with patch.dict(os.environ, {"PATH": f"{p1}{os.pathsep}{p2}"}):
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("PATH", f"{p1}{os.pathsep}{p2}")
         res = _audit_path()
         assert res["total_entries"] == 2
         assert res["valid_count"] == 2
@@ -48,7 +49,8 @@ def test_audit_path_with_missing_and_duplicates(tmp_path):
     os.makedirs(p1)
 
     fake_path = f"{p1}{os.pathsep}{dead}{os.pathsep}{p1}"
-    with patch.dict(os.environ, {"PATH": fake_path}):
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("PATH", fake_path)
         res = _audit_path()
         assert res["total_entries"] == 3
         assert res["valid_count"] == 2
@@ -68,14 +70,16 @@ def test_audit_developer_tools():
 
 
 def test_inspect_variable_normal():
-    with patch.dict(os.environ, {"MY_TEST_VAR": "hello_world"}):
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("MY_TEST_VAR", "hello_world")
         res = _inspect_variable("MY_TEST_VAR")
         assert res["exists"] is True
         assert res["value"] == "hello_world"
 
 
 def test_inspect_variable_redacted():
-    with patch.dict(os.environ, {"GITHUB_API_TOKEN": "super_secret"}):
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("GITHUB_API_TOKEN", "super_secret")
         res = _inspect_variable("GITHUB_API_TOKEN")
         assert res["status"] == "redacted"
         assert "value" not in res
@@ -107,7 +111,8 @@ def test_env_sentinel_tools():
 
 
 def test_env_sentinel_get():
-    with patch.dict(os.environ, {"OS": "Windows_NT"}):
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("OS", "Windows_NT")
         res = json.loads(env_sentinel({"action": "get", "name": "OS"}))
         assert res["status"] == "success"
         assert "Windows_NT" in res["summary"]
