@@ -65,7 +65,9 @@ _VOCATIVE_END_RE = re.compile(r",\s*(?:zaya|jarvis)[?!.\s]*$", re.IGNORECASE)
 
 _COMMAND_PREFIX_RE = re.compile(
     r"^(open|close|play|pause|stop|mute|unmute|set|check|what|who|when|where|why|how|"
-    r"can you|could you|please|tell me|remind|send|call|search|run|"
+    r"can you|could you|would you|will you|please|tell me|remind|send|call|search|run|"
+    r"go|enter|activate|switch|turn|show|find|create|write|type|save|remember|forget|"
+    r"delete|read|explain|help|summarize|list|lock|restart|shutdown|standby|"
     r"k\s*xa|ke\s*xa|sanchai|khol|banda|batao|sunana|kya)\b",
     re.IGNORECASE,
 )
@@ -80,6 +82,21 @@ _THIRD_PERSON_FOLLOW_RE = re.compile(
     r"^(?:zaya|jarvis)\s+(?:is|was|are|were|in|on|at|has|had|said|did|does|will|would|can't|couldn't)\b",
     re.IGNORECASE,
 )
+
+_DISMISSAL_RE = re.compile(
+    r"^(?:i\s+(?:don'?t|do\s+not)\s+need\s+you|i\s+(?:won'?t|will\s+not)\s+change\s+my\s+mind|"
+    r"leave\s+me\s+alone|never\s*mind|that'?s\s+all|that\s+is\s+all|no\s+thanks|"
+    r"you\s+can\s+stop|stop\s+talking|be\s+quiet|go\s+away|not\s+now|nothing\s+else)\b[.,!\s]*$",
+    re.IGNORECASE,
+)
+
+
+def is_dismissal(text: str) -> bool:
+    """Return True when the owner is closing/dismissing the conversation."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    return bool(_DISMISSAL_RE.match(clean))
 
 
 def is_vocative_wake(text: str) -> bool:
@@ -115,9 +132,23 @@ class ConversationalGate:
         self._last_addressed_at: float = 0.0
         self._last_playback_ended_at: float = 0.0
         self._cooldown_until: float = 0.0
+        self._dismissed_until: float = 0.0
         self._last_event_ts: float = 0.0
         self._active_speaker_id: Optional[str] = None
         self._recent_turns: list[tuple[float, str]] = []
+
+    def close_conversation(self, now: Optional[float] = None, *, dismissal_cooldown_s: float = 15.0) -> None:
+        """Close the active conversation and suppress follow-ups until genuinely addressed again."""
+        ts = now if now is not None else time.time()
+        with self._lock:
+            prev = self._state
+            self._state = GateState.IDLE
+            self._active_speaker_id = None
+            self._last_addressed_at = 0.0
+            self._cooldown_until = ts + self.cooldown_s
+            self._dismissed_until = ts + max(0.0, dismissal_cooldown_s)
+            if prev != GateState.IDLE:
+                bus.publish("voice.gate.state", prev=prev.value, state=GateState.IDLE.value, ts=ts)
 
     @property
     def state(self) -> GateState:
@@ -144,6 +175,7 @@ class ConversationalGate:
         signals: SpeechSignals,
         *,
         policy_allows_action: bool = False,
+        require_wake: bool = True,
     ) -> GateDecision:
         """Evaluate whether speech is directed at Zaya, who is speaking, and if action is authorized.
 
@@ -257,7 +289,56 @@ class ConversationalGate:
                     reason="background_speech_during_playback",
                 )
 
-            # 3. Follow-up participant binding & ambient invalidation
+            # 3. Conversational dismissal / closure (after SPEAKING barge-in check)
+            if is_dismissal(text):
+                was_active = (
+                    self._state in {GateState.ADDRESSED, GateState.LISTENING, GateState.FOLLOW_UP}
+                    or (self._last_addressed_at > 0.0 and (now - self._last_addressed_at) <= self.follow_up_window_s)
+                )
+                already_dismissed = now < self._dismissed_until and not has_wake
+                self._state = GateState.IDLE
+                self._active_speaker_id = None
+                self._last_addressed_at = 0.0
+                self._cooldown_until = now + self.cooldown_s
+                self._dismissed_until = now + 15.0
+                if already_dismissed or not was_active:
+                    return GateDecision(
+                        state=GateState.IDLE,
+                        speaker_identity=speaker_id,
+                        is_addressed=False,
+                        action_authorized=False,
+                        should_respond=False,
+                        should_clarify=False,
+                        cancel_playback=False,
+                        addressee_confidence=0.0,
+                        reason="already_dismissed",
+                    )
+                return GateDecision(
+                    state=GateState.IDLE,
+                    speaker_identity=speaker_id,
+                    is_addressed=True,
+                    action_authorized=False,
+                    should_respond=True,
+                    should_clarify=False,
+                    cancel_playback=True,
+                    addressee_confidence=0.85,
+                    reason="conversation_dismissed",
+                )
+
+            if now < self._dismissed_until and not has_wake:
+                return GateDecision(
+                    state=GateState.IDLE,
+                    speaker_identity=speaker_id,
+                    is_addressed=False,
+                    action_authorized=False,
+                    should_respond=False,
+                    should_clarify=False,
+                    cancel_playback=False,
+                    addressee_confidence=0.0,
+                    reason="dismissed_cooldown_active",
+                )
+
+            # 4. Follow-up participant binding & ambient invalidation
             looks_like_ambient = bool(_AMBIENT_CHATTER_RE.search(text))
             if self._state == GateState.FOLLOW_UP and looks_like_ambient and not has_wake:
                 self._state = GateState.IDLE
@@ -272,7 +353,7 @@ class ConversationalGate:
                 and (now - self._last_addressed_at) <= self.follow_up_window_s
                 and speaker_matches_followup
             )
-            looks_like_command = bool(_COMMAND_PREFIX_RE.match(text))
+            looks_like_command = bool(_COMMAND_PREFIX_RE.match(text)) or text.endswith("?")
 
             score = 0.0
             if has_wake:
@@ -282,6 +363,15 @@ class ConversationalGate:
                 score += 0.35
             if looks_like_command:
                 score += 0.15
+                if (
+                    not require_wake
+                    and not signals.media_playing
+                    and not signals.in_meeting
+                    and not looks_like_ambient
+                    and signals.device_directed_score >= 0.65
+                    and len(text.split()) >= 3
+                ):
+                    score += 0.25
             if signals.visual_attention_score >= 0.6:
                 score += 0.12
             if signals.asr_confidence > 0.0 and signals.asr_confidence < 0.35 and not has_wake:
@@ -292,6 +382,10 @@ class ConversationalGate:
                 score -= 0.25
 
             score = max(0.0, min(1.0, score))
+
+            word_count = len(text.split())
+            if word_count <= 2 and not has_wake and not in_follow_up and not (looks_like_command and signals.device_directed_score >= 0.85):
+                score = min(score, 0.30)
 
             if score >= self.address_threshold:
                 self._state = GateState.ADDRESSED

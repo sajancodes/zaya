@@ -551,6 +551,13 @@ class ZayaLive:
         self._barge_gate           = BargeInGate(SpeechDetector(aggressiveness=2))
         self._barge_speaking       = False
         self._barge_input_blocked  = False
+        self._idle_vad             = SpeechDetector(aggressiveness=1)
+        self._idle_prefix          = deque(maxlen=6)
+        self._idle_speech_until    = 0.0
+        self._standby_entered_at   = 0.0
+        from core.runtime_bridge import get_runtime_bridge
+        self._runtime_bridge       = get_runtime_bridge()
+        self._gate                 = self._runtime_bridge.gate
         self._voice_health         = {}
         # `stream.write()` returns when the buffer accepts the audio, not when the
         # speaker has finished with it, so sound is still in the room after the
@@ -671,8 +678,23 @@ class ZayaLive:
 
         # Standby mode integration
         def _on_standby_enter(reason: str):
-            self.interrupt()
+            self.interrupt(reason="standby")
             self._awake = False
+            self._standby_entered_at = time.monotonic()
+            self._owner_request_pending = False
+            self._owner_turn_pending = False
+            self._input_turn_active = False
+            q_out = getattr(self, 'out_queue', None)
+            if q_out is not None:
+                while True:
+                    try:
+                        q_out.get_nowait()
+                    except Exception:
+                        break
+            try:
+                self._gate.close_conversation(dismissal_cooldown_s=0.0)
+            except Exception:
+                pass
             self.set_speaking(False)
             with self._speaking_lock:
                 self._is_speaking = False
@@ -1762,6 +1784,9 @@ class ZayaLive:
         self._owner_request_pending = False
         self._owner_turn_pending = False
         self._voice_mark('reply_timeout')
+        if is_standby():
+            self.ui.set_state('STANDBY')
+            return
         self.ui.set_state('LISTENING')
         self.ui.write_log('SYS: No spoken answer received yet. I am still listening in the same session; your task will not be restarted.')
 
@@ -2040,10 +2065,9 @@ class ZayaLive:
         if is_standby():
             self._voice_mark('blocked', gate='standby')
             self._block_barge_input(loop)
-            if self._wake_detector is not None:
-                self._wake_detector.feed(indata)
             if self._wake_detector is not None and self._wake_detector.ready:
-                return
+                self._wake_detector.feed(indata)
+            return
         if self._phone_call_active():
             self._voice_mark('blocked', gate='phone-call')
             self._block_barge_input(loop)
@@ -2088,6 +2112,10 @@ class ZayaLive:
         """Run echo and speech analysis off the PortAudio callback thread."""
         if callback_queue is None or callback_queue is not self.out_queue:
             return  # A callback from a closed session must not feed its replacement.
+        if is_standby():
+            self._voice_mark('blocked', gate='standby')
+            self._reset_barge_gate()
+            return
         queue = callback_queue
         level = _pcm_level(np.frombuffer(data, dtype='<i2'))
         self._voice_mark('microphone_analysis', level=round(level, 3))
@@ -2134,6 +2162,22 @@ class ZayaLive:
                 self._tail_until = 0.0
             elif self._echo._hist:
                 self._echo.reset()
+            if not getattr(self, '_turn_input_enabled', False):
+                now_mono = time.monotonic()
+                vad = getattr(self, '_idle_vad', None)
+                prefix = getattr(self, '_idle_prefix', None)
+                speech_detected = bool(vad.feed(data)) if vad is not None else (level >= 0.03)
+                if speech_detected or level >= 0.04:
+                    if now_mono >= getattr(self, '_idle_speech_until', 0.0) and prefix:
+                        packets = list(prefix) + [data]
+                        prefix.clear()
+                    self._idle_speech_until = now_mono + 1.4
+                elif now_mono >= getattr(self, '_idle_speech_until', 0.0) and not getattr(self, '_input_turn_active', False):
+                    if prefix is not None:
+                        prefix.append(data)
+                    self._voice_mark('blocked', gate='vad_idle')
+                    self.ui.set_audio_level(level)
+                    return
         if self.ui.muted or self._phone_active or self._phone_call_active() or (self._wake_enabled and not self._awake):
             return
         if self._ptt_enabled and not self._ptt_held:
@@ -2326,6 +2370,36 @@ class ZayaLive:
             await session.send_tool_response(function_responses=responses)
             await self._flush_pending_vision()
 
+    def _evaluate_turn_gate(self, text: str):
+        """Evaluate an incoming utterance through ConversationalGate before accepting it."""
+        from core.conversational_gate import SpeechSignals, is_vocative_wake
+        media_playing = False
+        try:
+            ws = self._runtime_bridge.world_state.snapshot()
+            media_obs = ws.get("media") or ws.get("media_playback") or {}
+            if isinstance(media_obs, dict):
+                media_playing = bool(media_obs.get("playing") or media_obs.get("active"))
+        except Exception:
+            pass
+        has_vocative = is_vocative_wake(text)
+        remote = bool(getattr(self, '_phone_active', False))
+        return self._gate.evaluate(
+            SpeechSignals(
+                vad_active=True,
+                asr_text=text,
+                asr_confidence=0.85,
+                wake_word_confidence=0.85 if has_vocative else 0.0,
+                echo_similarity=float(getattr(self._echo, 'last_similarity', 0.0)),
+                playback_active=bool(self._is_speaking),
+                device_directed_score=0.90 if remote else (0.45 if (media_playing or self._wake_enabled) else 0.78),
+                speaker_id="owner" if remote else "unknown",
+                speaker_confidence=0.95 if remote else 0.0,
+                media_playing=media_playing,
+            ),
+            policy_allows_action=True,
+            require_wake=bool(self._wake_enabled or media_playing),
+        )
+
     async def _receive_messages(self, workers):
         print("[Zaya] 👂 Recv started")
         session = self.session
@@ -2336,6 +2410,9 @@ class ZayaLive:
         out_buf, in_buf = [], []
         input_row = None
         input_scope = None
+        turn_gate_accepted = False
+        turn_gate_rejected = False
+        turn_dismissed = False
         canceled, seen_calls = set(), set()
 
         try:
@@ -2378,8 +2455,13 @@ class ZayaLive:
                             await self._conversation_write('save_handle', self._resume_handle, self._resume_scope)
 
                     if response.data:
-                        if is_standby():
+                        if is_standby() or turn_gate_rejected:
                             continue
+                        if in_buf and not turn_gate_accepted:
+                            _d_audio = self._evaluate_turn_gate(' '.join(in_buf))
+                            if not _d_audio.should_respond:
+                                continue
+                            turn_gate_accepted = True
                         if getattr(self, '_notification_active', False):
                             self.interrupt()  # The owner's model response takes the speaker back.
                         if self._interrupted:
@@ -2398,6 +2480,13 @@ class ZayaLive:
                         sc = response.server_content
 
                         if sc.output_transcription and sc.output_transcription.text:
+                            if is_standby() or turn_gate_rejected:
+                                continue
+                            if in_buf and not turn_gate_accepted:
+                                _d_out = self._evaluate_turn_gate(' '.join(in_buf))
+                                if not _d_out.should_respond:
+                                    continue
+                                turn_gate_accepted = True
                             txt = _clean_transcript(sc.output_transcription.text)
                             if not txt:
                                 continue
@@ -2423,52 +2512,66 @@ class ZayaLive:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 if is_standby():
-                                    if check_wake_word(txt):
-                                        exit_standby(reason=f"wake word 'Zaya' detected in speech")
-                                    else:
-                                        self.interrupt()
-                                        in_buf.clear()
-                                        out_buf.clear()
-                                        input_row = None
-                                        input_scope = None
-                                        continue
-                                self._interrupted = False
+                                    self.interrupt(reason="standby_drop")
+                                    in_buf.clear()
+                                    out_buf.clear()
+                                    input_row = None
+                                    input_scope = None
+                                    turn_gate_accepted = False
+                                    turn_gate_rejected = True
+                                    turn_dismissed = False
+                                    continue
                                 in_buf.append(txt)
                                 current_speech = ' '.join(in_buf)
-                                input_row = await self._conversation_write('record', 'user', current_speech, input_row)
-                                # Which body is speaking? The phone microphone is
-                                # an authenticated remote interface, and saying so
-                                # keeps the audit trail and the tool source honest.
-                                from core.execution_policy import (TRUST_LOCAL_OWNER,
-                                                                   TRUST_AUTHENTICATED_REMOTE_OWNER)
-                                self._begin_owner_goal(
-                                    current_speech,
-                                    scope=input_scope,
-                                    trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                                           else TRUST_LOCAL_OWNER))
-                                input_scope = self._operator_scope
-                                self._last_user_speech = time.monotonic()
+                                _gate_dec = self._evaluate_turn_gate(current_speech)
+                                if _gate_dec.should_respond:
+                                    turn_gate_accepted = True
+                                    turn_gate_rejected = False
+                                    if _gate_dec.reason == "conversation_dismissed":
+                                        turn_dismissed = True
+                                    self._interrupted = False
+                                    input_row = await self._conversation_write('record', 'user', current_speech, input_row)
+                                    # Which body is speaking? The phone microphone is
+                                    # an authenticated remote interface, and saying so
+                                    # keeps the audit trail and the tool source honest.
+                                    from core.execution_policy import (TRUST_LOCAL_OWNER,
+                                                                       TRUST_AUTHENTICATED_REMOTE_OWNER)
+                                    if _gate_dec.action_authorized:
+                                        self._begin_owner_goal(
+                                            current_speech,
+                                            scope=input_scope,
+                                            trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
+                                                   else TRUST_LOCAL_OWNER))
+                                        input_scope = self._operator_scope
+                                    self._last_user_speech = time.monotonic()
 
-                                # Fast cue and custom trigger reflex check
-                                cue_mgr = getattr(self, '_cue_manager', None)
-                                if cue_mgr and cue_mgr.has_armed_cue():
-                                    matched_cue, params = cue_mgr.evaluate(text=current_speech)
-                                    if matched_cue:
-                                        print(f"[Zaya] 🎯 Armed cue triggered: {matched_cue.id} -> {matched_cue.tool_name}")
-                                        self.interrupt()
-                                        workers.create_task(self._run_tool_direct(matched_cue.tool_name, params, owner_goal=current_speech))
-                                        self.ui.write_log(f"Zaya: Triggered {matched_cue.tool_name} on your mark.")
-                                elif cue_mgr:
-                                    setup = cue_mgr.detect_cue_intent(current_speech)
-                                    if setup:
-                                        cue_mgr.arm_cue(
-                                            trigger_type=setup["trigger_type"],
-                                            tool_name=setup["tool_name"],
-                                            parameters=setup["parameters"],
-                                            ack_phrase=setup["ack_phrase"],
-                                        )
-                                        print(f"[Zaya] 🎯 Cue armed via speech: {setup['parameters'].get('source')}")
-                                        self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
+                                    # Fast cue and custom trigger reflex check
+                                    cue_mgr = getattr(self, '_cue_manager', None)
+                                    if cue_mgr and cue_mgr.has_armed_cue():
+                                        matched_cue, params = cue_mgr.evaluate(text=current_speech)
+                                        if matched_cue:
+                                            print(f"[Zaya] 🎯 Armed cue triggered: {matched_cue.id} -> {matched_cue.tool_name}")
+                                            self.interrupt()
+                                            workers.create_task(self._run_tool_direct(matched_cue.tool_name, params, owner_goal=current_speech))
+                                            self.ui.write_log(f"Zaya: Triggered {matched_cue.tool_name} on your mark.")
+                                    elif cue_mgr:
+                                        setup = cue_mgr.detect_cue_intent(current_speech)
+                                        if setup:
+                                            cue_mgr.arm_cue(
+                                                trigger_type=setup["trigger_type"],
+                                                tool_name=setup["tool_name"],
+                                                parameters=setup["parameters"],
+                                                ack_phrase=setup["ack_phrase"],
+                                            )
+                                            print(f"[Zaya] 🎯 Cue armed via speech: {setup['parameters'].get('source')}")
+                                            self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
+                                elif _gate_dec.reason in (
+                                    "already_dismissed",
+                                    "dismissed_cooldown_active",
+                                    "suppressed_self_playback_echo",
+                                    "background_speech_during_playback",
+                                ):
+                                    turn_gate_rejected = True
 
                         if getattr(sc, 'generation_complete', False) or getattr(sc, 'waiting_for_input', False):
                             self._owner_request_pending = False
@@ -2489,10 +2592,33 @@ class ZayaLive:
                                 input_row = None
                                 input_scope = None
                                 out_buf = []
+                                turn_gate_accepted = False
+                                turn_gate_rejected = False
+                                turn_dismissed = False
                                 self._visemes.reset()
                                 continue
 
                             full_in = " ".join(in_buf).strip()
+                            if full_in and not turn_gate_accepted:
+                                _final_dec = self._evaluate_turn_gate(full_in)
+                                if _final_dec.should_respond:
+                                    turn_gate_accepted = True
+                                    if _final_dec.reason == "conversation_dismissed":
+                                        turn_dismissed = True
+                                else:
+                                    turn_gate_rejected = True
+
+                            if turn_gate_rejected or is_standby():
+                                in_buf = []
+                                input_row = None
+                                input_scope = None
+                                out_buf = []
+                                turn_gate_accepted = False
+                                turn_gate_rejected = False
+                                turn_dismissed = False
+                                self._visemes.reset()
+                                continue
+
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
@@ -2506,6 +2632,14 @@ class ZayaLive:
                             in_buf = []
                             input_row = None
                             input_scope = None
+                            if turn_dismissed:
+                                self._gate.close_conversation()
+                            elif full_in:
+                                from core.conversational_gate import GateState
+                                self._gate.transition(GateState.FOLLOW_UP)
+                            turn_gate_accepted = False
+                            turn_gate_rejected = False
+                            turn_dismissed = False
 
                             full_out = " ".join(out_buf).strip()
                             # Second line of defence: even if a repeat slips
@@ -2543,8 +2677,14 @@ class ZayaLive:
                                 asyncio.create_task(_cam_close())
 
                     if response.tool_call:
-                        if is_standby():
+                        if is_standby() or turn_gate_rejected:
                             continue
+                        if in_buf and not turn_gate_accepted:
+                            _d_tool = self._evaluate_turn_gate(' '.join(in_buf))
+                            if not (_d_tool.should_respond and _d_tool.action_authorized):
+                                turn_gate_rejected = True
+                                continue
+                            turn_gate_accepted = True
                         self._owner_turn_pending = True
                         calls = []
                         for fc in response.tool_call.function_calls or []:
@@ -3405,9 +3545,13 @@ class ZayaLive:
                         # is the whole point, and it is invisible otherwise.
                         self.ui.write_log("SYS: Reconnected — conversation restored.")
 
-                    # Wake word: if enabled, come up ASLEEP (mic gated, silent)
-                    # until the user says "Hey Zaya" or taps wake in the UI.
-                    if self._wake_enabled:
+                    # Wake word / Standby: preserve standby across reconnects, otherwise
+                    # if wake word is enabled, come up ASLEEP until woken.
+                    if is_standby():
+                        self._awake = False
+                        self.ui.set_state("STANDBY")
+                        self.ui.write_log("SYS: Standby mode active — listening exclusively for 'Zaya'.")
+                    elif self._wake_enabled:
                         self._ensure_wake_detector()
                         self._awake = False
                         self.ui.set_state("SLEEPING")

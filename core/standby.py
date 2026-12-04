@@ -26,9 +26,13 @@ _standby_reason: str = ""
 _enter_callbacks: list[Callable[[str], None]] = []
 _exit_callbacks: list[Callable[[str], None]] = []
 
-# Wake word pattern matching 'Zaya' (with optional prefixes/suffixes like 'Hey Zaya', 'Wake up Zaya')
+# Wake word pattern matching direct vocative addressing of 'Zaya' (NOT third-person mentions)
 WAKE_WORD_PATTERN = re.compile(
-    r"\b(zaya|hey\s+zaya|ok\s+zaya|wake\s+up\s+zaya|zaya\s+wake\s+up|hello\s+zaya)\b",
+    r"^(?:hey|ok|okay|hi|yo|hello|namaste|wake\s+up)?\s*zaya(?:\s+wake\s+up)?(?:[,:!\s?]|$)|,\s*zaya[?!.\s]*$",
+    re.IGNORECASE,
+)
+_THIRD_PERSON_ZAYA_RE = re.compile(
+    r"^zaya\s+(?:is|was|are|were|in|on|at|has|had|said|did|does|will|would|can't|couldn't)\b",
     re.IGNORECASE,
 )
 
@@ -51,10 +55,13 @@ def get_standby_info() -> dict:
 
 
 def check_wake_word(text: str) -> bool:
-    """Check if the provided text contains the wake word 'Zaya'."""
-    if not text:
+    """Check if the provided text directly addresses 'Zaya' as a wake word."""
+    clean = (text or "").strip()
+    if not clean:
         return False
-    return bool(WAKE_WORD_PATTERN.search(text))
+    if _THIRD_PERSON_ZAYA_RE.match(clean):
+        return False
+    return bool(WAKE_WORD_PATTERN.search(clean))
 
 
 def enter_standby(reason: str = "requested") -> bool:

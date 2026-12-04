@@ -145,3 +145,101 @@ def test_barge_in_rejects_unknown_speaker_without_wake_and_stale_timestamp():
     )
     assert stale.reason == "stale_out_of_order_timestamp"
     assert stale.should_respond is False
+
+
+def test_unrelated_media_fragments_suppressed_and_direct_commands_accepted():
+    gate = ConversationalGate()
+    unrelated = [
+        "If you're on the network",
+        "lo que se han propuesto",
+        "mange banane",
+        "Iski jankari mujhe jaldi",
+        "Intel",
+        "college",
+        "partita",
+        "lo",
+        "Zaya is a cool assistant",
+    ]
+    for idx, text in enumerate(unrelated):
+        dec = gate.evaluate(
+            SpeechSignals(
+                asr_text=text,
+                asr_confidence=0.85,
+                device_directed_score=0.78,
+                timestamp=300.0 + idx,
+            ),
+            policy_allows_action=True,
+            require_wake=False,
+        )
+        assert dec.should_respond is False, f"Should suppress {text!r}"
+        assert dec.action_authorized is False, f"Should not authorize {text!r}"
+
+    # Direct owner command without wake word works in active listening when no media is playing
+    cmd = gate.evaluate(
+        SpeechSignals(
+            asr_text="What am I doing right now?",
+            asr_confidence=0.9,
+            device_directed_score=0.78,
+            timestamp=320.0,
+        ),
+        policy_allows_action=True,
+        require_wake=False,
+    )
+    assert cmd.should_respond is True
+    assert cmd.action_authorized is True
+
+    # Same command without wake word is suppressed when media is playing
+    gate2 = ConversationalGate()
+    cmd_media = gate2.evaluate(
+        SpeechSignals(
+            asr_text="What am I doing right now?",
+            asr_confidence=0.9,
+            device_directed_score=0.45,
+            media_playing=True,
+            timestamp=325.0,
+        ),
+        policy_allows_action=True,
+        require_wake=True,
+    )
+    assert cmd_media.should_respond is False
+
+
+def test_conversational_dismissal_closes_and_stays_silent():
+    gate = ConversationalGate()
+    gate.evaluate(
+        SpeechSignals(
+            asr_text="Hey Zaya, check my calendar",
+            asr_confidence=0.9,
+            wake_word_confidence=0.9,
+            device_directed_score=0.85,
+            timestamp=400.0,
+        ),
+        policy_allows_action=True,
+    )
+    d1 = gate.evaluate(
+        SpeechSignals(
+            asr_text="I don't need you.",
+            asr_confidence=0.9,
+            device_directed_score=0.8,
+            timestamp=402.0,
+        ),
+        policy_allows_action=True,
+        require_wake=False,
+    )
+    assert d1.should_respond is True
+    assert d1.reason == "conversation_dismissed"
+    assert gate.state == GateState.IDLE
+
+    # Second dismissal / remark must remain completely silent
+    d2 = gate.evaluate(
+        SpeechSignals(
+            asr_text="I won't change my mind.",
+            asr_confidence=0.9,
+            device_directed_score=0.8,
+            timestamp=404.0,
+        ),
+        policy_allows_action=True,
+        require_wake=False,
+    )
+    assert d2.should_respond is False
+    assert d2.reason == "already_dismissed"

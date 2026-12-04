@@ -89,6 +89,8 @@ def test_check_wake_word_matching():
     assert check_wake_word("turn off the screen") is False
     assert check_wake_word("") is False
     assert check_wake_word("zayam") is False  # Word boundary check
+    assert check_wake_word("I was talking about Zaya") is False
+    assert check_wake_word("Zaya is a helpful assistant") is False
 
 
 def test_fast_reflex_matches_standby_mode():
