@@ -52,6 +52,21 @@ class TestMemoryConsolidation:
         assert len(theme_mem) == 1
         assert "Dark mode" in theme_mem[0].value
 
+    def test_concurrent_remember_is_preserved_when_consolidation_conflicts(self, tmp_path, monkeypatch):
+        brain = PersonalMemoryBrain(storage_path=tmp_path / "mem.json", knowledge_path=tmp_path / "know.json")
+        brain.remember("Temporary", "Temporary note for now", "fact", explicit_consent=True)
+        original = brain.replace_all_memories
+
+        def replace(items, *, expected):
+            brain.remember("New preference", "Tea", "preference", explicit_consent=True)
+            original(items, expected=expected)
+
+        monkeypatch.setattr(brain, "replace_all_memories", replace)
+        engine = MemoryConsolidationEngine(brain=brain)
+        with pytest.raises(RuntimeError, match="Memories changed"):
+            engine.consolidate()
+        assert {item.key for item in brain.get_all_memories()} == {"Temporary", "New preference"}
+
     def test_dry_run_does_not_modify_storage(self, tmp_path):
         brain = PersonalMemoryBrain(
             storage_path=tmp_path / "mem.json",
