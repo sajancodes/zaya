@@ -16,6 +16,7 @@ from core.execution_policy import set_trust, TRUST_LOCAL_OWNER, TRUST_UNKNOWN
 def clean_ear_safety_state(tmp_path, monkeypatch):
     test_cfg = tmp_path / "ear_safety.json"
     monkeypatch.setattr("actions.ear_safety._CONFIG_PATH", test_cfg)
+    monkeypatch.setattr("actions.focus_mode._set_windows_quiet_hours_state", MagicMock())
     set_trust(TRUST_LOCAL_OWNER)
     yield
     set_trust(TRUST_LOCAL_OWNER)
@@ -67,7 +68,8 @@ def test_ear_safety_whisper_mode():
         res = json.loads(ear_safety({"action": "whisper"}))
         assert res["status"] == "success"
         assert "Whisper Mode activated" in res["summary"]
-        assert res["ceiling"] == 25
+        assert res["volume_percent"] == 15
+        assert res["ceiling"] == 15
         mock_set.assert_called_once_with(15)
 
 
