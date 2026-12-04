@@ -46,3 +46,40 @@ jobs:
       - run: npm ci
       - run: npm audit --audit-level=high
       - run: npm run build
+  javascript:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - directory: server/zaya-node-backend
+            check: npm test
+          - directory: bridge/whatsapp
+            check: node --test
+          - directory: spatial_renderer
+            check: npm run build
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ matrix.directory }}/package-lock.json
+      - run: npm ci
+      - run: ${{ matrix.check }}
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: bash gradlew :app:testReleaseUnitTest --console=plain --max-workers=2
