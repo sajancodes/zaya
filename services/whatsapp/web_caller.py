@@ -28,6 +28,12 @@ WHATSAPP_WEB_URL = "https://web.whatsapp.com"
 
 def find_brave_executable() -> Optional[Path]:
     """Find the Brave browser binary on Windows or system PATH."""
+    override = os.environ.get("ZAYA_BRAVE_PATH")
+    if override:
+        override_path = Path(override)
+        if override_path.is_file():
+            return override_path.resolve()
+
     candidates = [
         Path(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
         Path(r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe"),

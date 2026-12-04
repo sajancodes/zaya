@@ -576,7 +576,7 @@ class WhatsAppService:
                 candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                 newest = candidates[0]
                 if (now - newest.stat().st_mtime) < 14400:
-                    return newest, False, newest.name
+                    return newest.resolve(), False, newest.name
 
             # Take a fresh screenshot
             desktop = Path.home() / "Desktop" if (Path.home() / "Desktop").is_dir() else Path.home()
@@ -586,10 +586,10 @@ class WhatsAppService:
                 import pyautogui
                 img = pyautogui.screenshot()
                 img.save(str(shot_path), format="PNG")
-                return shot_path, False, shot_path.name
+                return shot_path.resolve(), False, shot_path.name
             except Exception:
                 if candidates:
-                    return candidates[0], False, candidates[0].name
+                    return candidates[0].resolve(), False, candidates[0].name
                 raise FileNotFoundError("Could not find or capture a screenshot.")
 
         # 2. File / Directory resolution

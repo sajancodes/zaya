@@ -13,12 +13,27 @@ from services.whatsapp.web_caller import (
 from core.fast_reflex import fast_reflex, FastReflexResult
 
 
-def test_find_brave_executable():
-    """Verify Brave executable discovery returns a valid path on this machine."""
+def test_find_brave_executable(tmp_path, monkeypatch):
+    """Verify Brave executable discovery works deterministically across environments."""
+    fake_brave_dir = tmp_path / "BraveSoftware" / "Brave-Browser" / "Application"
+    fake_brave_dir.mkdir(parents=True)
+    fake_brave = fake_brave_dir / "brave.exe"
+    fake_brave.write_bytes(b"MZ")
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("ZAYA_BRAVE_PATH", str(fake_brave))
     brave_path = find_brave_executable()
-    assert brave_path is not None
+    assert brave_path == fake_brave.resolve()
     assert brave_path.is_file()
     assert "brave" in brave_path.name.lower()
+
+    # Without override or installed binary, returns None cleanly
+    monkeypatch.delenv("ZAYA_BRAVE_PATH", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "missing"))
+    with patch("services.whatsapp.web_caller.Path.is_file", return_value=False), patch(
+        "services.whatsapp.web_caller.shutil.which", return_value=None
+    ):
+        assert find_brave_executable() is None
 
 
 def test_brave_profile_dir():
