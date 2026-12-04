@@ -105,7 +105,7 @@ class TestGuiRegressionFailureReplay(unittest.TestCase):
         with patch("actions.computer_control._click", return_value="Clicked (100, 100)"), \
              patch("actions.computer_control.pyautogui.screenshot") as mock_ss, \
              patch("actions.computer_control._find_via_ocr", return_value=(450, 250)), \
-             patch("actions.computer_control._find_via_uia", return_value=None), \
+             patch("actions.computer_control._find_via_uia", return_value=None) as mock_uia, \
              patch("time.sleep"):
 
             mock_ss.return_value.size = (1920, 1080)
@@ -117,6 +117,7 @@ class TestGuiRegressionFailureReplay(unittest.TestCase):
                 "timeout": 1.0,
             })
 
+            mock_uia.assert_not_called()
             self.assertIn("verified post-condition", res)
             self.assertIn("What's on your mind?", res)
 
