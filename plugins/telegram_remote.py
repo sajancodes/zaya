@@ -1120,7 +1120,9 @@ def _deliver(player, text: str) -> bool:
                 time.sleep(0.3)
     except Exception:
         pass
-    fn(text)
+    from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER
+
+    fn(text, trust=TRUST_AUTHENTICATED_REMOTE_OWNER)
     return True
 
 
@@ -1475,7 +1477,7 @@ def _handle(player, msg: dict, token: str) -> None:
     # In a private chat the sender and the chat are the same account. Anything
     # else is a shape this bridge was not designed around, so it is refused
     # rather than reasoned about.
-    if frm.get("id") is not None and frm.get("id") != chat_id:
+    if frm.get("id") != chat_id:
         return
     # Three shapes get in: something typed, something said, and something sent.
     # The last two are only considered when the helper is present to turn them
@@ -1497,29 +1499,30 @@ def _handle(player, msg: dict, token: str) -> None:
 
     # -- replay walls: the start floor first, then freshness ------------------
     ts = msg.get("date")
-    if isinstance(ts, (int, float)):
-        floor = _state.get("floor_ts", 0.0)
-        if floor and ts < floor - _START_GRACE:
-            return
-        age = _now() - ts
-        if age > _MAX_AGE or age < -_FUTURE_SKEW:
-            # Never in silence. This is the one wall that can reject a perfectly
-            # legitimate message because of something outside Telegram entirely,
-            # so it has to be able to say so — throttled, and naming the clock
-            # when that is what did it.
-            now = time.monotonic()
-            if now - _state.get("stale_at", 0.0) > _REFUSE_NOTICE:
-                _state["stale_at"] = now
-                skew = _state.get("skew", 0.0)
-                if abs(skew) > _FUTURE_SKEW:
-                    _log(player, f"SYS: Telegram remote dropped a message — this "
-                                 f"computer's clock is {abs(skew):.0f}s "
-                                 f"{'behind' if skew < 0 else 'ahead of'} Telegram's. "
-                                 f"Fix the system clock.")
-                else:
-                    _log(player, f"SYS: Telegram remote dropped a message that was "
-                                 f"{abs(age):.0f}s old.")
-            return
+    if type(ts) is not int:
+        return
+    floor = _state.get("floor_ts", 0.0)
+    if floor and ts < floor - _START_GRACE:
+        return
+    age = _now() - ts
+    if age > _MAX_AGE or age < -_FUTURE_SKEW:
+        # Never in silence. This is the one wall that can reject a perfectly
+        # legitimate message because of something outside Telegram entirely,
+        # so it has to be able to say so — throttled, and naming the clock
+        # when that is what did it.
+        now = time.monotonic()
+        if now - _state.get("stale_at", 0.0) > _REFUSE_NOTICE:
+            _state["stale_at"] = now
+            skew = _state.get("skew", 0.0)
+            if abs(skew) > _FUTURE_SKEW:
+                _log(player, f"SYS: Telegram remote dropped a message — this "
+                             f"computer's clock is {abs(skew):.0f}s "
+                             f"{'behind' if skew < 0 else 'ahead of'} Telegram's. "
+                             f"Fix the system clock.")
+            else:
+                _log(player, f"SYS: Telegram remote dropped a message that was "
+                             f"{abs(age):.0f}s old.")
+        return
 
     # -- rate limit, ahead of the allowlist so pairing is covered too ---------
     if not _rate_ok(chat_id):
