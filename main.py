@@ -2587,6 +2587,16 @@ class ZayaLive:
                                         turn_dismissed = True
                                     self._interrupted = False
                                     self._last_user_speech = time.monotonic()
+                                    if _gate_dec.action_authorized:
+                                        from core.execution_policy import (TRUST_LOCAL_OWNER,
+                                                                           TRUST_AUTHENTICATED_REMOTE_OWNER)
+                                        self._begin_owner_goal(
+                                            current_speech,
+                                            scope=input_scope,
+                                            trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
+                                                   else TRUST_LOCAL_OWNER),
+                                        )
+                                        input_scope = self._operator_scope
 
                                     # Fast cue and custom trigger reflex check (only when authorized)
                                     cue_mgr = getattr(self, '_cue_manager', None)
@@ -2746,17 +2756,18 @@ class ZayaLive:
                                     turn_gate_rejected = True
                                     continue
                                 turn_gate_accepted = True
-                                from core.execution_policy import (TRUST_LOCAL_OWNER,
-                                                                   TRUST_AUTHENTICATED_REMOTE_OWNER)
-                                self._begin_owner_goal(
-                                    ' '.join(in_buf),
-                                    scope=input_scope,
-                                    trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                                           else TRUST_LOCAL_OWNER),
-                                )
-                                input_scope = self._operator_scope
                             else:
                                 continue
+                        if input_scope is None and in_buf:
+                            from core.execution_policy import (TRUST_LOCAL_OWNER,
+                                                               TRUST_AUTHENTICATED_REMOTE_OWNER)
+                            self._begin_owner_goal(
+                                ' '.join(in_buf),
+                                scope=input_scope,
+                                trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
+                                       else TRUST_LOCAL_OWNER),
+                            )
+                            input_scope = self._operator_scope
                         self._owner_turn_pending = True
                         calls = []
                         for fc in response.tool_call.function_calls or []:
