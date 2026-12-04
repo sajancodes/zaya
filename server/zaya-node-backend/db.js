@@ -113,9 +113,10 @@ class ServerStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
       ON CONFLICT(message_id) DO UPDATE SET
         text = excluded.text,
+        ai_generated = MAX(messages.ai_generated, excluded.ai_generated),
         synced_to_desktop = 0
-      WHERE messages.text IS NOT excluded.text
-        AND messages.chat_id = excluded.chat_id
+      WHERE messages.chat_id = excluded.chat_id AND messages.direction = excluded.direction
+        AND (messages.text IS NOT excluded.text OR messages.ai_generated < excluded.ai_generated)
     `);
     const { changes } = stmt.run(messageId, chatId, senderId, direction, text, ts, replyToId, aiGenerated ? 1 : 0);
     if (changes === 0) return false;
@@ -130,12 +131,18 @@ class ServerStore {
     return true;
   }
 
+  canReplyOffline(chatId, messageId) {
+    if (this.isOwnerOnline()) return false;
+    const latest = this.getRecentChatMessages(chatId, 1)[0];
+    return latest?.direction === 'incoming' && latest.message_id === messageId;
+  }
+
   getRecentChatMessages(chatId, limit = 50) {
     const stmt = this.db.prepare(`
       SELECT message_id, chat_id, sender_id, direction, text, timestamp, reply_to_id, ai_generated
       FROM messages
       WHERE chat_id = ?
-      ORDER BY timestamp DESC
+      ORDER BY timestamp DESC, rowid DESC
       LIMIT ?
     `);
     const rows = stmt.all(chatId, limit);

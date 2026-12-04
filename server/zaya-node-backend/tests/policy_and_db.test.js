@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fastGreetingReflex, canReplyToConversation } from '../policy.js';
 process.env.DB_PATH = ':memory:';
+const { fastGreetingReflex, canReplyToConversation } = await import('../policy.js');
 const { store } = await import('../db.js');
 
 test('fastGreetingReflex: handles standard greeting with offline note', () => {
@@ -114,4 +114,32 @@ test('db: replaying an acknowledged message does not queue it for another sync',
   assert.ok(!store.getUnsyncedMessages().some(row => row.message_id === event.messageId));
   assert.equal(store.saveMessage({ ...event, text: 'Edited' }), true);
   assert.ok(store.getUnsyncedMessages().some(row => row.message_id === event.messageId && row.text === 'Edited'));
+});
+
+test('db: a pending offline reply becomes stale after takeover or a new message', () => {
+  store.recordHeartbeat('desktop_main', [], 'offline');
+  const event = {
+    messageId: 'pending-reply', chatId: 'offline-guard', senderId: 'peer',
+    direction: 'incoming', text: 'question', timestamp: 200,
+  };
+  store.saveMessage(event);
+  assert.equal(store.canReplyOffline(event.chatId, event.messageId), true);
+  store.recordHeartbeat('desktop_main', [], 'online');
+  assert.equal(store.canReplyOffline(event.chatId, event.messageId), false);
+  store.recordHeartbeat('desktop_main', [], 'offline');
+  store.saveMessage({ ...event, messageId: 'owner-takeover', direction: 'outgoing', timestamp: 201 });
+  assert.equal(store.canReplyOffline(event.chatId, event.messageId), false);
+  store.saveMessage({ ...event, messageId: 'latest-question', timestamp: 202 });
+  assert.equal(store.canReplyOffline(event.chatId, event.messageId), false);
+});
+
+test('db: a provider echo can be upgraded to AI attribution after confirmation', () => {
+  const event = {
+    messageId: 'echo-receipt', chatId: 'echo-chat', senderId: 'me',
+    direction: 'outgoing', text: 'reply', timestamp: 203,
+  };
+  store.saveMessage(event);
+  assert.equal(store.saveMessage({ ...event, aiGenerated: 1 }), true);
+  assert.equal(store.saveMessage(event), false);
+  assert.equal(store.getRecentChatMessages(event.chatId, 1)[0].ai_generated, 1);
 });
