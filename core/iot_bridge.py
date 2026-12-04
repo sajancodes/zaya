@@ -611,18 +611,10 @@ class IoTBridge:
         # Shared result reconciled by the background thread when available.
         async_result: dict[str, Any] = {"done": False, "local": False, "tuya": False, "ha": False}
 
-        # Update in-memory state immediately, mutating only the DP actually sent.
-        now_ts = time.time()
-        with self._lock:
-            tuya_dps = dev.attributes.get("tuya_dps")
-            if resolved_dp_code and isinstance(tuya_dps, dict):
-                tuya_dps[resolved_dp_code] = (new_state == "on")
-            dev.state = new_state
-            clean_attrs = {k: v for k, v in attrs.items() if k not in {"channel", "dp_code"}}
-            dev.attributes.update(clean_attrs)
-            dev.updated_at = now_ts
-
+        requested_at = time.time()
         tuya_id = str(dev.attributes.get("tuya_device_id") or "").strip()
+        has_home_assistant = bool(self.ha_url and self.ha_token)
+        simulated = not tuya_id and not has_home_assistant
 
         def _dispatch_network_and_save() -> tuple[bool, bool, bool]:
             local_ok = False
@@ -635,20 +627,28 @@ class IoTBridge:
                         tuya_ok = self._dispatch_tuya_control(dev, new_state, dict(attrs))
                     except Exception as exc:
                         logger.warning("Tuya cloud control failed for %s: %s", clean_id, exc)
-            if self.ha_url and self.ha_token:
+            if has_home_assistant:
                 ha_ok = self._forward_ha_service(dev.domain, action, clean_id, dict(attrs))
-            try:
-                self._save_devices()
-            except Exception as exc:
-                # Async dispatch must never raise out of its background thread.
-                logger.warning("Could not persist IoT device state for %s: %s", clean_id, exc)
+            if simulated or local_ok or tuya_ok or ha_ok:
+                with self._lock:
+                    if self._devices.get(clean_id) is dev and dev.updated_at <= requested_at:
+                        tuya_dps = dev.attributes.get("tuya_dps")
+                        if resolved_dp_code and isinstance(tuya_dps, dict):
+                            tuya_dps[resolved_dp_code] = (new_state == "on")
+                        dev.state = new_state
+                        dev.attributes.update({key: value for key, value in attrs.items() if key not in {"channel", "dp_code"}})
+                        dev.updated_at = requested_at
+                        try:
+                            self._save_devices()
+                        except OSError as exc:
+                            logger.warning("Could not persist IoT device state for %s: %s", clean_id, exc)
             async_result.update(done=True, local=local_ok, tuya=tuya_ok, ha=ha_ok)
             return local_ok, tuya_ok, ha_ok
 
         local_success = False
         tuya_success = False
         ha_success = False
-        if async_dispatch:
+        if async_dispatch and not simulated:
             threading.Thread(
                 target=_dispatch_network_and_save,
                 daemon=True,
@@ -677,7 +677,9 @@ class IoTBridge:
             "ha_dispatched": ha_success,
             "async_dispatched": async_dispatch,
             "async_pending": async_dispatch and not async_result.get("done"),
-            "success": local_success or tuya_success or ha_success,
+            "success": simulated or local_success or tuya_success or ha_success,
+            "simulated": simulated,
+            "requested_state": new_state,
             "updated_at": dev.updated_at,
         }
 

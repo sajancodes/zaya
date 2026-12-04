@@ -1663,11 +1663,18 @@ class FastReflexRouter:
 
         res = bridge.control_device(resolved_target, action=action, attributes=attrs, async_dispatch=True)
         label = res.get("channel_label") or res.get("name") or resolved_target
-        state_word = str(res.get("state", "updated")).upper()
+        if res.get("async_pending"):
+            ack = f"{label.capitalize()} command queued, sir."
+        elif not res.get("success"):
+            ack = f"I couldn't control {label}, sir."
+        elif res.get("simulated"):
+            ack = f"Simulated {label}: {res['state']}."
+        else:
+            ack = f"{label.capitalize()} command accepted, sir."
         return FastReflexResult(
             matched=True,
             intent="SMART_HOME_CONTROL",
-            ack=f"{label.capitalize()} {state_word.lower()}, sir.",
+            ack=ack,
             tool_name="smart_home",
             arguments={"action": action, "entity_id": resolved_target, **attrs},
             data=res,

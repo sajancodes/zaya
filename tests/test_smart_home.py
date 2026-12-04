@@ -399,7 +399,21 @@ def test_fast_reflex_smart_home_sub_millisecond(monkeypatch, tmp_path):
     assert sent_commands[-1] == ("bff_4ch", [{"code": "switch_1", "value": True}])
 
     res_fan = fast_reflex.handle("turn off the fan")
-    assert res_fan is not None and res_fan.data["channel"] == 2 and res_fan.data["state"] == "off"
+    assert res_fan is not None and res_fan.data["channel"] == 2 and res_fan.data["requested_state"] == "off"
 
     res_ch4 = fast_reflex.handle("switch 4 off")
-    assert res_ch4 is not None and res_ch4.data["channel"] == 4 and res_ch4.data["state"] == "off"
+    assert res_ch4 is not None and res_ch4.data["channel"] == 4 and res_ch4.data["requested_state"] == "off"
+
+
+
+def test_failed_network_control_preserves_last_confirmed_state(temp_iot_bridge, monkeypatch):
+    bridge = temp_iot_bridge
+    bridge.register_device("switch.lab", initial_state="off", attributes={"tuya_device_id": "fixture-device"})
+    monkeypatch.setattr(bridge, "_dispatch_tuya_local_control", lambda *_: False)
+
+    result = bridge.control_device("switch.lab", action="turn_on")
+
+    assert not result["success"]
+    assert result["state"] == "off"
+    assert result["requested_state"] == "on"
+    assert bridge.get_device("switch.lab").state == "off"
