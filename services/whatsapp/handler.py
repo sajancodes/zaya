@@ -89,7 +89,7 @@ class ReplyWorker:
         mode = chat_row.get('mode', 'observe')
         if mode == 'auto':
             return True
-        if chat_row.get('chat_type') == 'dm' and mode not in {'paused', 'observe'}:
+        if chat_row.get('chat_type') == 'dm' and mode not in {'paused', 'observe', 'draft'}:
             if hasattr(self.store, 'global_mode') and self.store.global_mode() == 'auto':
                 return True
         return False
@@ -277,7 +277,9 @@ class ReplyWorker:
                 except TypeError:
                     generated = self.generator(message, reply_context)
             latest = self.store.chat(message.chat_id)
-            if (self.closed or not self._is_auto_mode(latest) or latest['started_at'] != state['started_at']
+            draft_only = state.get('mode') == 'draft'
+            can_prepare = latest.get('mode') == 'draft' if draft_only else self._is_auto_mode(latest)
+            if (self.closed or not can_prepare or latest['started_at'] != state['started_at']
                     or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
                 return True
             if self._incoming_version(message.chat_id) != watermark:
@@ -305,10 +307,13 @@ class ReplyWorker:
                 reply_to = None
             reply = 'Zaya · Sajan Rai’s AI assistant:\n' + reply
             self.store.save_draft(message.message_id, reply)
+            if draft_only:
+                return True
             # Owner may pause or reply while the model is generating. Re-read
             # authoritative mode immediately before any transport side effect.
             latest = self.store.chat(message.chat_id)
-            if self.closed or not self._is_auto_mode(latest) or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']:
+            if (self.closed or not self._is_auto_mode(latest) or latest['started_at'] != state['started_at']
+                    or latest['last_manual_owner_message_at'] != state['last_manual_owner_message_at']):
                 return True
             result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
             bus.publish('whatsapp.message.sent' if result.status == 'success' else 'tool.failed',
