@@ -47,7 +47,10 @@ class InstagramWebhookHandler(BaseHTTPRequestHandler):
         verify_token = params.get("hub.verify_token", [""])[0]
         challenge = params.get("hub.challenge", [""])[0]
 
-        if hub_mode == "subscribe" and verify_token == self.server_config.verify_token:
+        expected_token = self.server_config.verify_token
+        if (hub_mode == "subscribe" and challenge
+                and expected_token not in {"", "zaya_ig_webhook_verify_token"}
+                and hmac.compare_digest(verify_token.encode(), expected_token.encode())):
             logger.info("Instagram Webhook verified successfully by Meta challenge handshake.")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")

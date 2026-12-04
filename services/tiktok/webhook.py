@@ -50,10 +50,9 @@ class TikTokWebhookHandler(BaseHTTPRequestHandler):
         challenge = params.get("challenge", [""])[0] or params.get("hub.challenge", [""])[0]
         token = params.get("verify_token", [""])[0] or params.get("hub.verify_token", [""])[0]
 
-        # When a verify token is configured, it must be supplied and match.
-        # A missing token is as invalid as a mismatched one.
         expected_token = self.server_config.verify_token.strip()
-        if expected_token and token != expected_token:
+        if challenge and (expected_token in {"", "zaya_tiktok_webhook_verify_token"}
+                          or not hmac.compare_digest(token.encode(), expected_token.encode())):
             logger.warning("TikTok Webhook verification failed: verify_token missing or mismatched.")
             self.send_response(403)
             self.end_headers()

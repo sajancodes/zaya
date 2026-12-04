@@ -74,7 +74,7 @@ export const config = {
     systemUserToken:
       process.env.INSTAGRAM_SYSTEM_USER_TOKEN || localIg.system_user_token || '',
     verifyToken:
-      process.env.INSTAGRAM_VERIFY_TOKEN || localIg.verify_token || 'zaya_ig_webhook_verify_token',
+      process.env.INSTAGRAM_VERIFY_TOKEN || localIg.verify_token || '',
     pageId: process.env.INSTAGRAM_PAGE_ID || localIg.page_id || '1401900686346516',
     instagramAccountId:
       process.env.INSTAGRAM_ACCOUNT_ID || localIg.instagram_account_id || '17841439123967413',

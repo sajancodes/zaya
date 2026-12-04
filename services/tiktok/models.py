@@ -16,10 +16,10 @@ class TikTokConfig:
     access_token: str = ""
     refresh_token: str = ""
     open_id: str = ""
-    verify_token: str = "zaya_tiktok_webhook_verify_token"
+    verify_token: str = ""
     webhook_port: int = 8086
     webhook_path: str = "/webhook/tiktok"
-    ngrok_domain: str = "nikolai-terministic-accessarily.ngrok-free.dev"
+    ngrok_domain: str = ""
     auto_tunnel: bool = False
     auto_reply: bool = True
     auto_reply_dms: bool = True
@@ -36,10 +36,10 @@ class TikTokConfig:
             access_token=str(data.get("access_token") or "").strip(),
             refresh_token=str(data.get("refresh_token") or "").strip(),
             open_id=str(data.get("open_id") or "").strip(),
-            verify_token=str(data.get("verify_token") or "zaya_tiktok_webhook_verify_token").strip(),
+            verify_token=str(data.get("verify_token") or "").strip(),
             webhook_port=int(data.get("webhook_port") or 8086),
             webhook_path=str(data.get("webhook_path") or "/webhook/tiktok").strip(),
-            ngrok_domain=str(data.get("ngrok_domain") or "nikolai-terministic-accessarily.ngrok-free.dev").strip(),
+            ngrok_domain=str(data.get("ngrok_domain") or "").strip(),
             auto_tunnel=bool(data.get("auto_tunnel", False)),
             auto_reply=bool(data.get("auto_reply", True)),
             auto_reply_dms=bool(data.get("auto_reply_dms", True)),
