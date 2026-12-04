@@ -68,3 +68,33 @@ def test_prepare_android_release_success(tmp_path: Path):
     assert (out_dir / "update.json").exists()
     assert (out_dir / "Zaya-Companion.apk").exists()
     assert (out_dir / "notes.md").exists()
+
+
+
+def test_release_packaging_rejects_unsigned_archive(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    apk = tmp_path / "unsigned.apk"
+    with ZipFile(apk, "w") as archive:
+        archive.writestr("AndroidManifest.xml", "<manifest/>")
+    metadata = tmp_path / "meta.json"
+    metadata.write_text(json.dumps({"elements": [{"versionCode": 1, "versionName": "fixture"}]}))
+    monkeypatch.setattr("tools.prepare_android_release.extract_apk_manifest_versions", lambda path: (1, "fixture"))
+    sdk = tmp_path / "sdk"
+    signer = sdk / "build-tools" / "36.0.0" / "lib" / "apksigner.jar"
+    signer.parent.mkdir(parents=True)
+    signer.touch()
+    monkeypatch.setenv("ANDROID_HOME", str(sdk))
+    calls = []
+
+    def reject(command, **kwargs):
+        from subprocess import CompletedProcess
+        calls.append(command)
+        return CompletedProcess(command, 1, stdout="", stderr="DOES NOT VERIFY")
+
+    monkeypatch.setattr("tools.prepare_android_release.subprocess.run", reject)
+    output = tmp_path / "release"
+    with pytest.raises(ValueError, match="signature verification failed"):
+        prepare(apk, metadata, output, expected_signer=EXPECTED_SIGNER_SHA256)
+    assert calls[0][-3:] == ["verify", "--print-certs", str(apk.resolve())]
+    assert not output.exists()
