@@ -142,3 +142,9 @@ actions/custom/*
 bridge/whatsapp/zaya-read-state-bridge.js
 bridge/whatsapp/node_modules/
 
+
+memory/iot_devices.json
+memory/personal_brain.json
+memory/personal_knowledge.json
+memory/personal_brain.json.bak
+memory/personal_knowledge.json.bak
