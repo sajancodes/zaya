@@ -8,7 +8,6 @@ import logging
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
-import uuid
 
 from core.event_bus import bus
 from services.tiktok.client import TikTokClient
@@ -137,12 +136,7 @@ class TikTokReplyWorker:
             )
         except Exception as e:
             logger.error(f"Error executing TikTok AI reply policy: {e}", exc_info=True)
-            for m in messages:
-                self.store.mark_handled(m.message_id)
             return
-
-        for m in messages:
-            self.store.mark_handled(m.message_id)
 
         reply_text = str(decision.get("reply") or "").strip()
         should_reply = bool(decision.get("should_reply", True))
@@ -150,21 +144,25 @@ class TikTokReplyWorker:
         alert_reason = str(decision.get("owner_alert_reason") or "")
 
         if needs_owner:
-            bus.emit(
+            bus.publish(
                 "tiktok.owner_alert",
-                {
-                    "chat_id": chat_id,
-                    "reason": alert_reason,
-                    "text": combined_text,
-                    "reply_draft": reply_text,
-                },
+                chat_id=chat_id,
+                reason=alert_reason,
+                text=combined_text,
+                reply_draft=reply_text,
             )
 
         if should_reply and reply_text:
+            latest = self.store.get_conversation(chat_id, limit=1)
+            mode = self.store.get_chat(chat_id) or {}
+            batch_ids = {message.message_id for message in messages}
+            if (self.closed or mode.get("mode", "auto") != "auto" or not latest
+                    or latest[-1]["message_id"] not in batch_ids or latest[-1]["direction"] != "incoming"):
+                return
             res = self.client.send_direct_message(recipient_open_id=chat_id, text=reply_text)
-            if res.get("success"):
+            if res.get("success") and res.get("message_id"):
                 out_msg = TikTokMessage(
-                    message_id=res.get("message_id") or f"out_{uuid.uuid4().hex[:12]}",
+                    message_id=res["message_id"],
                     chat_id=chat_id,
                     sender_id="me",
                     recipient_id=chat_id,
@@ -175,9 +173,14 @@ class TikTokReplyWorker:
                     ai_generated=True,
                 )
                 self.store.save_message(out_msg)
-                bus.emit("tiktok.reply.sent", {"chat_id": chat_id, "text": reply_text})
+                bus.publish("tiktok.reply.sent", chat_id=chat_id, text=reply_text)
             else:
                 logger.warning(f"Failed to dispatch TikTok auto-reply: {res.get('error')}")
+
+                return
+
+        for message in messages:
+            self.store.mark_handled(message.message_id)
 
     def _process_comment(self, comment: TikTokComment) -> None:
         """Process an incoming video comment."""
@@ -195,15 +198,13 @@ class TikTokReplyWorker:
         needs_owner = bool(decision.get("needs_owner", False))
 
         if needs_owner:
-            bus.emit(
+            bus.publish(
                 "tiktok.owner_alert",
-                {
-                    "comment_id": comment.comment_id,
-                    "video_id": comment.video_id,
-                    "username": comment.username,
-                    "reason": decision.get("owner_alert_reason"),
-                    "text": comment.text,
-                },
+                comment_id=comment.comment_id,
+                video_id=comment.video_id,
+                username=comment.username,
+                reason=decision.get("owner_alert_reason"),
+                text=comment.text,
             )
 
         if should_reply and reply_text:
@@ -213,13 +214,14 @@ class TikTokReplyWorker:
                 text=reply_text,
             )
             reply_id = res.get("reply_id") if res.get("success") else None
+            if not reply_id:
+                return
             self.store.mark_comment_handled(
                 comment_id=comment.comment_id,
                 reply_id=reply_id,
                 ai_reply=reply_text,
             )
-            if res.get("success"):
-                bus.emit("tiktok.comment.replied", {"comment_id": comment.comment_id, "reply": reply_text})
+            bus.publish("tiktok.comment.replied", comment_id=comment.comment_id, reply=reply_text)
         else:
             self.store.mark_comment_handled(comment.comment_id)
 

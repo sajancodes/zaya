@@ -198,12 +198,12 @@ class TikTokStore:
                        timestamp, direction, handled, ai_generated, reply_to_id
                 FROM tiktok_messages
                 WHERE chat_id = ?
-                ORDER BY timestamp ASC, rowid ASC
+                ORDER BY timestamp DESC, rowid DESC
                 LIMIT ?
                 """,
                 (chat_id, limit),
             )
-            return [dict(r) for r in cur.fetchall()]
+            return [dict(r) for r in reversed(cur.fetchall())]
 
     def get_chat(self, chat_id: str) -> Optional[Dict[str, Any]]:
         with self.lock:

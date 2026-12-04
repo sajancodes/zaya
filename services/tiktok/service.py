@@ -82,7 +82,7 @@ class TikTokService:
 
             self._running = True
             logger.info("Zaya TikTok Service started successfully.")
-            bus.emit("tiktok.service.started", {"port": self.config.webhook_port})
+            bus.publish("tiktok.service.started", port=self.config.webhook_port)
 
     def close(self) -> None:
         with self._lock:
@@ -105,7 +105,7 @@ class TikTokService:
         inserted = self.store.save_message(message)
         if inserted:
             logger.info(f"Incoming TikTok DM stored: {message.message_id} from {message.chat_id}")
-            bus.emit("tiktok.message.received", message.to_dict())
+            bus.publish("tiktok.message.received", **message.to_dict())
             if self.config.auto_reply and self.config.auto_reply_dms and self.worker:
                 self.worker.enqueue_message(message)
 
@@ -114,7 +114,7 @@ class TikTokService:
         inserted = self.store.save_comment(comment)
         if inserted:
             logger.info(f"Incoming TikTok comment stored: {comment.comment_id} on video {comment.video_id}")
-            bus.emit("tiktok.comment.received", comment.to_dict())
+            bus.publish("tiktok.comment.received", **comment.to_dict())
             if self.config.auto_reply and self.config.auto_reply_comments and self.worker:
                 self.worker.enqueue_comment(comment)
 
@@ -123,7 +123,7 @@ class TikTokService:
         res = self.client.send_direct_message(recipient_open_id=recipient_open_id, text=text)
         if res.get("success"):
             msg = TikTokMessage(
-                message_id=res.get("message_id") or f"out_{int(time.time()*1000)}",
+                message_id=res["message_id"],
                 chat_id=recipient_open_id,
                 sender_id="me",
                 recipient_id=recipient_open_id,
