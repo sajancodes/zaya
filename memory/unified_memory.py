@@ -17,8 +17,10 @@ from typing import Any, Optional
 from core.execution_policy import (
     TRUST_AUTHENTICATED_REMOTE_OWNER,
     TRUST_LOCAL_OWNER,
+    TRUST_UNKNOWN,
 )
 from core.personal_memory import SensitiveDataGuard
+from core.runtime_paths import get_memory_dir
 
 _ALLOWED_MEMORY_TRUST = {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}
 
@@ -128,23 +130,42 @@ def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) ->
     return dr[0] if dr else None
 
 
-def _compute_embedding(text: str, dim: int = 64) -> list[float]:
-    """Deterministic lightweight hashed token + subword semantic embedding (L2-normalized)."""
+_SEMANTIC_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "ate": ("eat", "meal", "food", "lunch", "dinner", "breakfast", "snack"),
+    "sandwich": ("food", "meal", "lunch", "bread"),
+    "momo": ("food", "meal", "dumpling", "lunch", "dinner"),
+    "coffee": ("drink", "beverage", "caffeine", "morning"),
+    "editor": ("ide", "code", "coding", "tool"),
+    "meeting": ("call", "sync", "appointment", "calendar"),
+}
+
+
+def _compute_embedding(text: str, dim: int = 96) -> list[float]:
+    """Deterministic semantic + subword embedding (L2-normalized) with synonym expansion."""
     vec = [0.0] * dim
     tokens = re.findall(r"[a-z0-9\u0900-\u097F]+", (text or "").lower())
     for tok in tokens:
         features = [tok]
+        for syn in _SEMANTIC_SYNONYMS.get(tok, ()):
+            features.append(syn)
         if len(tok) >= 4:
             features.extend(tok[i : i + 3] for i in range(len(tok) - 2))
         for feat in features:
             h = int.from_bytes(hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest(), "little")
             idx = h % dim
             sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
-            vec[idx] += sign * (1.0 if feat == tok else 0.35)
+            weight = 1.0 if feat == tok else (0.65 if feat in _SEMANTIC_SYNONYMS.get(tok, ()) else 0.35)
+            vec[idx] += sign * weight
     norm = math.sqrt(sum(v * v for v in vec))
     if norm > 0.0:
         vec = [round(v / norm, 5) for v in vec]
     return vec
+
+
+def _semantic_buckets(vec: list[float], top_k: int = 8) -> list[int]:
+    """Return top-K active coordinate bucket IDs for indexed semantic candidate lookup."""
+    indexed = sorted(((abs(v), i) for i, v in enumerate(vec) if abs(v) > 0.05), reverse=True)
+    return [i for _, i in indexed[:top_k]]
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -269,7 +290,7 @@ class UnifiedMemoryService:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         if db_path is None:
-            db_path = Path(__file__).resolve().parent / "unified_memory.db"
+            db_path = get_memory_dir() / "unified_memory.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -314,6 +335,12 @@ class UnifiedMemoryService:
                     content,
                     event_date
                 );
+
+                CREATE TABLE IF NOT EXISTS unified_memory_sem_idx (
+                    bucket INTEGER NOT NULL,
+                    memory_id TEXT NOT NULL,
+                    PRIMARY KEY (bucket, memory_id)
+                );
                 """
             )
             # Safe migration for pre-existing tables without embedding_json
@@ -333,15 +360,16 @@ class UnifiedMemoryService:
         subject_key: str,
         content: str,
         source: str = "owner_interaction",
-        trust_level: str = TRUST_LOCAL_OWNER,
+        trust_level: str = TRUST_UNKNOWN,
+        owner_consent: bool = True,
         event_date: Optional[str] = None,
         confidence: float = 0.85,
         sensitivity: str = "normal",
         supersede_existing: bool = False,
         observed_at: Optional[float] = None,
     ) -> Optional[str]:
-        """Persist a memory item after provenance, trust, and SensitiveDataGuard checks."""
-        if trust_level not in _ALLOWED_MEMORY_TRUST:
+        """Persist a memory item after fail-closed trust, consent, provenance, and SensitiveDataGuard checks."""
+        if not owner_consent or trust_level not in _ALLOWED_MEMORY_TRUST:
             return None
         if source in {"assistant_guess", "external_message", "web_content", "untrusted_document"}:
             return None
@@ -351,7 +379,8 @@ class UnifiedMemoryService:
         cat = category.value if isinstance(category, UnifiedCategory) else str(category)
         now = observed_at if observed_at is not None else time.time()
         mid = f"mem_{uuid.uuid4().hex[:12]}"
-        emb_json = json.dumps(_compute_embedding(content))
+        emb = _compute_embedding(content)
+        emb_json = json.dumps(emb)
 
         with self._lock:
             existing = self._conn.execute(
@@ -387,6 +416,11 @@ class UnifiedMemoryService:
                 "INSERT INTO unified_memories_fts (memory_id, category, subject_key, content, event_date) VALUES (?, ?, ?, ?, ?)",
                 (mid, cat, subject_key, content, event_date or ""),
             )
+            for b in _semantic_buckets(emb):
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO unified_memory_sem_idx (bucket, memory_id) VALUES (?, ?)",
+                    (b, mid),
+                )
             self._conn.commit()
             return mid
 
@@ -396,10 +430,11 @@ class UnifiedMemoryService:
         *,
         reference_dt: Optional[datetime] = None,
         auto_memory_enabled: bool = True,
-        trust_level: str = TRUST_LOCAL_OWNER,
+        owner_consent: bool = True,
+        trust_level: str = TRUST_UNKNOWN,
     ) -> list[str]:
-        """Automatic learning pipeline invoked after accepted owner interactions."""
-        if not auto_memory_enabled or trust_level not in _ALLOWED_MEMORY_TRUST:
+        """Automatic learning pipeline invoked after accepted owner interactions (fail-closed)."""
+        if not auto_memory_enabled or not owner_consent or trust_level not in _ALLOWED_MEMORY_TRUST:
             return []
         facts = extract_facts_deterministic(user_text, reference_dt=reference_dt)
         stored_ids: list[str] = []
@@ -421,20 +456,42 @@ class UnifiedMemoryService:
         return stored_ids
 
     def forget(self, memory_id: str) -> bool:
-        """Soft-deactivate a memory (keeps revision history, removes from active FTS index)."""
+        """Soft-deactivate a memory (keeps revision history, removes from active FTS & semantic indexes)."""
         with self._lock:
             cur = self._conn.execute("UPDATE unified_memories SET active=0 WHERE memory_id=?", (memory_id,))
             self._conn.execute("DELETE FROM unified_memories_fts WHERE memory_id=?", (memory_id,))
+            self._conn.execute("DELETE FROM unified_memory_sem_idx WHERE memory_id=?", (memory_id,))
             self._conn.commit()
             return cur.rowcount > 0
 
     def purge(self, memory_id: str) -> bool:
-        """Permanently delete a memory record and its index entries."""
+        """Permanently delete a memory record and all its index entries."""
         with self._lock:
             self._conn.execute("DELETE FROM unified_memories_fts WHERE memory_id=?", (memory_id,))
+            self._conn.execute("DELETE FROM unified_memory_sem_idx WHERE memory_id=?", (memory_id,))
             cur = self._conn.execute("DELETE FROM unified_memories WHERE memory_id=?", (memory_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def migrate_from_legacy_dict(self, memory_dict: dict[str, Any], *, trust_level: str = TRUST_LOCAL_OWNER) -> int:
+        """Safely migrate existing legacy memory_manager entries without losing data."""
+        if trust_level not in _ALLOWED_MEMORY_TRUST or not isinstance(memory_dict, dict):
+            return 0
+        migrated = 0
+        for cat, entries in memory_dict.items():
+            if not isinstance(entries, dict):
+                continue
+            for key, val in entries.items():
+                text = val.get("value") if isinstance(val, dict) else str(val)
+                if text and self.store(
+                    category=UnifiedCategory.SEMANTIC,
+                    subject_key=f"legacy:{cat}:{key}",
+                    content=f"{key}: {text}",
+                    source="legacy_migration",
+                    trust_level=trust_level,
+                ):
+                    migrated += 1
+        return migrated
 
     def export_all(self, *, include_sensitive: bool = False) -> list[dict[str, Any]]:
         with self._lock:
@@ -490,6 +547,17 @@ class UnifiedMemoryService:
                     (date_range[0], date_range[1]),
                 ).fetchall()
                 for r in d_rows:
+                    candidate_ids.add(r["memory_id"])
+
+            q_emb = _compute_embedding(query)
+            q_buckets = _semantic_buckets(q_emb)
+            if q_buckets:
+                b_ph = ",".join("?" for _ in q_buckets)
+                sem_rows = self._conn.execute(
+                    f"SELECT DISTINCT memory_id FROM unified_memory_sem_idx WHERE bucket IN ({b_ph}) LIMIT 40",
+                    tuple(q_buckets),
+                ).fetchall()
+                for r in sem_rows:
                     candidate_ids.add(r["memory_id"])
 
             if not candidate_ids:
@@ -549,7 +617,10 @@ class UnifiedMemoryService:
                     content_text = content_text[: max(0, remaining - len(prefix) - 3)] + "..."
                 line = prefix + content_text
                 lines.append(line)
-                selected.append(item)
+                bounded_item = dict(item)
+                bounded_item["content"] = content_text
+                bounded_item.pop("embedding_json", None)
+                selected.append(bounded_item)
                 used_chars += len(line) + (1 if len(lines) > 1 else 0)
 
             return {
