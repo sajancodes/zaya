@@ -2196,13 +2196,13 @@ class ZayaLive:
                 now_mono = time.monotonic()
                 vad = getattr(self, '_idle_vad', None)
                 prefix = getattr(self, '_idle_prefix', None)
-                speech_detected = bool(vad.feed(data)) if vad is not None else (level >= 0.03)
-                if speech_detected or level >= 0.04:
-                    self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0) * 0.7, level)
+                speech_detected = bool(vad.feed(data)) if vad is not None else (level >= 0.008)
+                if speech_detected or level >= 0.012:
+                    self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0) * 0.7, level, 0.015)
                     if now_mono >= getattr(self, '_idle_speech_until', 0.0) and prefix:
                         packets = list(prefix) + [data]
                         prefix.clear()
-                    self._idle_speech_until = now_mono + 1.4
+                    self._idle_speech_until = now_mono + 2.0
                 elif now_mono >= getattr(self, '_idle_speech_until', 0.0) and not getattr(self, '_input_turn_active', False):
                     if prefix is not None:
                         prefix.append(data)
@@ -2217,6 +2217,7 @@ class ZayaLive:
             self._reset_barge_gate()
             self.interrupt()
             self._tail_until = 0.0
+            self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0), level)
         for packet in packets:
             # Realtime speech must never accumulate seconds of stale audio.
             if queue.full():
@@ -2417,21 +2418,21 @@ class ZayaLive:
         echo_sim = float(getattr(self._echo, 'last_similarity', 0.0))
         mic_level = float(getattr(self, '_idle_last_level', 0.0))
 
-        # Derive device-directed score from real acoustic & contextual signals (no hardcoded pass-through)
+        # Derive device-directed score from real acoustic & contextual signals
         if remote:
             directed = 0.85
         else:
             directed = 0.0
-            if mic_level >= 0.04:
-                directed += min(0.55, 0.35 + mic_level * 1.5)
-            elif mic_level >= 0.02:
-                directed += 0.25
+            if mic_level >= 0.01:
+                directed += min(0.55, 0.45 + mic_level * 1.5)
+            elif mic_level >= 0.004 or text.strip():
+                directed += 0.45
             if has_vocative:
                 directed += 0.30
-            if echo_sim < 0.25:
-                directed += 0.20
+            if echo_sim < 0.35:
+                directed += 0.25
             if media_playing and not has_vocative:
-                directed -= 0.30
+                directed -= 0.35
             directed = max(0.0, min(1.0, directed))
 
         # Derive action authorization independently from authenticated session & attention state
@@ -2440,7 +2441,7 @@ class ZayaLive:
 
         return self._gate.evaluate(
             SpeechSignals(
-                vad_active=(mic_level >= 0.015 or remote or has_vocative),
+                vad_active=(mic_level >= 0.004 or remote or has_vocative or bool(text.strip())),
                 asr_text=text,
                 asr_confidence=asr_confidence,
                 wake_word_confidence=0.85 if has_vocative else 0.0,
@@ -2510,16 +2511,13 @@ class ZayaLive:
                             await self._conversation_write('save_handle', self._resume_handle, self._resume_scope)
 
                     if response.data:
-                        if is_standby() or turn_gate_rejected:
+                        if is_standby() or turn_gate_rejected or (self._wake_enabled and not self._awake):
                             continue
-                        if not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
-                            if in_buf:
-                                _d_audio = self._evaluate_turn_gate(' '.join(in_buf))
-                                if not _d_audio.should_respond:
-                                    continue
-                                turn_gate_accepted = True
-                            else:
+                        if in_buf and not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
+                            _d_audio = self._evaluate_turn_gate(' '.join(in_buf))
+                            if not _d_audio.should_respond:
                                 continue
+                            turn_gate_accepted = True
                         if getattr(self, '_notification_active', False):
                             self.interrupt()  # The owner's model response takes the speaker back.
                         if self._interrupted:
@@ -2538,16 +2536,13 @@ class ZayaLive:
                         sc = response.server_content
 
                         if sc.output_transcription and sc.output_transcription.text:
-                            if is_standby() or turn_gate_rejected:
+                            if is_standby() or turn_gate_rejected or (self._wake_enabled and not self._awake):
                                 continue
-                            if not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
-                                if in_buf:
-                                    _d_out = self._evaluate_turn_gate(' '.join(in_buf))
-                                    if not _d_out.should_respond:
-                                        continue
-                                    turn_gate_accepted = True
-                                else:
+                            if in_buf and not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
+                                _d_out = self._evaluate_turn_gate(' '.join(in_buf))
+                                if not _d_out.should_respond:
                                     continue
+                                turn_gate_accepted = True
                             txt = _clean_transcript(sc.output_transcription.text)
                             if not txt:
                                 continue

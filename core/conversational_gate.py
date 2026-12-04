@@ -68,6 +68,7 @@ _COMMAND_PREFIX_RE = re.compile(
     r"can you|could you|would you|will you|please|tell me|remind|send|call|search|run|"
     r"go|enter|activate|switch|turn|show|find|create|write|type|save|remember|forget|"
     r"delete|read|explain|help|summarize|list|lock|restart|shutdown|standby|"
+    r"i need|i want|good morning|good afternoon|good evening|hello|hey|hi|"
     r"k\s*xa|ke\s*xa|sanchai|khol|banda|batao|sunana|kya)\b",
     re.IGNORECASE,
 )
