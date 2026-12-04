@@ -214,6 +214,25 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         finally:
             worker.close()
 
+    def test_rejected_reply_leaves_incoming_pending(self):
+        chat = 'pending@s.whatsapp.net'
+        message = Message('send-rejected', chat, chat, 'Can you send details?', time.time(), 'incoming', 'native_bridge')
+        self.store.ingest(message)
+        self.adapter.send.return_value = ToolResult('failed', 'Transport rejected the reply.')
+        worker = ReplyWorker(
+            self.store, self.adapter,
+            classifier=lambda *args: {'score': 10, 'needs_owner': False},
+            generator=lambda *args: {'reply': 'Some details', 'needs_owner': False},
+        )
+        try:
+            worker.process(message)
+            self.adapter.send.assert_called_once()
+            row = self.store.rows('SELECT handled,draft FROM wa_messages WHERE message_id=?', (message.message_id,))[0]
+            self.assertFalse(row['handled'])
+            self.assertIn('Some details', row['draft'])
+        finally:
+            worker.close()
+
     def test_store_init_migrates_manual_chats_to_auto(self):
         """When global mode is auto, existing chats marked manual by old takeover are migrated to auto."""
         # Directly insert a chat with mode='manual'
