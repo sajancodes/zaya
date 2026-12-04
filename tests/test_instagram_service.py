@@ -156,6 +156,10 @@ class TestInstagramClient:
 
 
 class TestInstagramWebhook:
+    @staticmethod
+    def _open_local(req):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req)
+
     def test_get_challenge_verification(self, dummy_config):
         callback = MagicMock()
         server = InstagramWebhookServer(dummy_config, message_callback=callback, host="127.0.0.1")
@@ -165,14 +169,14 @@ class TestInstagramWebhook:
         try:
             # 1. Valid verification handshake
             url = f"http://127.0.0.1:{dummy_config.webhook_port}/webhook/instagram?hub.mode=subscribe&hub.verify_token=test_verify_token&hub.challenge=challenge_12345"
-            with urllib.request.urlopen(url) as resp:
+            with self._open_local(url) as resp:
                 assert resp.status == 200
                 assert resp.read().decode("utf-8") == "challenge_12345"
 
             # 2. Invalid verify_token handshake
             bad_url = f"http://127.0.0.1:{dummy_config.webhook_port}/webhook/instagram?hub.mode=subscribe&hub.verify_token=wrong_token&hub.challenge=challenge_12345"
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(bad_url)
+                self._open_local(bad_url)
             assert exc_info.value.code == 403
 
         finally:
@@ -224,7 +228,7 @@ class TestInstagramWebhook:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req) as resp:
+            with self._open_local(req) as resp:
                 assert resp.status == 200
                 data = json.loads(resp.read().decode("utf-8"))
                 assert data["status"] == "ok"
@@ -246,7 +250,7 @@ class TestInstagramWebhook:
                 method="POST",
             )
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(bad_req)
+                self._open_local(bad_req)
             assert exc_info.value.code == 403
 
         finally:

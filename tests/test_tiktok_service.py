@@ -142,6 +142,10 @@ class TestTikTokPolicy:
 
 
 class TestTikTokWebhook:
+    @staticmethod
+    def _open_local(req, timeout=3):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+
     def test_get_challenge_handshake(self, dummy_config):
         server = TikTokWebhookServer(dummy_config)
         server.start()
@@ -149,7 +153,7 @@ class TestTikTokWebhook:
             time.sleep(0.1)
             url = f"http://127.0.0.1:{dummy_config.webhook_port}{dummy_config.webhook_path}?challenge=tiktok_test_challenge_123&verify_token={dummy_config.verify_token}"
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            with self._open_local(req, timeout=3) as resp:
                 assert resp.status == 200
                 assert resp.read().decode("utf-8") == "tiktok_test_challenge_123"
         finally:
@@ -183,7 +187,7 @@ class TestTikTokWebhook:
             req = urllib.request.Request(url, data=body, method="POST")
             req.add_header("Content-Type", "application/json")
             req.add_header("TikTok-Signature", sig)
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            with self._open_local(req, timeout=3) as resp:
                 assert resp.status == 200
             assert len(received_msgs) == 1
             assert received_msgs[0].text == "Hello from TikTok webhook!"
@@ -193,7 +197,7 @@ class TestTikTokWebhook:
             req_bad.add_header("Content-Type", "application/json")
             req_bad.add_header("TikTok-Signature", "wrong_signature")
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(req_bad, timeout=3)
+                self._open_local(req_bad, timeout=3)
             assert exc_info.value.code == 403
         finally:
             server.stop()
