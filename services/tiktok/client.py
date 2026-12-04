@@ -149,7 +149,9 @@ class TikTokClient:
 
             data = resp.json() if resp.content else {}
             if resp.status_code in {200, 201} and data.get("error", {}).get("code") in {None, 0, "ok"}:
-                msg_id = data.get("data", {}).get("message_id") or f"tt_out_{int(time.time()*1000)}"
+                msg_id = data.get("data", {}).get("message_id")
+                if not msg_id:
+                    return {"success": False, "delivery": "unknown", "error": "Provider returned no message_id."}
                 return {"success": True, "message_id": msg_id, "data": data}
             return {
                 "success": False,
@@ -177,7 +179,9 @@ class TikTokClient:
             resp = self.session.post(url, json=payload, headers=self._headers(), timeout=10)
             data = resp.json() if resp.content else {}
             if resp.status_code in {200, 201} and data.get("error", {}).get("code") in {None, 0, "ok"}:
-                reply_id = data.get("data", {}).get("reply_id") or f"tt_rep_{int(time.time()*1000)}"
+                reply_id = data.get("data", {}).get("reply_id")
+                if not reply_id:
+                    return {"success": False, "delivery": "unknown", "error": "Provider returned no reply_id."}
                 return {"success": True, "reply_id": reply_id, "data": data}
             return {
                 "success": False,

@@ -200,6 +200,29 @@ class TestTikTokWebhook:
 
 
 class TestTikTokHandler:
+    @pytest.mark.parametrize("scenario", ["generation_error", "transport_error", "takeover", "new_arrival"])
+    def test_incomplete_batch_never_claims_delivery(self, mem_store, scenario):
+        message = TikTokMessage("first", "chat", "sender", "me", "A question")
+        mem_store.save_message(message)
+        client = MagicMock()
+        client.send_direct_message.return_value = {"success": False}
+        def generate(**kwargs):
+            if scenario == "generation_error":
+                raise RuntimeError("offline")
+            if scenario == "takeover":
+                mem_store.set_chat_mode("chat", "manual")
+            if scenario == "new_arrival":
+                mem_store.save_message(TikTokMessage("second", "chat", "sender", "me", "Follow-up"))
+            return {"should_reply": True, "reply": "Hello"}
+
+        worker = TikTokReplyWorker(mem_store, client, reply_generator=generate)
+        try:
+            worker._process_chat("chat", [message])
+            assert not mem_store.get_conversation("chat")[0]["handled"]
+            assert client.send_direct_message.call_count == int(scenario == "transport_error")
+        finally:
+            worker.close()
+
     def test_debounced_reply_dispatch(self, mem_store, dummy_config):
         client = TikTokClient(dummy_config)
         sent_replies = []
