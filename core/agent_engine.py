@@ -4,6 +4,7 @@ Dependency-Aware Multi-Step Orchestration, User Approval, and Self-Recovery.
 from __future__ import annotations
 
 import concurrent.futures
+from contextvars import copy_context
 import copy
 import logging
 import re
@@ -445,7 +446,7 @@ class SafeToolExecutionLayer:
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(_invoke)
+            future = executor.submit(copy_context().run, _invoke)
             try:
                 raw_result = future.result(timeout=timeout)
                 normalized = normalize(raw_result)

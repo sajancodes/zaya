@@ -43,6 +43,20 @@ class AgentEngineTests(unittest.TestCase):
         )
         trust_context.set(TRUST_LOCAL_OWNER)
 
+    def test_real_action_registry_retains_authenticated_scope_in_worker(self):
+        from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, get_trust
+
+        action = ActionRecord(name="read_scope", handler=lambda parameters: ToolResult("success", get_trust()), valid=True)
+        registry = ActionRegistry({"read_scope": action}, lambda _: None)
+        layer = SafeToolExecutionLayer(registry)
+        with with_trust(TRUST_AUTHENTICATED_REMOTE_OWNER):
+            owner_result = layer.execute_tool("read_scope", {})
+        with with_trust(TRUST_TOOL_OUTPUT):
+            external_result = layer.execute_tool("read_scope", {})
+        self.assertEqual(owner_result.status, "success")
+        self.assertEqual(owner_result.summary, TRUST_AUTHENTICATED_REMOTE_OWNER)
+        self.assertEqual(external_result.status, "failed")
+
     # 1. A valid multi-step plan
     def test_01_valid_multi_step_plan(self) -> None:
         steps = [
