@@ -138,9 +138,13 @@ class AudioPlaybackPipeline:
                         batch.extend(self.audio_in_queue.get_nowait())
                     except asyncio.QueueEmpty:
                         break
+                aligned_len = len(batch) & ~1
+                if aligned_len <= 0:
+                    continue
+                payload = bytes(batch[:aligned_len])
 
                 try:
-                    pcm = np.frombuffer(bytes(batch), dtype=np.int16)
+                    pcm = np.frombuffer(payload, dtype=np.int16)
                     hop = _VIS_HOP / RECEIVE_SAMPLE_RATE
                     lvl = _pcm_level(pcm)
                     self.out_level = lvl
@@ -169,9 +173,26 @@ class AudioPlaybackPipeline:
 
                 try:
                     if mobile is None or mobile.desktop_enabled():
-                        await asyncio.to_thread(stream.write, bytes(batch))
+                        try:
+                            await asyncio.to_thread(stream.write, payload)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as write_err:
+                            logger.warning("Audio output stream write error (%s); attempting device recovery", write_err)
+                            try:
+                                stream.stop()
+                                stream.close()
+                            except Exception:
+                                pass
+                            try:
+                                stream = _open_spk(None)
+                                await asyncio.to_thread(stream.write, payload)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as reopen_err:
+                                logger.error("Audio output device recovery failed: %s", reopen_err)
                     if mobile is not None:
-                        mobile.push_output_audio(bytes(batch))
+                        mobile.push_output_audio(payload)
                     last_audio = time.monotonic()
                 except asyncio.CancelledError:
                     raise
