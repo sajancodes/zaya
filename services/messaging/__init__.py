@@ -9,6 +9,7 @@ from services.messaging.lifecycle import (
     MessageState,
     MessagingCoordinator,
     PlatformIdentity,
+    get_messaging_coordinator,
 )
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "PlatformIdentity",
     "classify_urgency_fast",
     "detect_language_mix",
+    "get_messaging_coordinator",
     "is_conversation_ending",
     "should_introduce_assistant",
 ]

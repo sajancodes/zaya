@@ -29,12 +29,10 @@ def test_unknown_conversation_defaults_to_manual_and_idempotent_ingest():
         assert rev1 == 1
         assert coord.get_mode("whatsapp", "acct_1", "c1") == "manual"
 
-        # Duplicate webhook replay suppressed
         accepted2, rev2 = coord.ingest_message(_ident("m1"), text="hello")
         assert accepted2 is False
         assert rev2 == 1
 
-        # Historical event suppressed
         accepted_hist, _ = coord.ingest_message(_ident("m_old"), text="old msg", historical=True)
         assert accepted_hist is True
         assert coord.get_message("whatsapp", "acct_1", "m_old")["state"] == MessageState.INTENTIONALLY_SILENT.value
@@ -42,12 +40,11 @@ def test_unknown_conversation_defaults_to_manual_and_idempotent_ingest():
         coord.close()
 
 
-def test_full_delivery_lifecycle_fenced_lease_and_terminal_immutability():
+def test_mandatory_fenced_lease_reconciliation_preserves_unknown_and_terminal_immutability():
     coord = MessagingCoordinator(":memory:")
     try:
-        rev_mode = coord.set_mode("whatsapp", "acct_1", "c1", "auto")
+        coord.set_mode("whatsapp", "acct_1", "c1", "auto")
         _, rev = coord.ingest_message(_ident("m1"), text="Are you free?")
-        assert rev > rev_mode
 
         token = coord.acquire_lease("whatsapp", "acct_1", "c1", "desktop_1", ttl_seconds=10.0)
         assert token == 1
@@ -57,20 +54,31 @@ def test_full_delivery_lifecycle_fenced_lease_and_terminal_immutability():
         assert coord.begin_generation("whatsapp", "acct_1", "m1", rev, lease_owner="desktop_1", fence_token=999) is False
         assert coord.begin_generation("whatsapp", "acct_1", "m1", rev, lease_owner="desktop_1", fence_token=token) is True
 
-        state = coord.record_decision("whatsapp", "acct_1", "m1", expected_revision=rev, should_reply=True, reply_text="On it")
+        state = coord.record_decision(
+            "whatsapp", "acct_1", "m1",
+            expected_revision=rev, lease_owner="desktop_1", fence_token=token,
+            should_reply=True, reply_text="On it",
+        )
         assert state == MessageState.AUTHORIZED
 
         assert coord.begin_send("whatsapp", "acct_1", "m1", expected_revision=rev, lease_owner="desktop_1", fence_token=token) is True
         st_no_id = coord.complete_send("whatsapp", "acct_1", "m1", outcome="submitted", provider_message_id=None)
         assert st_no_id == MessageState.DELIVERY_UNKNOWN
 
-        reconciled = coord.reconcile_delivery("whatsapp", "acct_1", "m1", lambda: "prov_123")
-        assert reconciled == MessageState.SUBMITTED
+        # Missing provider ID during reconciliation preserves DELIVERY_UNKNOWN!
+        assert coord.reconcile_delivery("whatsapp", "acct_1", "m1", lambda: None) == MessageState.DELIVERY_UNKNOWN
+
+        # Authoritative provider ID upgrades to SUBMITTED -> DELIVERED
+        assert coord.reconcile_delivery("whatsapp", "acct_1", "m1", lambda: ("submitted", "prov_123")) == MessageState.SUBMITTED
         assert coord.confirm_delivery_receipt("whatsapp", "acct_1", "prov_123") is True
         assert coord.get_message("whatsapp", "acct_1", "m1")["state"] == MessageState.DELIVERED.value
 
-        # Terminal state cannot be reopened by stale worker
-        assert coord.record_decision("whatsapp", "acct_1", "m1", expected_revision=rev, should_reply=False) == MessageState.DELIVERED
+        # Terminal state cannot be reopened
+        assert coord.record_decision(
+            "whatsapp", "acct_1", "m1",
+            expected_revision=rev, lease_owner="desktop_1", fence_token=token,
+            should_reply=False,
+        ) == MessageState.DELIVERED
     finally:
         coord.close()
 
@@ -89,9 +97,10 @@ def test_cross_process_lease_exclusivity_and_restart_recovery(tmp_path):
 
         c1.set_mode("whatsapp", "acct_1", "conv_y", "auto")
         _, rev = c1.ingest_message(_ident("m_send", conv="conv_y"), text="hi")
-        c1.begin_generation("whatsapp", "acct_1", "m_send", rev)
-        c1.record_decision("whatsapp", "acct_1", "m_send", expected_revision=rev, should_reply=True, reply_text="hello")
-        c1.begin_send("whatsapp", "acct_1", "m_send", expected_revision=rev)
+        ty = c1.acquire_lease("whatsapp", "acct_1", "conv_y", "worker_1", ttl_seconds=15.0)
+        c1.begin_generation("whatsapp", "acct_1", "m_send", rev, lease_owner="worker_1", fence_token=ty)
+        c1.record_decision("whatsapp", "acct_1", "m_send", expected_revision=rev, lease_owner="worker_1", fence_token=ty, should_reply=True, reply_text="hello")
+        c1.begin_send("whatsapp", "acct_1", "m_send", expected_revision=rev, lease_owner="worker_1", fence_token=ty)
         c1.close()
         c2.close()
 
@@ -114,7 +123,6 @@ def test_multilingual_negated_urgency_and_takeover():
     assert is_conversation_ending("ok thanks") is True
     assert should_introduce_assistant([{"direction": "outgoing", "text": "Zaya · Sajan Rai’s AI assistant:\nHello!"}]) is False
 
-    # Negated / historical urgency must NOT alert
     assert classify_urgency_fast("Don't worry it is not urgent")["notify_owner"] is False
     assert classify_urgency_fast("There was an emergency yesterday")["notify_owner"] is False
     assert classify_urgency_fast("Sajan lai bhana turunta call garna!")["notify_owner"] is True

@@ -14,6 +14,7 @@ from services.messaging import (
     MessagingCoordinator,
     PlatformIdentity,
     classify_urgency_fast,
+    get_messaging_coordinator,
     is_conversation_ending,
     should_introduce_assistant,
 )
@@ -63,7 +64,19 @@ class ReplyWorker:
     def __init__(self, store, adapter, classifier=classify, generator=generate_reply, *, quiet_seconds=1.5, coordinator: MessagingCoordinator | None = None) -> None:
         self.store, self.adapter = store, adapter
         self.classifier, self.generator = classifier, generator
-        self.coordinator = coordinator or getattr(store, "coordinator", None) or MessagingCoordinator(":memory:")
+        if coordinator is not None:
+            self.coordinator = coordinator
+        elif getattr(store, "coordinator", None) is not None:
+            self.coordinator = store.coordinator
+        else:
+            store_path = str(getattr(store, "path", "") or "")
+            if store_path == ":memory:":
+                self.coordinator = MessagingCoordinator(":memory:")
+            elif store_path:
+                self.coordinator = MessagingCoordinator(store_path + ".lifecycle.db")
+            else:
+                self.coordinator = get_messaging_coordinator()
+        self._lease_owner = f"wa_worker_{id(self)}"
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ZayaWhatsApp')
         self.slots = threading.BoundedSemaphore(50)
         self._locks: dict[str, threading.Lock] = {}
@@ -227,11 +240,17 @@ class ReplyWorker:
             if (self._is_auto_mode(state) and len(history) > len(messages)
                     and all(is_conversation_ending(m.text) for m in messages)
                     and not any(classify_urgency_fast(m.text, contact_profile).get('notify_owner') for m in messages)):
-                for m in messages:
-                    ident = PlatformIdentity("whatsapp", "default", message.chat_id, m.sender_id or message.chat_id, m.message_id)
-                    _, rev = self.coordinator.ingest_message(ident, direction="incoming", text=m.text or "")
-                    self.coordinator.record_decision("whatsapp", "default", m.message_id, expected_revision=rev, should_reply=False)
-                    self.store.claim_message(m.message_id)
+                tok = self.coordinator.acquire_lease("whatsapp", "default", message.chat_id, self._lease_owner, ttl_seconds=15.0)
+                if tok is not None:
+                    try:
+                        for m in messages:
+                            ident = PlatformIdentity("whatsapp", "default", message.chat_id, m.sender_id or message.chat_id, m.message_id)
+                            _, rev = self.coordinator.ingest_message(ident, direction="incoming", text=m.text or "")
+                            self.coordinator.begin_generation("whatsapp", "default", m.message_id, rev, lease_owner=self._lease_owner, fence_token=tok)
+                            self.coordinator.record_decision("whatsapp", "default", m.message_id, expected_revision=rev, lease_owner=self._lease_owner, fence_token=tok, should_reply=False)
+                            self.store.claim_message(m.message_id)
+                    finally:
+                        self.coordinator.release_lease("whatsapp", "default", message.chat_id, self._lease_owner, tok)
                 return True
 
             is_new_chat = (not state.get('last_manual_owner_message_at') and not state.get('last_ai_message_at'))
@@ -343,7 +362,27 @@ class ReplyWorker:
                 return True
             if self._incoming_version(message.chat_id) != watermark:
                 return False
-            result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
+            tok = self.coordinator.acquire_lease("whatsapp", "default", message.chat_id, self._lease_owner, ttl_seconds=30.0)
+            if tok is None:
+                return True
+            try:
+                self.coordinator.set_mode("whatsapp", "default", message.chat_id, "auto")
+                ident = PlatformIdentity("whatsapp", "default", message.chat_id, message.sender_id or message.chat_id, message.message_id)
+                _, c_rev = self.coordinator.ingest_message(ident, direction="incoming", text=message.text or "")
+                self.coordinator.begin_generation("whatsapp", "default", message.message_id, c_rev, lease_owner=self._lease_owner, fence_token=tok)
+                self.coordinator.record_decision("whatsapp", "default", message.message_id, expected_revision=c_rev, lease_owner=self._lease_owner, fence_token=tok, should_reply=True, reply_text=reply)
+                if not self.coordinator.begin_send("whatsapp", "default", message.message_id, expected_revision=c_rev, lease_owner=self._lease_owner, fence_token=tok):
+                    return True
+                result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
+                prov_id = (result.data or {}).get('message_id') if isinstance(result.data, dict) else None
+                if result.status == 'success':
+                    self.coordinator.complete_send("whatsapp", "default", message.message_id, outcome="submitted", provider_message_id=prov_id)
+                elif result.status == 'partial':
+                    self.coordinator.complete_send("whatsapp", "default", message.message_id, outcome="unknown", provider_message_id=prov_id)
+                else:
+                    self.coordinator.complete_send("whatsapp", "default", message.message_id, outcome="failed", error=result.summary)
+            finally:
+                self.coordinator.release_lease("whatsapp", "default", message.chat_id, self._lease_owner, tok)
             if result.status in {'success', 'partial'}:
                 # The transport's request ID records accepted or uncertain sends.
                 # Resolve both here to keep an uncertain send out of automatic recovery.

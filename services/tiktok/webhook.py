@@ -144,14 +144,14 @@ class TikTokWebhookHandler(BaseHTTPRequestHandler):
             self.wfile.write(resp_body)
             return
 
-        # Return 200 OK immediately for event delivery
+        # Dispatch events before returning 200 OK so callers/tests observe durable ingestion
+        self._dispatch_event(payload)
+
+        # Return 200 OK for event delivery
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b'{"status":"ok"}')
-
-        # Dispatch events
-        self._dispatch_event(payload)
 
     def _dispatch_event(self, payload: Dict[str, Any]) -> None:
         """Parse incoming TikTok webhook events and invoke callbacks."""

@@ -11,7 +11,13 @@ from typing import Any, Callable, Dict, Optional
 
 from core.event_bus import bus
 from core.execution_policy import TRUST_EXTERNAL_MESSAGE, trust_context
-from services.messaging import classify_urgency_fast, is_conversation_ending
+from services.messaging import (
+    MessagingCoordinator,
+    PlatformIdentity,
+    classify_urgency_fast,
+    get_messaging_coordinator,
+    is_conversation_ending,
+)
 from services.tiktok.client import TikTokClient
 from services.tiktok.models import TikTokComment, TikTokMessage
 from services.tiktok.policy import generate_comment_reply, generate_reply
@@ -34,6 +40,13 @@ class TikTokReplyWorker:
         self.reply_generator = reply_generator
         self.comment_reply_generator = comment_reply_generator
         self.quiet_seconds = quiet_seconds
+        sp = str(getattr(store, "db_path", getattr(store, "path", "")) or "")
+        self.coordinator = (
+            MessagingCoordinator(":memory:")
+            if sp == ":memory:"
+            else (MessagingCoordinator(sp + ".lifecycle.db") if sp else get_messaging_coordinator())
+        )
+        self._lease_owner = f"tt_worker_{id(self)}"
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ZayaTikTok")
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -178,7 +191,27 @@ class TikTokReplyWorker:
             if (self.closed or mode.get("mode", "auto") != "auto" or not latest
                     or latest[-1]["message_id"] not in batch_ids or latest[-1]["direction"] != "incoming"):
                 return
-            res = self.client.send_direct_message(recipient_open_id=chat_id, text=reply_text)
+            last_msg_obj = messages[-1]
+            tok = self.coordinator.acquire_lease("tiktok", "default", chat_id, self._lease_owner, ttl_seconds=30.0)
+            if tok is None:
+                return
+            try:
+                self.coordinator.set_mode("tiktok", "default", chat_id, "auto")
+                ident = PlatformIdentity("tiktok", "default", chat_id, last_msg_obj.sender_id or chat_id, last_msg_obj.message_id)
+                _, rev = self.coordinator.ingest_message(ident, direction="incoming", text=combined_text)
+                self.coordinator.begin_generation("tiktok", "default", last_msg_obj.message_id, rev, lease_owner=self._lease_owner, fence_token=tok)
+                self.coordinator.record_decision("tiktok", "default", last_msg_obj.message_id, expected_revision=rev, lease_owner=self._lease_owner, fence_token=tok, should_reply=True, reply_text=reply_text)
+                if not self.coordinator.begin_send("tiktok", "default", last_msg_obj.message_id, expected_revision=rev, lease_owner=self._lease_owner, fence_token=tok):
+                    return
+                res = self.client.send_direct_message(recipient_open_id=chat_id, text=reply_text)
+                if res.get("success") and res.get("message_id"):
+                    self.coordinator.complete_send("tiktok", "default", last_msg_obj.message_id, outcome="submitted", provider_message_id=res["message_id"])
+                elif res.get("success"):
+                    self.coordinator.complete_send("tiktok", "default", last_msg_obj.message_id, outcome="unknown")
+                else:
+                    self.coordinator.complete_send("tiktok", "default", last_msg_obj.message_id, outcome="failed", error=str(res.get("error") or ""))
+            finally:
+                self.coordinator.release_lease("tiktok", "default", chat_id, self._lease_owner, tok)
             if res.get("success") and res.get("message_id"):
                 out_msg = TikTokMessage(
                     message_id=res["message_id"],

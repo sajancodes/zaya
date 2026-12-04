@@ -146,13 +146,13 @@ def run_messaging_and_security_eval(tmp_dir: Path) -> tuple[dict, bool]:
     acc2, _ = coord.ingest_message(ident, text="hello")
     tok = coord.acquire_lease("whatsapp", "acct1", "c1", "desktop_1", ttl_seconds=10.0)
     coord.begin_generation("whatsapp", "acct1", "m1", rev, lease_owner="desktop_1", fence_token=tok)
-    coord.record_decision("whatsapp", "acct1", "m1", expected_revision=rev, should_reply=True, reply_text="hi")
+    coord.record_decision("whatsapp", "acct1", "m1", expected_revision=rev, lease_owner="desktop_1", fence_token=tok, should_reply=True, reply_text="hi")
     coord.begin_send("whatsapp", "acct1", "m1", expected_revision=rev, lease_owner="desktop_1", fence_token=tok)
     coord.close()
 
     coord2 = MessagingCoordinator(msg_db)
     rec = coord2.recover_on_restart()
-    reconciled = coord2.reconcile_delivery("whatsapp", "acct1", "m1", lambda: "prov_99")
+    reconciled = coord2.reconcile_delivery("whatsapp", "acct1", "m1", lambda: ("submitted", "prov_99"))
     coord2.close()
 
     brain = ExecutiveBrain(db_path=exec_db, reflex_fn=lambda t: "ok" if t == "ping" else None)

@@ -15,7 +15,13 @@ from services.instagram.client import InstagramClient
 from services.instagram.models import InstagramMessage
 from services.instagram.policy import generate_reply
 from services.instagram.store import InstagramStore
-from services.messaging import classify_urgency_fast, is_conversation_ending
+from services.messaging import (
+    MessagingCoordinator,
+    PlatformIdentity,
+    classify_urgency_fast,
+    get_messaging_coordinator,
+    is_conversation_ending,
+)
 
 logger = logging.getLogger("zaya.instagram.handler")
 
@@ -32,6 +38,13 @@ class InstagramReplyWorker:
         self.client = client
         self.reply_generator = reply_generator
         self.quiet_seconds = quiet_seconds
+        sp = str(getattr(store, "db_path", getattr(store, "path", "")) or "")
+        self.coordinator = (
+            MessagingCoordinator(":memory:")
+            if sp == ":memory:"
+            else (MessagingCoordinator(sp + ".lifecycle.db") if sp else get_messaging_coordinator())
+        )
+        self._lease_owner = f"ig_worker_{id(self)}"
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ZayaInstagram")
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -191,7 +204,27 @@ class InstagramReplyWorker:
             if (self.closed or chat.get("mode", "auto") != "auto" or not latest
                     or latest["direction"] != "incoming" or latest["message_id"] not in batch_ids):
                 return
-            result = self.client.send_message(chat_id, reply_body)
+            last_msg_obj = messages[-1]
+            tok = self.coordinator.acquire_lease("instagram", "default", chat_id, self._lease_owner, ttl_seconds=30.0)
+            if tok is None:
+                return
+            try:
+                self.coordinator.set_mode("instagram", "default", chat_id, "auto")
+                ident = PlatformIdentity("instagram", "default", chat_id, last_msg_obj.sender_id or chat_id, last_msg_obj.message_id)
+                _, rev = self.coordinator.ingest_message(ident, direction="incoming", text=combined_text)
+                self.coordinator.begin_generation("instagram", "default", last_msg_obj.message_id, rev, lease_owner=self._lease_owner, fence_token=tok)
+                self.coordinator.record_decision("instagram", "default", last_msg_obj.message_id, expected_revision=rev, lease_owner=self._lease_owner, fence_token=tok, should_reply=True, reply_text=reply_body)
+                if not self.coordinator.begin_send("instagram", "default", last_msg_obj.message_id, expected_revision=rev, lease_owner=self._lease_owner, fence_token=tok):
+                    return
+                result = self.client.send_message(chat_id, reply_body)
+                if result.get("success") and result.get("message_id"):
+                    self.coordinator.complete_send("instagram", "default", last_msg_obj.message_id, outcome="submitted", provider_message_id=result["message_id"])
+                elif result.get("success"):
+                    self.coordinator.complete_send("instagram", "default", last_msg_obj.message_id, outcome="unknown")
+                else:
+                    self.coordinator.complete_send("instagram", "default", last_msg_obj.message_id, outcome="failed", error=str(result.get("error") or ""))
+            finally:
+                self.coordinator.release_lease("instagram", "default", chat_id, self._lease_owner, tok)
             if not (result.get("success") and result.get("message_id")):
                 logger.warning("Instagram reply submission could not be confirmed")
                 return

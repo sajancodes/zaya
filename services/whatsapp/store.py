@@ -13,7 +13,8 @@ MODES = {'observe', 'draft', 'auto', 'manual', 'paused'}
 
 class WhatsAppStore:
     def __init__(self, path: Path | str = ':memory:') -> None:
-        if str(path) != ':memory:':
+        self.path = str(path)
+        if self.path != ':memory:':
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(str(path), check_same_thread=False)

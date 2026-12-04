@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.event_bus import bus
+from core.runtime_paths import get_memory_dir
 
 
 class MessageState(str, Enum):
@@ -100,13 +101,13 @@ DEFAULT_RATE_LIMITS: dict[str, RateLimitPolicy] = {
 class MessagingCoordinator:
     """Authoritative SQLite-backed lifecycle coordinator for social messaging.
 
-    Uses transactional BEGIN IMMEDIATE lease fencing, strict state transitions,
-    fail-closed unknown-conversation defaults ('manual'), and delivery reconciliation.
+    Requires mandatory fenced leases for generation/decision/dispatch, enforces
+    retry budgets & deadlines, and preserves DELIVERY_UNKNOWN until authoritative evidence.
     """
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         if db_path is None:
-            db_path = Path(__file__).resolve().parents[2] / "memory" / "messaging_lifecycle.db"
+            db_path = get_memory_dir() / "messaging_lifecycle.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -148,6 +149,7 @@ class MessagingCoordinator:
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     max_retries INTEGER NOT NULL DEFAULT 3,
                     next_retry_at REAL,
+                    retry_deadline_at REAL,
                     last_error TEXT,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     created_at REAL NOT NULL,
@@ -196,9 +198,12 @@ class MessagingCoordinator:
                 );
                 """
             )
-            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(msg_leases)").fetchall()}
-            if "fence_token" not in cols:
+            cols_leases = {r["name"] for r in self._conn.execute("PRAGMA table_info(msg_leases)").fetchall()}
+            if "fence_token" not in cols_leases:
                 self._conn.execute("ALTER TABLE msg_leases ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 1")
+            cols_lc = {r["name"] for r in self._conn.execute("PRAGMA table_info(msg_lifecycle)").fetchall()}
+            if "retry_deadline_at" not in cols_lc:
+                self._conn.execute("ALTER TABLE msg_lifecycle ADD COLUMN retry_deadline_at REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -226,7 +231,6 @@ class MessagingCoordinator:
         ).fetchone()
         if row is not None:
             return int(row["revision"])
-        # Fail-closed: unknown conversations default to 'manual' until explicitly delegated
         self._conn.execute(
             """
             INSERT INTO msg_conversations (platform, account_id, conversation_id, revision, mode, last_owner_takeover_at, updated_at)
@@ -278,6 +282,7 @@ class MessagingCoordinator:
         direction: str = "incoming",
         text: str = "",
         historical: bool = False,
+        retry_ttl_seconds: float = 3600.0,
         metadata: Optional[dict[str, Any]] = None,
     ) -> tuple[bool, int]:
         """Idempotently ingest a message. Duplicate webhooks and historical events are suppressed."""
@@ -314,8 +319,9 @@ class MessagingCoordinator:
                     """
                     INSERT INTO msg_lifecycle (
                         platform, account_id, message_id, conversation_id, contact_id,
-                        direction, text, state, revision_at_ingest, metadata_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        direction, text, state, revision_at_ingest, retry_deadline_at,
+                        metadata_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         identity.platform,
@@ -327,6 +333,7 @@ class MessagingCoordinator:
                         text,
                         initial_state,
                         rev,
+                        now + max(60.0, retry_ttl_seconds),
                         json.dumps(metadata or {}),
                         now,
                         now,
@@ -355,6 +362,8 @@ class MessagingCoordinator:
         ttl_seconds: float = 30.0,
     ) -> Optional[int]:
         """Atomically acquire or renew a fenced lease across processes. Returns fence_token or None."""
+        if not owner_id:
+            return None
         now = time.time()
         expires = now + max(1.0, ttl_seconds)
         with self._lock:
@@ -384,6 +393,29 @@ class MessagingCoordinator:
                 self._rollback()
                 raise
 
+    def _verify_lease_locked(
+        self,
+        platform: str,
+        account_id: str,
+        conversation_id: str,
+        owner_id: str,
+        fence_token: int,
+        now: Optional[float] = None,
+    ) -> bool:
+        if not owner_id or not isinstance(fence_token, int) or fence_token <= 0:
+            return False
+        ts = now if now is not None else time.time()
+        row = self._conn.execute(
+            "SELECT owner_id, fence_token, expires_at FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=?",
+            (platform, account_id, conversation_id),
+        ).fetchone()
+        return bool(
+            row is not None
+            and row["owner_id"] == owner_id
+            and int(row["fence_token"]) == fence_token
+            and float(row["expires_at"]) > ts
+        )
+
     def verify_lease(
         self,
         platform: str,
@@ -392,33 +424,17 @@ class MessagingCoordinator:
         owner_id: str,
         fence_token: int,
     ) -> bool:
-        now = time.time()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT owner_id, fence_token, expires_at FROM msg_leases WHERE platform=? AND account_id=? AND conversation_id=?",
-                (platform, account_id, conversation_id),
-            ).fetchone()
-            return bool(
-                row is not None
-                and row["owner_id"] == owner_id
-                and int(row["fence_token"]) == fence_token
-                and float(row["expires_at"]) > now
-            )
+            return self._verify_lease_locked(platform, account_id, conversation_id, owner_id, fence_token)
 
-    def release_lease(self, platform: str, account_id: str, conversation_id: str, owner_id: str, fence_token: Optional[int] = None) -> None:
+    def release_lease(self, platform: str, account_id: str, conversation_id: str, owner_id: str, fence_token: int) -> None:
         with self._lock:
             self._begin()
             try:
-                if fence_token is not None:
-                    self._conn.execute(
-                        "UPDATE msg_leases SET expires_at=0, owner_id='' WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=? AND fence_token=?",
-                        (platform, account_id, conversation_id, owner_id, fence_token),
-                    )
-                else:
-                    self._conn.execute(
-                        "UPDATE msg_leases SET expires_at=0, owner_id='' WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=?",
-                        (platform, account_id, conversation_id, owner_id),
-                    )
+                self._conn.execute(
+                    "UPDATE msg_leases SET expires_at=0, owner_id='' WHERE platform=? AND account_id=? AND conversation_id=? AND owner_id=? AND fence_token=?",
+                    (platform, account_id, conversation_id, owner_id, fence_token),
+                )
                 self._commit()
             except Exception:
                 self._rollback()
@@ -431,9 +447,10 @@ class MessagingCoordinator:
         message_id: str,
         expected_revision: int,
         *,
-        lease_owner: Optional[str] = None,
-        fence_token: Optional[int] = None,
+        lease_owner: str,
+        fence_token: int,
     ) -> bool:
+        """Mandatory fenced-lease generation entry."""
         now = time.time()
         with self._lock:
             self._begin()
@@ -445,10 +462,9 @@ class MessagingCoordinator:
                 if not row or not self._can_transition(row["state"], MessageState.GENERATING.value):
                     self._commit()
                     return False
-                if lease_owner is not None and fence_token is not None:
-                    if not self.verify_lease(platform, account_id, row["conversation_id"], lease_owner, fence_token):
-                        self._commit()
-                        return False
+                if not self._verify_lease_locked(platform, account_id, row["conversation_id"], lease_owner, fence_token, now):
+                    self._commit()
+                    return False
                 conv_row = self._conn.execute(
                     "SELECT revision FROM msg_conversations WHERE platform=? AND account_id=? AND conversation_id=?",
                     (platform, account_id, row["conversation_id"]),
@@ -473,10 +489,13 @@ class MessagingCoordinator:
         message_id: str,
         *,
         expected_revision: int,
+        lease_owner: str,
+        fence_token: int,
         should_reply: bool,
         reply_text: str = "",
         draft_only: bool = False,
     ) -> MessageState:
+        """Mandatory fenced-lease decision recording."""
         now = time.time()
         with self._lock:
             self._begin()
@@ -489,6 +508,9 @@ class MessagingCoordinator:
                     self._commit()
                     return MessageState.CANCELLED
                 if row["state"] in TERMINAL_STATES:
+                    self._commit()
+                    return MessageState(row["state"])
+                if not self._verify_lease_locked(platform, account_id, row["conversation_id"], lease_owner, fence_token, now):
                     self._commit()
                     return MessageState(row["state"])
 
@@ -536,27 +558,38 @@ class MessagingCoordinator:
         message_id: str,
         *,
         expected_revision: int,
-        lease_owner: Optional[str] = None,
-        fence_token: Optional[int] = None,
+        lease_owner: str,
+        fence_token: int,
         mode_check_fn: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Verify lease, mode, revision, and rate limit immediately before dispatch, then persist SENDING."""
+        """Verify mandatory fenced lease, retry budget/deadline, mode, revision, and rate limit before dispatch."""
         now = time.time()
         with self._lock:
             self._begin()
             try:
                 row = self._conn.execute(
-                    "SELECT conversation_id, state, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    "SELECT conversation_id, state, retry_count, max_retries, next_retry_at, retry_deadline_at FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
                     (platform, account_id, message_id),
                 ).fetchone()
                 if not row or not self._can_transition(row["state"], MessageState.SENDING.value):
                     self._commit()
                     return False
-                if row["state"] == MessageState.FAILED.value and int(row["retry_count"]) > int(row["max_retries"]):
+                if not self._verify_lease_locked(platform, account_id, row["conversation_id"], lease_owner, fence_token, now):
                     self._commit()
                     return False
-                if lease_owner is not None and fence_token is not None:
-                    if not self.verify_lease(platform, account_id, row["conversation_id"], lease_owner, fence_token):
+                if row["retry_deadline_at"] is not None and now > float(row["retry_deadline_at"]):
+                    if self._can_transition(row["state"], MessageState.CANCELLED.value):
+                        self._conn.execute(
+                            "UPDATE msg_lifecycle SET state=?, last_error='retry_deadline_exceeded', updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
+                            (MessageState.CANCELLED.value, now, platform, account_id, message_id),
+                        )
+                    self._commit()
+                    return False
+                if row["state"] == MessageState.FAILED.value:
+                    if int(row["retry_count"]) >= int(row["max_retries"]):
+                        self._commit()
+                        return False
+                    if row["next_retry_at"] is not None and now < float(row["next_retry_at"]):
                         self._commit()
                         return False
 
@@ -637,7 +670,7 @@ class MessagingCoordinator:
                     max_retries = int(row["max_retries"])
                     new_state = MessageState.FAILED
                     backoff = min(60.0, 2.0 ** retries)
-                    next_retry = (now + backoff) if retries <= max_retries else None
+                    next_retry = (now + backoff) if retries < max_retries else None
                     self._conn.execute(
                         """
                         UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, last_error=?, updated_at=?
@@ -666,9 +699,13 @@ class MessagingCoordinator:
         platform: str,
         account_id: str,
         message_id: str,
-        check_fn: Callable[[], Optional[str]],
+        check_fn: Callable[[], tuple[str, Optional[str]] | Optional[str]],
     ) -> MessageState:
-        """Reconcile a DELIVERY_UNKNOWN message atomically so competing workers cannot overwrite newer states."""
+        """Reconcile a DELIVERY_UNKNOWN message atomically.
+
+        Missing provider IDs NEVER count as confirmed non-delivery: preserve DELIVERY_UNKNOWN
+        unless check_fn explicitly returns ('confirmed_not_sent', None).
+        """
         now = time.time()
         with self._lock:
             row = self._conn.execute(
@@ -678,7 +715,14 @@ class MessagingCoordinator:
             if not row or row["state"] != MessageState.DELIVERY_UNKNOWN.value:
                 return MessageState(row["state"]) if row else MessageState.FAILED
 
-        provider_id = check_fn()
+        res = check_fn()
+        if isinstance(res, tuple):
+            status_tag, provider_id = res[0], res[1]
+        elif res:
+            status_tag, provider_id = "submitted", res
+        else:
+            status_tag, provider_id = "unknown", None
+
         with self._lock:
             self._begin()
             try:
@@ -689,25 +733,33 @@ class MessagingCoordinator:
                 if not cur_row or cur_row["state"] != MessageState.DELIVERY_UNKNOWN.value:
                     self._commit()
                     return MessageState(cur_row["state"]) if cur_row else MessageState.FAILED
+
                 if provider_id:
+                    target = MessageState.DELIVERED if status_tag == "delivered" else MessageState.SUBMITTED
                     self._conn.execute(
                         "UPDATE msg_lifecycle SET state=?, provider_message_id=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=? AND state=?",
-                        (MessageState.SUBMITTED.value, provider_id, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
+                        (target.value, provider_id, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
                     )
                     self._commit()
-                    return MessageState.SUBMITTED
-                retries = int(cur_row["retry_count"]) + 1
-                backoff = min(60.0, 2.0 ** retries)
-                next_retry = (now + backoff) if retries <= int(cur_row["max_retries"]) else None
-                self._conn.execute(
-                    """
-                    UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, updated_at=?
-                    WHERE platform=? AND account_id=? AND message_id=? AND state=?
-                    """,
-                    (MessageState.FAILED.value, retries, next_retry, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
-                )
+                    return target
+
+                if status_tag == "confirmed_not_sent":
+                    retries = int(cur_row["retry_count"]) + 1
+                    backoff = min(60.0, 2.0 ** retries)
+                    next_retry = (now + backoff) if retries < int(cur_row["max_retries"]) else None
+                    self._conn.execute(
+                        """
+                        UPDATE msg_lifecycle SET state=?, retry_count=?, next_retry_at=?, updated_at=?
+                        WHERE platform=? AND account_id=? AND message_id=? AND state=?
+                        """,
+                        (MessageState.FAILED.value, retries, next_retry, now, platform, account_id, message_id, MessageState.DELIVERY_UNKNOWN.value),
+                    )
+                    self._commit()
+                    return MessageState.FAILED
+
+                # Preserve DELIVERY_UNKNOWN until authoritative evidence exists
                 self._commit()
-                return MessageState.FAILED
+                return MessageState.DELIVERY_UNKNOWN
             except Exception:
                 self._rollback()
                 raise
@@ -738,7 +790,6 @@ class MessagingCoordinator:
                 raise
 
     def mark_owner_takeover(self, platform: str, account_id: str, conversation_id: str) -> int:
-        """Record manual owner takeover, bump revision, and cancel stale in-flight replies."""
         now = time.time()
         with self._lock:
             self._begin()
@@ -775,7 +826,6 @@ class MessagingCoordinator:
                 raise
 
     def recover_on_restart(self) -> dict[str, int]:
-        """Reconcile interrupted states after a process restart."""
         now = time.time()
         with self._lock:
             self._begin()
@@ -825,7 +875,6 @@ class MessagingCoordinator:
         reason: str,
         notify_owner: bool = False,
     ) -> bool:
-        """Persist a deduplicated urgency/pass-along alert independently of reply generation."""
         now = time.time()
         with self._lock:
             self._begin()
@@ -889,3 +938,13 @@ class MessagingCoordinator:
             except Exception:
                 self._rollback()
                 raise
+
+
+_global_coordinator: Optional[MessagingCoordinator] = None
+
+
+def get_messaging_coordinator() -> MessagingCoordinator:
+    global _global_coordinator
+    if _global_coordinator is None:
+        _global_coordinator = MessagingCoordinator()
+    return _global_coordinator
