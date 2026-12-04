@@ -9,6 +9,14 @@ import threading
 import time
 from core.event_bus import bus
 from core.execution_policy import trust_context, TRUST_EXTERNAL_MESSAGE
+from services.messaging import (
+    MessageState,
+    MessagingCoordinator,
+    PlatformIdentity,
+    classify_urgency_fast,
+    is_conversation_ending,
+    should_introduce_assistant,
+)
 from services.whatsapp.importance import classify
 from services.whatsapp.policy import generate_reply, may_reply
 
@@ -52,9 +60,10 @@ def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict
 
 
 class ReplyWorker:
-    def __init__(self, store, adapter, classifier=classify, generator=generate_reply, *, quiet_seconds=1.5) -> None:
+    def __init__(self, store, adapter, classifier=classify, generator=generate_reply, *, quiet_seconds=1.5, coordinator: MessagingCoordinator | None = None) -> None:
         self.store, self.adapter = store, adapter
         self.classifier, self.generator = classifier, generator
+        self.coordinator = coordinator or getattr(store, "coordinator", None) or MessagingCoordinator(":memory:")
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ZayaWhatsApp')
         self.slots = threading.BoundedSemaphore(50)
         self._locks: dict[str, threading.Lock] = {}
@@ -214,6 +223,17 @@ class ReplyWorker:
             simulator = getattr(self.store, 'simulator', None) or ChatSimulator(self.store)
             contact_profile = simulator.get_contact_profile(message.chat_id)
 
+            # Intelligent silence on pure conversation-ending acknowledgements (non-urgent)
+            if (self._is_auto_mode(state) and len(history) > len(messages)
+                    and all(is_conversation_ending(m.text) for m in messages)
+                    and not any(classify_urgency_fast(m.text, contact_profile).get('notify_owner') for m in messages)):
+                for m in messages:
+                    ident = PlatformIdentity("whatsapp", "default", message.chat_id, m.sender_id or message.chat_id, m.message_id)
+                    _, rev = self.coordinator.ingest_message(ident, direction="incoming", text=m.text or "")
+                    self.coordinator.record_decision("whatsapp", "default", m.message_id, expected_revision=rev, should_reply=False)
+                    self.store.claim_message(m.message_id)
+                return True
+
             is_new_chat = (not state.get('last_manual_owner_message_at') and not state.get('last_ai_message_at'))
             fast_reply = None
             if self._is_auto_mode(state) and is_new_chat and messages[-1].complete and messages[-1].source != 'hermes_hook':
@@ -308,7 +328,8 @@ class ReplyWorker:
                              and row['complete'] and row['source'] != 'hermes_hook' and row['message_id'] not in held_ids}
             if reply_to is not None and (not isinstance(reply_to, str) or reply_to not in valid_targets):
                 reply_to = None
-            reply = 'Zaya · Sajan Rai’s AI assistant:\n' + reply
+            if should_introduce_assistant(history):
+                reply = 'Zaya · Sajan Rai’s AI assistant:\n' + reply
             self.store.save_draft(message.message_id, reply)
             if draft_only:
                 for incoming in eligible:

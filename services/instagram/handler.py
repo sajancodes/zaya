@@ -10,10 +10,12 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from core.event_bus import bus
+from core.execution_policy import TRUST_EXTERNAL_MESSAGE, trust_context
 from services.instagram.client import InstagramClient
 from services.instagram.models import InstagramMessage
 from services.instagram.policy import generate_reply
 from services.instagram.store import InstagramStore
+from services.messaging import classify_urgency_fast, is_conversation_ending
 
 logger = logging.getLogger("zaya.instagram.handler")
 
@@ -115,11 +117,13 @@ class InstagramReplyWorker:
         except Exception:
             logger.debug("Instagram typing indicator could not be started", exc_info=True)
 
+        token = trust_context.set(TRUST_EXTERNAL_MESSAGE)
         try:
             self._generate_and_dispatch(chat_id, messages, combined_text)
         except Exception:
             logger.exception("Instagram reply batch failed")
         finally:
+            trust_context.reset(token)
             try:
                 self.client.send_action(chat_id, "typing_off")
             except Exception:
@@ -134,6 +138,24 @@ class InstagramReplyWorker:
         last_msg = self.store.get_last_message(chat_id)
         if last_msg and (last_msg.get("direction") == "outgoing" or last_msg.get("sender_id") == "me"):
             logger.info(f"Last message in Instagram chat {chat_id} is already mine (outgoing). Skipping auto-reply.")
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
+        fast_urg = classify_urgency_fast(combined_text, contact)
+        if fast_urg.get("notify_owner"):
+            last_mid = messages[-1].message_id
+            alert_id = f"ig_alert_{last_mid}"
+            if self.store.record_alert(alert_id, chat_id, last_mid, fast_urg["reason"]):
+                bus.publish(
+                    "instagram.alert",
+                    alert_id=alert_id,
+                    chat_id=chat_id,
+                    reason=fast_urg["reason"],
+                    summary=f"Urgent Instagram message from {contact.get('username') or chat_id}: {combined_text[:80]}",
+                )
+
+        if len(history) > len(messages) and all(is_conversation_ending(m.text) for m in messages) and not fast_urg.get("notify_owner"):
             for m in messages:
                 self.store.mark_handled(m.message_id)
             return

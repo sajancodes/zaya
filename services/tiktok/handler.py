@@ -10,6 +10,8 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from core.event_bus import bus
+from core.execution_policy import TRUST_EXTERNAL_MESSAGE, trust_context
+from services.messaging import classify_urgency_fast, is_conversation_ending
 from services.tiktok.client import TikTokClient
 from services.tiktok.models import TikTokComment, TikTokMessage
 from services.tiktok.policy import generate_comment_reply, generate_reply
@@ -127,7 +129,22 @@ class TikTokReplyWorker:
             return
 
         combined_text = "\n".join(m.text for m in messages if m.text)
+        fast_urg = classify_urgency_fast(combined_text, contact)
+        if fast_urg.get("notify_owner"):
+            bus.publish(
+                "tiktok.owner_alert",
+                chat_id=chat_id,
+                reason=fast_urg["reason"],
+                text=combined_text,
+                reply_draft="",
+            )
 
+        if len(history) > len(messages) and all(is_conversation_ending(m.text) for m in messages) and not fast_urg.get("notify_owner"):
+            for m in messages:
+                self.store.mark_handled(m.message_id)
+            return
+
+        token = trust_context.set(TRUST_EXTERNAL_MESSAGE)
         try:
             decision = self.reply_generator(
                 incoming_text=combined_text,
@@ -137,6 +154,8 @@ class TikTokReplyWorker:
         except Exception as e:
             logger.error(f"Error executing TikTok AI reply policy: {e}", exc_info=True)
             return
+        finally:
+            trust_context.reset(token)
 
         reply_text = str(decision.get("reply") or "").strip()
         should_reply = bool(decision.get("should_reply", True))
