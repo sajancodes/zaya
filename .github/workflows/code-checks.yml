@@ -29,6 +29,8 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest tests -q --disable-warnings
+      - name: Run acceptance benchmark suite
+        run: python tools/eval_zaya.py
       - name: Audit release dependencies
         run: python -m pip_audit -r requirements.txt
   website:

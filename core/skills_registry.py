@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER
+from core.runtime_paths import get_memory_dir
 
 _ALLOWED_APPROVAL_TRUST = {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}
 
@@ -180,6 +181,66 @@ class MCPServerRegistry:
         return True
 
 
+class MCPClient:
+    """Standards-compatible MCP JSON-RPC 2.0 client with mandatory policy & scope enforcement."""
+
+    def __init__(
+        self,
+        registry: MCPServerRegistry,
+        *,
+        transport_fn: Optional[Any] = None,
+        timeout_s: float = 10.0,
+    ) -> None:
+        self.registry = registry
+        self._transport_fn = transport_fn
+        self.timeout_s = timeout_s
+
+    def _rpc(self, server_name: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        srv = self.registry._servers.get(server_name)
+        if not srv or not srv["approved"]:
+            raise PermissionError(f"MCP server '{server_name}' is not approved.")
+        payload = {"jsonrpc": "2.0", "id": int(time.time() * 1000), "method": method, "params": params}
+        if self._transport_fn is not None:
+            return self._transport_fn(srv["transport_url"], payload)
+        import urllib.request
+        url = srv.get("transport_url") or ""
+        if not url.startswith(("http://", "https://")):
+            raise ValueError(f"Unsupported MCP transport URL: {url}")
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def discover_tools(self, server_name: str) -> list[dict[str, Any]]:
+        """Discover tools from an approved server, filtering out any tool not in allowed_tools."""
+        srv = self.registry._servers.get(server_name)
+        if not srv or not srv["approved"]:
+            return []
+        resp = self._rpc(server_name, "tools/list", {})
+        tools = (resp.get("result") or {}).get("tools") or []
+        return [t for t in tools if isinstance(t, dict) and t.get("name") in srv["allowed_tools"]]
+
+    def call_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        required_scope: Optional[str] = None,
+        granted_scopes: Optional[set[str]] = None,
+    ) -> dict[str, Any]:
+        if not self.registry.is_tool_allowed(
+            server_name, tool_name, required_scope=required_scope, granted_scopes=granted_scopes
+        ):
+            raise PermissionError(f"MCP tool '{server_name}.{tool_name}' denied by policy.")
+        return self._rpc(server_name, "tools/call", {"name": tool_name, "arguments": arguments})
+
+
 @dataclass(frozen=True)
 class ApprovalRecord:
     approved_by: str
@@ -195,7 +256,7 @@ class SkillEvolutionStore:
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         if db_path is None:
-            db_path = Path(__file__).resolve().parents[1] / "memory" / "skill_evolution.db"
+            db_path = get_memory_dir() / "skill_evolution.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -286,10 +347,10 @@ class SkillEvolutionStore:
         now = approval.approved_at or time.time()
         with self._lock:
             row = self._conn.execute(
-                "SELECT tests_passed, test_artifact_hash FROM evolved_skills WHERE name=? AND version=?",
+                "SELECT status, tests_passed, test_artifact_hash FROM evolved_skills WHERE name=? AND version=?",
                 (name, version),
             ).fetchone()
-            if not row or not row["tests_passed"] or row["test_artifact_hash"] != approval.test_artifact_hash:
+            if not row or row["status"] == "revoked" or not row["tests_passed"] or row["test_artifact_hash"] != approval.test_artifact_hash:
                 return False
             self._conn.execute(
                 "UPDATE evolved_skills SET status='rolled_back' WHERE name=? AND status='active'",

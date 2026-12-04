@@ -12,6 +12,7 @@ from core.proactive_and_verify import (
 from core.skills_registry import (
     AgentSkillsRegistry,
     ApprovalRecord,
+    MCPClient,
     MCPServerRegistry,
     SkillEvolutionStore,
 )
@@ -44,10 +45,21 @@ def test_agent_skills_integrity_traversal_and_mcp_scopes(tmp_path):
 
     # MCP rejects wildcard tools and enforces scopes
     mcp = MCPServerRegistry()
-    mcp.register_server("docs_srv", approved=True, allowed_tools={"*", "query_docs"}, scopes={"docs:read"})
+    mcp.register_server("docs_srv", approved=True, allowed_tools={"*", "query_docs"}, scopes={"docs:read"}, transport_url="https://mcp.local/rpc")
     assert mcp.is_tool_allowed("docs_srv", "delete_all") is False
     assert mcp.is_tool_allowed("docs_srv", "query_docs", required_scope="docs:read", granted_scopes=set()) is False
     assert mcp.is_tool_allowed("docs_srv", "query_docs", required_scope="docs:read", granted_scopes={"docs:read"}) is True
+
+    client = MCPClient(
+        mcp,
+        transport_fn=lambda url, payload: {
+            "jsonrpc": "2.0",
+            "id": payload["id"],
+            "result": {"tools": [{"name": "query_docs"}, {"name": "delete_all"}], "ok": True},
+        },
+    )
+    assert [t["name"] for t in client.discover_tools("docs_srv")] == ["query_docs"]
+    assert client.call_tool("docs_srv", "query_docs", {"q": "x"}, required_scope="docs:read", granted_scopes={"docs:read"})["result"]["ok"] is True
 
 
 def test_skill_evolution_authenticated_approval_revocation_and_safe_rollback():
@@ -68,9 +80,10 @@ def test_skill_evolution_authenticated_approval_revocation_and_safe_rollback():
         v2 = store.propose_candidate("clean_logs", {"cmd": "echo v2"}, provenance="session_2")
         assert store.get_active("clean_logs")["version"] == 1
 
-        # Revocation removes active skill
+        # Revocation removes active skill and blocks reactivation of the revoked version
         assert store.revoke_skill("clean_logs", actor="sajan", reason="audit") >= 1
         assert store.get_active("clean_logs") is None
+        assert store.approve_candidate("clean_logs", v1, ApprovalRecord("sajan", TRUST_LOCAL_OWNER, "sha_test_1")) is False
     finally:
         store.close()
 

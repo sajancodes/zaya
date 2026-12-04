@@ -264,8 +264,8 @@ class ConversationalGate:
                 self._active_speaker_id = None
 
             speaker_matches_followup = (
-                self._active_speaker_id is None
-                or speaker_id == self._active_speaker_id
+                (self._active_speaker_id is not None and speaker_id == self._active_speaker_id)
+                or (self._active_speaker_id is None and speaker_id == "unknown" and signals.device_directed_score >= 0.65)
             )
             in_follow_up = (
                 self._state in {GateState.FOLLOW_UP, GateState.LISTENING, GateState.ADDRESSED}

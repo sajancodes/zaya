@@ -9,6 +9,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from core.runtime_paths import get_memory_dir
+
 
 class ProactiveAction(str, Enum):
     SILENT = "SILENT"
@@ -40,7 +42,7 @@ class ProactiveScorer:
 
     def __init__(
         self,
-        db_path: Path | str = ":memory:",
+        db_path: Path | str | None = None,
         *,
         cooldown_s: float = 300.0,
         critical_cooldown_s: float = 30.0,
@@ -51,11 +53,13 @@ class ProactiveScorer:
         self.critical_cooldown_s = critical_cooldown_s
         self.max_per_hour = max_per_hour
         self.retention_s = retention_s
+        if db_path is None:
+            db_path = get_memory_dir() / "proactive_interventions.db"
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(
             """
@@ -83,61 +87,73 @@ class ProactiveScorer:
     ) -> ProactiveAction:
         ts = now if now is not None else time.time()
         with self._lock:
-            # Prune expired keys (bounded storage)
-            self._conn.execute("DELETE FROM proactive_interventions WHERE claimed_at < ?", (ts - self.retention_s,))
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM proactive_interventions WHERE claimed_at < ?", (ts - self.retention_s,))
 
-            row = self._conn.execute(
-                "SELECT claimed_at FROM proactive_interventions WHERE intervention_key=?",
-                (candidate.key,),
-            ).fetchone()
-            last = float(row["claimed_at"]) if row else None
+                row = self._conn.execute(
+                    "SELECT claimed_at FROM proactive_interventions WHERE intervention_key=?",
+                    (candidate.key,),
+                ).fetchone()
+                last = float(row["claimed_at"]) if row else None
 
-            # Authorized routines still respect deduplication, cooldown, and fresh authorization
-            if candidate.authorized_routine:
-                if not candidate.authorization_valid or candidate.confidence < 0.85:
-                    return ProactiveAction.SILENT
-                if last is not None and (ts - last) < self.cooldown_s:
-                    return ProactiveAction.SILENT
-                self._claim(candidate.key, ProactiveAction.RUN_AUTHORIZED_ROUTINE, ts)
-                return ProactiveAction.RUN_AUTHORIZED_ROUTINE
+                if candidate.authorized_routine:
+                    if not candidate.authorization_valid or candidate.confidence < 0.85:
+                        self._conn.execute("COMMIT")
+                        return ProactiveAction.SILENT
+                    if last is not None and (ts - last) < self.cooldown_s:
+                        self._conn.execute("COMMIT")
+                        return ProactiveAction.SILENT
+                    self._claim_locked(candidate.key, ProactiveAction.RUN_AUTHORIZED_ROUTINE, ts)
+                    self._conn.execute("COMMIT")
+                    return ProactiveAction.RUN_AUTHORIZED_ROUTINE
 
-            is_critical = candidate.urgency >= 0.92 and candidate.confidence >= 0.85
-            if last is not None:
-                min_gap = self.critical_cooldown_s if is_critical else self.cooldown_s
-                if (ts - last) < min_gap:
-                    return ProactiveAction.SILENT
+                is_critical = candidate.urgency >= 0.92 and candidate.confidence >= 0.85
+                if last is not None:
+                    min_gap = self.critical_cooldown_s if is_critical else self.cooldown_s
+                    if (ts - last) < min_gap:
+                        self._conn.execute("COMMIT")
+                        return ProactiveAction.SILENT
 
-            hour_count = self._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM proactive_interventions WHERE claimed_at >= ? AND action IN (?, ?, ?)",
-                (ts - 3600.0, ProactiveAction.NOTIFY_OWNER.value, ProactiveAction.SUGGEST.value, ProactiveAction.RUN_AUTHORIZED_ROUTINE.value),
-            ).fetchone()["cnt"]
-            if hour_count >= self.max_per_hour and not is_critical:
-                return ProactiveAction.PREPARE_CONTEXT
+                hour_count = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM proactive_interventions WHERE claimed_at >= ? AND action IN (?, ?, ?)",
+                    (ts - 3600.0, ProactiveAction.NOTIFY_OWNER.value, ProactiveAction.SUGGEST.value, ProactiveAction.RUN_AUTHORIZED_ROUTINE.value),
+                ).fetchone()["cnt"]
+                if hour_count >= self.max_per_hour and not is_critical:
+                    self._conn.execute("COMMIT")
+                    return ProactiveAction.PREPARE_CONTEXT
 
-            utility = (
-                0.35 * candidate.urgency
-                + 0.25 * candidate.relevance
-                + 0.20 * candidate.confidence
-                + 0.20 * candidate.benefit
-                - 0.35 * candidate.interruption_cost
-                - (0.25 if quiet_hours else 0.0)
-                - (0.15 if owner_busy else 0.0)
-            )
+                utility = (
+                    0.35 * candidate.urgency
+                    + 0.25 * candidate.relevance
+                    + 0.20 * candidate.confidence
+                    + 0.20 * candidate.benefit
+                    - 0.35 * candidate.interruption_cost
+                    - (0.25 if quiet_hours else 0.0)
+                    - (0.15 if owner_busy else 0.0)
+                )
 
-            if is_critical:
-                self._claim(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
-                return ProactiveAction.NOTIFY_OWNER
-            if utility >= 0.55 and not quiet_hours:
-                self._claim(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
-                return ProactiveAction.NOTIFY_OWNER
-            if utility >= 0.35 and not quiet_hours and not owner_busy:
-                self._claim(candidate.key, ProactiveAction.SUGGEST, ts)
-                return ProactiveAction.SUGGEST
-            if utility >= 0.20:
-                return ProactiveAction.PREPARE_CONTEXT
-            return ProactiveAction.SILENT
+                if is_critical:
+                    self._claim_locked(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
+                    self._conn.execute("COMMIT")
+                    return ProactiveAction.NOTIFY_OWNER
+                if utility >= 0.55 and not quiet_hours:
+                    self._claim_locked(candidate.key, ProactiveAction.NOTIFY_OWNER, ts)
+                    self._conn.execute("COMMIT")
+                    return ProactiveAction.NOTIFY_OWNER
+                if utility >= 0.35 and not quiet_hours and not owner_busy:
+                    self._claim_locked(candidate.key, ProactiveAction.SUGGEST, ts)
+                    self._conn.execute("COMMIT")
+                    return ProactiveAction.SUGGEST
+                self._conn.execute("COMMIT")
+                if utility >= 0.20:
+                    return ProactiveAction.PREPARE_CONTEXT
+                return ProactiveAction.SILENT
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
-    def _claim(self, key: str, action: ProactiveAction, ts: float) -> None:
+    def _claim_locked(self, key: str, action: ProactiveAction, ts: float) -> None:
         self._conn.execute(
             """
             INSERT INTO proactive_interventions (intervention_key, action, claimed_at, delivered_at)
@@ -146,17 +162,28 @@ class ProactiveScorer:
             """,
             (key, action.value, ts),
         )
-        self._conn.commit()
 
     def confirm_delivered(self, key: str, now: Optional[float] = None) -> bool:
         ts = now if now is not None else time.time()
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE proactive_interventions SET delivered_at=? WHERE intervention_key=?",
-                (ts, key),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "UPDATE proactive_interventions SET delivered_at=? WHERE intervention_key=?",
+                    (ts, key),
+                )
+                self._conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_unconfirmed_claims(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM proactive_interventions WHERE delivered_at IS NULL ORDER BY claimed_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def is_delivered(self, key: str) -> bool:
         with self._lock:
