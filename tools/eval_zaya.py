@@ -99,9 +99,9 @@ def run_messaging_and_security_eval() -> dict:
         reconciled = coord.reconcile_delivery("whatsapp", "acct1", "m1", lambda: "prov_99")
 
         # Security: external contact cannot invoke reflex/tools
-        denied = brain.handle(ExecutiveRequest("sec_1", "ping", trust_level=TRUST_EXTERNAL_MESSAGE))
+        denied = brain.handle(ExecutiveRequest("sec_1", "ping", principal_id="contact_1", trust_level=TRUST_EXTERNAL_MESSAGE))
         t0 = time.perf_counter()
-        ok = brain.handle(ExecutiveRequest("own_1", "ping", trust_level=TRUST_LOCAL_OWNER))
+        ok = brain.handle(ExecutiveRequest("own_1", "ping", principal_id="owner_sajan", trust_level=TRUST_LOCAL_OWNER))
         reflex_ms = (time.perf_counter() - t0) * 1000.0
 
         return {
