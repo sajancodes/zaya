@@ -89,9 +89,9 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
     if isinstance(result, dict) and 'reply' in result:
         return result
     return {
-        'reply': "Hello! Zaya here, Sajan's AI assistant. Sajan is currently away from his desk, but I've got your message noted down for him!",
-        'needs_owner': True,
+        'reply': "Hello! Zaya here, Sajan's AI assistant. I received your message.",
+        'needs_owner': False,
         'should_reply': True,
         'reply_to_id': None,
-        'owner_alert_reason': 'Fallback reply generated after AI timeout.'
+        'owner_alert_reason': ''
     }

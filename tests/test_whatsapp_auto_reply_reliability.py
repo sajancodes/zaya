@@ -174,9 +174,24 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         with patch('core.gemini.as_json', return_value=None):
             decision = generate_reply(msg, context)
             self.assertTrue(decision['should_reply'])
-            self.assertTrue(decision['needs_owner'])
+            self.assertFalse(decision['needs_owner'])
             self.assertIn('Zaya here', decision['reply'])
-            self.assertIn('noted down', decision['reply'])
+            self.assertIn('received your message', decision['reply'])
+
+    def test_ordinary_message_during_provider_timeout_stays_quiet(self):
+        from core.proactive_manager import ProactiveManager
+
+        chat = 'contact@s.whatsapp.net'
+        message = Message('timeout', chat, chat, 'What song is playing?', time.time(), 'incoming', 'native_bridge')
+        self.store.ingest(message)
+        worker = ReplyWorker(self.store, self.adapter)
+        try:
+            with patch('core.gemini.as_json', return_value=None):
+                worker.process(message)
+            self.adapter.send.assert_called_once()
+            self.assertIsNone(ProactiveManager(self.store).next_relay())
+        finally:
+            worker.close()
 
     def test_store_init_migrates_manual_chats_to_auto(self):
         """When global mode is auto, existing chats marked manual by old takeover are migrated to auto."""
