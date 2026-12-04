@@ -335,6 +335,7 @@ class SafeToolExecutionLayer:
 
     def __init__(self, registry: Any = None) -> None:
         self.registry = registry
+        self._worker_slots = threading.BoundedSemaphore(8)
         # Workers that outlive a timed-out call are detached: we keep a handle
         # so they can be inspected/cancelled without ever joining them on the
         # caller's thread.
@@ -367,8 +368,8 @@ class SafeToolExecutionLayer:
     def _get_registry(self) -> Any:
         if self.registry is not None:
             return self.registry
-        from core.action_loader import discover_actions
-        return discover_actions()
+        from core.action_loader import get_action_registry
+        return get_action_registry()
 
     def validate_arguments(self, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str | None]:
         """Validates tool arguments against the tool's registered parameters schema."""
@@ -444,9 +445,14 @@ class SafeToolExecutionLayer:
         def _invoke() -> Any:
             return reg.run(tool_name, arguments)
 
+        if not self._worker_slots.acquire(blocking=False):
+            return ToolResult('failed', 'Tool workers are busy. No new action was started.', retryable=True)
+
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = None
         try:
             future = executor.submit(copy_context().run, _invoke)
+            future.add_done_callback(lambda _: self._worker_slots.release())
             try:
                 raw_result = future.result(timeout=timeout)
                 normalized = normalize(raw_result)
@@ -481,8 +487,9 @@ class SafeToolExecutionLayer:
                     retryable=False,
                 )
         finally:
-            # wait=False never joins the worker; it only releases executor
-            # bookkeeping. On timeout the worker keeps running detached.
+            if future is None:
+                self._worker_slots.release()
+            # On a deadline the worker keeps its slot until it actually exits.
             executor.shutdown(wait=False)
 
 

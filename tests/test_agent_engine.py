@@ -57,6 +57,31 @@ class AgentEngineTests(unittest.TestCase):
         self.assertEqual(owner_result.summary, TRUST_AUTHENTICATED_REMOTE_OWNER)
         self.assertEqual(external_result.status, "failed")
 
+    def test_timed_out_worker_keeps_capacity_until_it_exits(self):
+        from threading import BoundedSemaphore, Event
+
+        started, release = Event(), Event()
+
+        def slow_action(parameters):
+            started.set()
+            release.wait(5)
+            return ToolResult("success", "finished")
+
+        action = ActionRecord(name="slow_action", handler=slow_action, valid=True)
+        layer = SafeToolExecutionLayer()
+        registry = ActionRegistry({"slow_action": action}, lambda _: None)
+        layer._worker_slots = BoundedSemaphore(1)
+        with patch("core.action_loader.get_action_registry", return_value=registry):
+            try:
+                first = layer.execute_tool("slow_action", {}, timeout=0.1)
+                self.assertTrue(started.is_set())
+                self.assertTrue(first.data["timed_out"])
+                second = layer.execute_tool("slow_action", {})
+                self.assertEqual(second.status, "failed")
+                self.assertIn("busy", second.summary)
+            finally:
+                release.set()
+
     # 1. A valid multi-step plan
     def test_01_valid_multi_step_plan(self) -> None:
         steps = [
