@@ -193,6 +193,27 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         finally:
             worker.close()
 
+    def test_explicit_draft_stays_local_under_global_auto(self):
+        chat = 'draft@s.whatsapp.net'
+        self.store.ingest(Message('seed-id', chat, chat, 'Earlier message', time.time() - 60, 'incoming', 'native_bridge'))
+        self.store.set_mode(chat, 'draft')
+        self.store.set_global_mode('auto')
+        message = Message('draft-id', chat, chat, 'Can you tell me more?', time.time(), 'incoming', 'native_bridge')
+        self.store.ingest(message)
+        worker = ReplyWorker(
+            self.store, self.adapter,
+            classifier=lambda *args: {'score': 20, 'needs_owner': False, 'notify_owner': False},
+            generator=lambda *args: {'reply': 'A suggested reply', 'needs_owner': False},
+        )
+        try:
+            worker.process(message)
+            self.assertEqual(self.store.chat(chat)['mode'], 'draft')
+            draft = self.store.rows('SELECT draft FROM wa_messages WHERE message_id=?', ('draft-id',))[0]['draft']
+            self.assertIn('A suggested reply', draft)
+            self.adapter.send.assert_not_called()
+        finally:
+            worker.close()
+
     def test_store_init_migrates_manual_chats_to_auto(self):
         """When global mode is auto, existing chats marked manual by old takeover are migrated to auto."""
         # Directly insert a chat with mode='manual'

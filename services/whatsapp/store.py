@@ -307,14 +307,14 @@ class WhatsAppStore:
         """Fresh owner delegation for direct chats; never replay old messages.
 
         An owner message still takes over its chat. Explicitly paused chats and
-        groups keep their own modes. Future direct chats inherit this setting.
+        draft chats and groups keep their own modes. Future direct chats inherit this setting.
         """
         if mode not in {'auto', 'observe'}:
             raise ValueError('Global WhatsApp mode must be auto or observe.')
         with self.lock, self.db:
             self.db.execute('INSERT OR REPLACE INTO wa_settings VALUES(?,?)', ('default_dm_mode', mode))
             if mode == 'auto':
-                changed = self.db.execute("UPDATE wa_chats SET mode='auto',ai_active=1,started_at=? WHERE chat_type='dm' AND mode!='paused'", (time.time(),)).rowcount
+                changed = self.db.execute("UPDATE wa_chats SET mode='auto',ai_active=1,started_at=? WHERE chat_type='dm' AND mode NOT IN ('paused', 'draft')", (time.time(),)).rowcount
                 # Auto mode starts with the next incoming message. Old pending
                 # previews must not all be read aloud when auto is later stopped.
                 self.db.execute("UPDATE wa_messages SET notified_at=? WHERE notified_at IS NULL AND chat_id IN (SELECT chat_id FROM wa_chats WHERE chat_type='dm' AND mode='auto')", (time.time(),))
