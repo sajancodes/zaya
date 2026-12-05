@@ -2865,9 +2865,17 @@ class ZayaLive:
         name = _val("name")
         time_str = datetime.now().strftime("%H:%M")
 
-        # Start fetching news immediately — runs in parallel while phase 1 plays
+        # Start fetching news and local morning context in parallel while phase 1 plays
+        from core.morning_brief import (
+            build_briefing_prompt,
+            format_briefing_panel,
+            gather_morning_brief_context,
+        )
         loop = asyncio.get_event_loop()
         news_future = loop.run_in_executor(None, _fetch_news_sync, "top world news today")
+        brief_future = loop.run_in_executor(
+            None, lambda: gather_morning_brief_context(memory_data=memory)
+        )
 
         await asyncio.sleep(0.3)
         if not self.session:
@@ -2879,7 +2887,8 @@ class ZayaLive:
         name_clause = f" Address the user as {name}." if name else ""
 
         p1 = (
-            f"Greet the user warmly, mention it is {time_str}, and say you are fetching today's news now. "
+            f"Greet the user warmly, mention it is {time_str}, and say you are preparing "
+            f"their morning briefing, today's plan, and top news now. "
             f"Keep it to 2 short sentences max. Do not call any tools.{lang_clause}{name_clause}"
         )
 
@@ -2925,29 +2934,29 @@ class ZayaLive:
                     self.ui.write_log(f"SYS: News fetch timed out/failed: {e!r}")
                     news_text = ""
 
+                try:
+                    brief_ctx = await asyncio.wait_for(asyncio.wrap_future(brief_future), timeout=4.0)
+                except Exception as e:
+                    self.ui.write_log(f"SYS: Morning context gather failed: {e!r}")
+                    brief_ctx = {}
+
                 if not self.session:
                     return
 
                 failed = (not news_text) or news_text.startswith(
                     ("No news found", "Search failed", "Please provide")
                 )
-                if not failed:
-                    # Show on UI content panel immediately
-                    self.ui.show_content("NEWS — top world news today", news_text)
-
-                    p2 = (
-                        f"[BRIEFING] Here are today's top news headlines:\n{news_text}\n\n"
-                        "Pick ONE headline, summarise it in one sentence, then say the full list "
-                        f"is displayed on screen. Do not call any tools.{lang_str}"
-                    )
-                else:
+                if failed:
                     self.ui.write_log(
                         f"SYS: News unavailable — backend returned: {news_text[:120]!r}"
                     )
-                    p2 = (
-                        "News headlines could not be fetched right now. "
-                        f"Let the user know briefly.{lang_str}"
-                    )
+                    news_for_brief = ""
+                else:
+                    news_for_brief = news_text
+
+                panel_text = format_briefing_panel(brief_ctx, news_text=news_for_brief)
+                self.ui.show_content("MORNING BRIEFING — Today's Plan & News", panel_text)
+                p2 = build_briefing_prompt(brief_ctx, news_for_brief, lang_str)
 
                 self._explicit_text_turn = True
                 await self.session.send_client_content(
