@@ -581,15 +581,6 @@ class ZayaLive:
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_credentials_change = lambda: self.request_reconnect(keep_context=False, reason='Gemini API keys')
         self.ui.on_audio_device_change = self._on_audio_device_change
-
-    def _on_brief_enabled(self) -> None:
-        """Deliver morning brief immediately if toggled ON while already online."""
-        if self._briefing_sent or not self.session or not self._awake or is_standby():
-            return
-        loop = getattr(self, "_loop", None)
-        if loop and loop.is_running():
-            self._briefing_sent = True
-            asyncio.run_coroutine_threadsafe(self._send_startup_briefing(), loop)
         try:
             from core.event_bus import bus
             bus.subscribe("audio.output.changed", lambda _ev=None: self._on_audio_device_change())
@@ -733,6 +724,15 @@ class ZayaLive:
             bus.publish('avatar.caption', text="Listening…")
 
         register_standby_callbacks(on_enter=_on_standby_enter, on_exit=_on_standby_exit)
+
+    def _on_brief_enabled(self) -> None:
+        """Deliver morning brief immediately if toggled ON while already online."""
+        if self._briefing_sent or not self.session or not self._awake or is_standby():
+            return
+        loop = getattr(self, "_loop", None)
+        if loop and loop.is_running():
+            self._briefing_sent = True
+            asyncio.run_coroutine_threadsafe(self._send_startup_briefing(), loop)
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
