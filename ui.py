@@ -3013,8 +3013,9 @@ class MainWindow(QMainWindow):
         self._ctrl_drawer = self._build_controls_drawer()
         self._warm_wake_state()
         self._update_autostart_btn(self._check_autostart())
-        from memory.config_manager import get_brief_enabled as _gbe
+        from memory.config_manager import get_brief_enabled as _gbe, get_voice_filter_enabled as _gvfe
         self._update_brief_btn(_gbe())
+        self._update_voice_filter_btn(_gvfe())
 
         self._clock_tmr = QTimer(self)
         self._clock_tmr.timeout.connect(self._tick_clock)
@@ -4218,6 +4219,9 @@ class MainWindow(QMainWindow):
         self._brief_btn = _row(QPushButton())
         self._brief_btn.clicked.connect(self._toggle_brief)
 
+        self._voice_filter_btn = _row(QPushButton())
+        self._voice_filter_btn.clicked.connect(self._toggle_voice_filter)
+
         self._wake_btn = _row(QPushButton())
         self._wake_btn.clicked.connect(self._toggle_wake_word)
         self._wake_sleep_btn = _row(QPushButton())
@@ -5020,6 +5024,43 @@ class MainWindow(QMainWindow):
         new_val = not get_brief_enabled()
         save_brief_enabled(new_val)
         self._update_brief_btn(new_val)
+        cb = getattr(self, "on_brief_enabled", None)
+        if new_val and cb:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _toggle_voice_filter(self):
+        from memory.config_manager import get_voice_filter_enabled, save_voice_filter_enabled
+        new_val = not get_voice_filter_enabled()
+        save_voice_filter_enabled(new_val)
+        self._update_voice_filter_btn(new_val)
+        self._log.append_log(f"SYS: Smart voice filter {'ON' if new_val else 'OFF'}.")
+
+    def _update_voice_filter_btn(self, enabled: bool):
+        if not hasattr(self, '_voice_filter_btn'):
+            return
+        if enabled:
+            self._voice_filter_btn.setText("🛡  VOICE FILTER: ON")
+            self._voice_filter_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: #001a08; color: {C.GREEN};
+                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    text-align: left; padding: 0 8px;
+                }}
+                QPushButton:hover {{ background: #00260d; }}
+            """)
+        else:
+            self._voice_filter_btn.setText("🛡  VOICE FILTER: OFF")
+            self._voice_filter_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: transparent; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    text-align: left; padding: 0 8px;
+                }}
+                QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
+            """)
 
     # ── Wake word settings ───────────────────────────────────────────────────
 

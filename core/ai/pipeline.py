@@ -455,7 +455,8 @@ class LocalConversationPipeline:
             else:
                 self._set_state("STANDBY")
                 return
-        if utterance.source == "microphone":
+        from memory.config_manager import get_voice_filter_enabled
+        if utterance.source == "microphone" and get_voice_filter_enabled():
             from core.conversational_gate import ConversationalGate, GateState, SpeechSignals, is_vocative_wake
             gate = getattr(self, "_conversational_gate", None)
             if gate is None:

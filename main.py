@@ -92,7 +92,7 @@ from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled, get_input_device,
+    get_voice_filter_enabled, get_wake_word_enabled, save_wake_word_enabled, get_input_device,
 )
 from core                     import gemini as _gemini
 from core.gemini_keys import pool as gemini_keys, KeysCooling, quota_failure, error_text
@@ -581,6 +581,15 @@ class ZayaLive:
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
         self.ui.on_credentials_change = lambda: self.request_reconnect(keep_context=False, reason='Gemini API keys')
         self.ui.on_audio_device_change = self._on_audio_device_change
+
+    def _on_brief_enabled(self) -> None:
+        """Deliver morning brief immediately if toggled ON while already online."""
+        if self._briefing_sent or not self.session or not self._awake or is_standby():
+            return
+        loop = getattr(self, "_loop", None)
+        if loop and loop.is_running():
+            self._briefing_sent = True
+            asyncio.run_coroutine_threadsafe(self._send_startup_briefing(), loop)
         try:
             from core.event_bus import bus
             bus.subscribe("audio.output.changed", lambda _ev=None: self._on_audio_device_change())
@@ -619,7 +628,8 @@ class ZayaLive:
             self.ui.write_log('SYS: Conversation storage unavailable; this launch cannot restore chat history.')
         self._turn_done_event = asyncio.Event()
         self._dashboard     = None
-        self._briefing_sent    = bool(previous)  # Do not replace an existing chat with another greeting.
+        self._briefing_sent    = False  # Fresh launch delivers morning brief if enabled.
+        self.ui.on_brief_enabled = self._on_brief_enabled
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
@@ -2197,7 +2207,7 @@ class ZayaLive:
                 self._tail_until = 0.0
             elif self._echo._hist:
                 self._echo.reset()
-            if not getattr(self, '_turn_input_enabled', False):
+            if not getattr(self, '_turn_input_enabled', False) and get_voice_filter_enabled():
                 now_mono = time.monotonic()
                 vad = getattr(self, '_idle_vad', None)
                 prefix = getattr(self, '_idle_prefix', None)
@@ -2409,6 +2419,31 @@ class ZayaLive:
 
     def _evaluate_turn_gate(self, text: str, *, asr_confidence: float = 0.0):
         """Evaluate an incoming utterance through ConversationalGate using real observed signals."""
+        if not get_voice_filter_enabled():
+            from core.conversational_gate import GateDecision, GateState, is_dismissal
+            if is_dismissal(text):
+                return GateDecision(
+                    state=GateState.IDLE,
+                    speaker_identity="owner" if getattr(self, '_phone_active', False) else "unknown",
+                    is_addressed=True,
+                    action_authorized=False,
+                    should_respond=True,
+                    should_clarify=False,
+                    cancel_playback=False,
+                    addressee_confidence=1.0,
+                    reason="conversation_dismissed",
+                )
+            return GateDecision(
+                state=GateState.ADDRESSED,
+                speaker_identity="owner" if getattr(self, '_phone_active', False) else "unknown",
+                is_addressed=True,
+                action_authorized=(not is_standby()) and (bool(self._awake) or not bool(self._wake_enabled)) and (not self.ui.muted),
+                should_respond=True,
+                should_clarify=False,
+                cancel_playback=False,
+                addressee_confidence=1.0,
+                reason="voice_filter_off",
+            )
         from core.conversational_gate import SpeechSignals, is_vocative_wake
         media_playing = False
         try:
@@ -2852,6 +2887,7 @@ class ZayaLive:
         if self._turn_done_event:
             self._turn_done_event.clear()
 
+        self._explicit_text_turn = True
         await self.session.send_client_content(
             turns={"role": "user", "parts": [{"text": p1}]},
             turn_complete=True,
@@ -2913,6 +2949,7 @@ class ZayaLive:
                         f"Let the user know briefly.{lang_str}"
                     )
 
+                self._explicit_text_turn = True
                 await self.session.send_client_content(
                     turns={"role": "user", "parts": [{"text": p2}]},
                     turn_complete=True,

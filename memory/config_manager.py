@@ -382,6 +382,15 @@ def save_output_device(name: str) -> None:
     _patch_config(output_device=(name or "").strip())
 
 
+def get_voice_filter_enabled() -> bool:
+    """Smart conversational voice filter (default False = unfiltered listening)."""
+    return bool(load_api_keys().get("voice_filter_enabled", False))
+
+
+def save_voice_filter_enabled(enabled: bool) -> None:
+    _patch_config(voice_filter_enabled=bool(enabled))
+
+
 def get_plugin_enabled(plugin_name: str) -> bool:
     """Plugins are enabled by default the moment they're discovered (opt-out model)."""
     return load_api_keys().get("plugins_enabled", {}).get(plugin_name, True)
