@@ -67,7 +67,7 @@ _HYPOTHETICAL_OR_QUOTED_RE = re.compile(
 
 _EPISODIC_PATTERNS = [
     re.compile(
-        r"\b(?:i|we)\s+(?:also\s+)?(ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
+        r"^(?:i|we)\s+(?:also\s+)?(ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
         re.IGNORECASE,
     ),
     re.compile(
@@ -76,18 +76,18 @@ _EPISODIC_PATTERNS = [
     ),
     # Romanized Nepali episodic: "maile hijo momo khaye"
     re.compile(
-        r"\bmaile\s+(?:(hijo|aaja|asti)\s+)?(.+?)\s+(khaye|khayeko|gare|gaye|kinde|bhete)[.!?]*$",
+        r"^maile\s+(?:(hijo|aaja|asti)\s+)?(.+?)\s+(khaye|khayeko|gare|gaye|kinde|bhete)[.!?]*$",
         re.IGNORECASE,
     ),
 ]
 _PREFERENCE_PATTERNS = [
-    re.compile(r"\bmy\s+favou?rite\s+([a-z0-9 _-]+?)\s+is\s+(.+?)[.!?]*$", re.IGNORECASE),
-    re.compile(r"\bmero\s+favorite\s+([a-z0-9 _-]+?)\s+(.+?)\s+ho[.!?]*$", re.IGNORECASE),
-    re.compile(r"\bi\s+(prefer|like|love|hate|dislike|use)\s+(.+?)[.!?]*$", re.IGNORECASE),
+    re.compile(r"^my\s+favou?rite\s+([a-z0-9 _-]+?)\s+is\s+(.+?)[.!?]*$", re.IGNORECASE),
+    re.compile(r"^mero\s+favorite\s+([a-z0-9 _-]+?)\s+(.+?)\s+ho[.!?]*$", re.IGNORECASE),
+    re.compile(r"^i\s+(prefer|like|love|hate|dislike|use)\s+(.+?)[.!?]*$", re.IGNORECASE),
 ]
 _PROSPECTIVE_PATTERNS = [
     re.compile(
-        r"\b(?:i\s+have|we\s+have|there\s+is)\s+(?:a|an)?\s*(meeting|deadline|appointment|flight|call|exam|interview)\s+(.+?)[.!?]*$",
+        r"^(?:i\s+have|we\s+have|there\s+is)\s+(?:a|an)?\s*(meeting|deadline|appointment|flight|call|exam|interview)\s+(.+?)[.!?]*$",
         re.IGNORECASE,
     ),
 ]
@@ -133,17 +133,25 @@ def resolve_date_range(text: str, reference_dt: Optional[datetime] = None) -> Op
         return day, day
     m = re.search(r"\b(\d+)\s+days?\s+ago\b", low)
     if m:
-        d = (ref - timedelta(days=int(m.group(1)))).date().isoformat()
+        try:
+            d = (ref - timedelta(days=int(m.group(1)))).date().isoformat()
+        except (OverflowError, ValueError):
+            return None
         return d, d
     m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", low)
     if m_iso:
-        return m_iso.group(1), m_iso.group(1)
+        try:
+            day = datetime.fromisoformat(m_iso.group(1)).date().isoformat()
+        except ValueError:
+            return None
+        return day, day
     return None
 
 
 def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) -> Optional[str]:
     dr = resolve_date_range(text, reference_dt)
-    return dr[0] if dr else None
+    # A range is not evidence that the event happened on its first day.
+    return dr[0] if dr and dr[0] == dr[1] else None
 
 
 _SEMANTIC_SYNONYMS: dict[str, tuple[str, ...]] = {
@@ -246,11 +254,24 @@ def extract_facts_deterministic(
         return []
 
     ref = reference_dt or datetime.now().astimezone()
-    clauses = [c.strip() for c in re.split(r"[.;\n]+|\s+\band\b\s+", raw) if c.strip()]
+    # A direct address is not part of the fact itself. Do not strip arbitrary
+    # prefixes: embedded first-person statements may be quoted or reported.
+    raw = re.sub(r"^(?:hey\s+)?(?:zaya|jarvis)\b[,:]?\s+", "", raw, count=1, flags=re.I)
+    if (_HYPOTHETICAL_OR_QUOTED_RE.search(raw)
+            or re.search(r"""["“‘]\s*(?:i|we|maile)\b""", raw, re.I)
+            or re.search(r"(?:^|\s)'\s*(?:i|we|maile)\b", raw, re.I)):
+        return []
+    # Split coordinated clauses, not coordinated objects such as "guitar and gaming".
+    clauses = [c.strip() for c in re.split(
+        r"[;\n]+|\.(?=\s|$)|\s+\band\b\s+(?=(?:i|we|maile|my|mero|"
+        r"ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|"
+        r"wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|"
+        r"started|fixed)\b)", raw, flags=re.I,
+    ) if c.strip()]
     facts: list[ExtractedFact] = []
 
     for idx, clause in enumerate(clauses):
-        if "?" in clause and not clause.lower().startswith("actually"):
+        if "?" in clause:
             continue
         if _HYPOTHETICAL_OR_QUOTED_RE.search(clause):
             continue
@@ -262,6 +283,8 @@ def extract_facts_deterministic(
             is_corr = True
             clean = m_corr.group(1).strip()
 
+        if _HYPOTHETICAL_OR_QUOTED_RE.search(clean) or re.search(r"\b(?:if|unless)\b", clean, re.I):
+            continue
         event_date = resolve_relative_date(clean, ref)
         correction_target = ""
         if is_corr:
@@ -609,6 +632,8 @@ class UnifiedMemoryService:
             }
 
         date_range = resolve_date_range(query, reference_dt)
+        if date_range is None and re.search(r"\b(?:\d+\s+days?\s+ago|20\d{2}-\d{2}-\d{2})\b", query or "", re.I):
+            return {"abstain": True, "reason": "invalid_date", "items": [], "context": ""}
         tokens = sorted((term for term in _search_terms(query) if not term.isdigit()), key=lambda t: (-len(t), t))
         date_args = (date_range[0], *date_range) if date_range else (None, None, None)
         if not tokens and not date_range:

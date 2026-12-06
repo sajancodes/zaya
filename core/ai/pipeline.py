@@ -423,6 +423,7 @@ class LocalConversationPipeline:
         self._set_state("THINKING")
         initial_hint = self.resolve_language("", utterance.language)
         text = utterance.text.strip()
+        asr_confidence = 0.0
         if not text and utterance.pcm:
             self._set_state("LISTENING")
             stt_started = time.monotonic()
@@ -441,6 +442,7 @@ class LocalConversationPipeline:
                 return
             stt_ms = (time.monotonic() - stt_started) * 1000.0
             text = result.text.strip()
+            asr_confidence = float(getattr(result, "confidence", 0.0) or 0.0)
             detected = getattr(result, "language", "")
             language = self.resolve_language(detected, utterance.language)
             if not text:
@@ -461,8 +463,7 @@ class LocalConversationPipeline:
         if utterance.source == "microphone":
             evaluator = self.callbacks.authorize_speech
             if evaluator is not None:
-                decision = evaluator(text, asr_confidence=float(getattr(result, "confidence", 0.0) or 0.0)
-                                     if utterance.pcm else 0.0)
+                decision = evaluator(text, asr_confidence=asr_confidence)
                 if not (decision.should_respond and decision.action_authorized):
                     self._set_state("LISTENING")
                     return
