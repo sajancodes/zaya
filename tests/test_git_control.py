@@ -150,7 +150,14 @@ def test_git_arbitrary_command_execution(temp_repo):
         assert "git version" in res.data.get("stdout", "").lower()
 
 
-def test_create_repo_github(temp_repo):
+@pytest.fixture
+def mock_gh_discovery(monkeypatch):
+    which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda command, *args, **kwargs:
+                        "gh" if command == "gh" else which(command, *args, **kwargs))
+
+
+def test_create_repo_github(temp_repo, mock_gh_discovery):
     """Create GitHub repository action invokes gh CLI with proper arguments."""
     with with_trust(TRUST_LOCAL_OWNER):
         mock_result = MagicMock()
@@ -180,7 +187,7 @@ def test_create_repo_github(temp_repo):
                 assert any("repo" in argv and "create" in argv and "auto-studio" in argv for argv in called_argvs)
 
 
-def test_github_control_tool_dispatch(temp_repo):
+def test_github_control_tool_dispatch(temp_repo, mock_gh_discovery):
     """github_control dedicated action properly dispatches to create_repo and gh_command."""
     with with_trust(TRUST_LOCAL_OWNER):
         mock_result = MagicMock()
