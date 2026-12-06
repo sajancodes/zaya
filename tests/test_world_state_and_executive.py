@@ -112,6 +112,7 @@ def test_executive_fail_closed_session_auth_atomic_claims_and_verifier(tmp_path)
 
 def test_executive_verifier_failure_marks_verification_failed():
     brain = ExecutiveBrain(
+        db_path=":memory:",
         reflex_fn=lambda t: "ok" if t == "ping" else None,
         verifier_fn=lambda req, out: (False, "postcondition_missing"),
     )
@@ -141,3 +142,52 @@ def test_world_state_live_situational_awareness():
     assert res.status == "success"
     assert "live_observations" in res.data
     assert "foreground" in res.data["live_observations"]
+
+
+
+def test_conflicting_request_id_is_rejected_and_late_result_never_commits():
+    import threading
+
+    release = threading.Event()
+    owner = AuthenticatedPrincipal("owner", TRUST_LOCAL_OWNER)
+    brain = ExecutiveBrain(db_path=":memory:", system2_fn=lambda text, ctx: (release.wait(1), "late")[1])
+    try:
+        req = ExecutiveRequest("same", "first diagnosis", deadline_s=0.03)
+        result = brain.handle(req, principal=owner)
+        assert result.error == "deadline_exceeded"
+        conflict = brain.handle(ExecutiveRequest("same", "a different job"), principal=owner)
+        assert conflict.error == "idempotency_conflict"
+        release.set()
+        assert brain.handle(req, principal=owner).error == "deadline_exceeded"
+    finally:
+        release.set()
+        brain.close()
+
+
+def test_cancellation_signals_running_system2_callback():
+    import threading
+
+    started = threading.Event()
+    ended = threading.Event()
+    def backend(goal, context):
+        started.set()
+        if context["cancel_event"].wait(1):
+            ended.set()
+        return "late"
+
+    owner = AuthenticatedPrincipal("owner", TRUST_LOCAL_OWNER)
+    brain = ExecutiveBrain(db_path=":memory:", system2_fn=backend)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(
+        brain.handle(ExecutiveRequest("cancel", "Analyze this project"), principal=owner)
+    ))
+    worker.start()
+    try:
+        assert started.wait(1)
+        brain.cancel("owner", "cancel")
+        worker.join(1)
+        assert result[0].status == "cancelled"
+        assert not result[0].verified and ended.wait(1)
+    finally:
+        worker.join(2)
+        brain.close()

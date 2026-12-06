@@ -417,7 +417,9 @@ class MissionSupervisor:
             return False, err
         return True, ""
 
-    def start_mission(self, goal: str) -> Mission:
+    def start_mission(
+        self, goal: str, *, cancel_event: threading.Event | None = None, deadline: float | None = None,
+    ) -> Mission:
         """Create and start a background mission with trust propagated from current owner context."""
         require_owner()
         caller_trust = get_trust()
@@ -428,6 +430,9 @@ class MissionSupervisor:
         if not clean_goal:
             raise ValueError("Mission goal cannot be empty.")
 
+        cancel_event = cancel_event or threading.Event()
+        if cancel_event.is_set() or (deadline is not None and time.perf_counter() >= deadline):
+            raise RuntimeError("Mission request ended before planning.")
         steps, checks = self.plan_mission(clean_goal)
         if not steps:
             raise ValueError("Planner failed to produce valid executable steps.")
@@ -448,8 +453,9 @@ class MissionSupervisor:
         )
 
         with self._lock:
+            if cancel_event.is_set() or (deadline is not None and time.perf_counter() >= deadline):
+                raise RuntimeError("Mission request ended before dispatch.")
             self._missions[mission_id] = mission
-            cancel_event = threading.Event()
             self._cancel_events[mission_id] = cancel_event
             self._save()
 

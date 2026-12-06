@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import math
 import json
 import re
 import sqlite3
@@ -12,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.event_bus import bus
+from core import audit
 from core.execution_policy import (
     TRUST_AUTHENTICATED_REMOTE_OWNER,
     TRUST_LOCAL_OWNER,
@@ -53,7 +56,8 @@ class ExecutiveRequest:
             {
                 "text": self.text,
                 "source": self.source,
-                "required_permissions": list(self.required_permissions),
+                "required_permissions": sorted(self.required_permissions),
+                "metadata": self.metadata, "deadline_s": self.deadline_s,
             },
             sort_keys=True,
         )
@@ -72,8 +76,16 @@ class ExecutiveResult:
     elapsed_ms: float = 0.0
 
 
+@dataclass(frozen=True)
+class ExecutiveOutcome:
+    response: str
+    status: str = "completed"
+    evidence: str = ""
+    verified: bool = False
+
+
 _COMPLEX_MISSION_RE = re.compile(
-    r"\b(refactor|implement|debug|benchmark|deploy|migrate|investigate|architect|build|create a multi-step|analyze the codebase)\b",
+    r"\b(refactor|implement|debug|benchmark|deploy|migrate|investigate|architect|build|create a multi-step|analyze the codebase|(?:start|run) (?:a )?mission)\b",
     re.IGNORECASE,
 )
 
@@ -113,7 +125,8 @@ class ExecutiveBrain:
 
         self._lock = threading.RLock()
         self._sem = threading.BoundedSemaphore(max(1, max_concurrent))
-        self._cancelled_keys: set[tuple[str, str]] = set()
+        self._cancelled_keys: dict[tuple[str, str], float] = {}
+        self._active_requests: dict[tuple[str, str], threading.Event] = {}
         self._sessions: dict[str, AuthenticatedPrincipal] = {}
 
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
@@ -170,13 +183,29 @@ class ExecutiveBrain:
         return AuthenticatedPrincipal(principal_id="anonymous", trust_level=TRUST_UNKNOWN, granted_permissions=())
 
     def cancel(self, principal_id: str, request_id: str) -> None:
-        """Principal-scoped cancellation so untrusted callers cannot cancel owner requests."""
+        """Signal the matching execution and retain a short pre-start cancellation marker."""
         with self._lock:
-            self._cancelled_keys.add((principal_id, request_id))
+            self._prune_cancelled()
+            key = principal_id, request_id
+            if key in self._active_requests:
+                self._active_requests[key].set()
+            else:
+                self._cancelled_keys[key] = time.monotonic() + 120.0
+                if len(self._cancelled_keys) > 512:
+                    del self._cancelled_keys[min(self._cancelled_keys, key=self._cancelled_keys.get)]
+
+    def _prune_cancelled(self) -> None:
+        now = time.monotonic()
+        for key, expiry in list(self._cancelled_keys.items()):
+            if expiry <= now:
+                del self._cancelled_keys[key]
 
     def _is_cancelled(self, principal_id: str, request_id: str) -> bool:
         with self._lock:
-            return (principal_id, request_id) in self._cancelled_keys
+            self._prune_cancelled()
+            key = principal_id, request_id
+            event = self._active_requests.get(key)
+            return key in self._cancelled_keys or (event is not None and event.is_set())
 
     def recover_inflight(self, stale_after_s: float = 120.0) -> int:
         """Recover crashed IN_FLIGHT execution claims after restart."""
@@ -247,7 +276,10 @@ class ExecutiveBrain:
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
+        if not math.isfinite(req.deadline_s) or req.deadline_s <= 0:
+            return ExecutiveResult(req.request_id, IntelligenceTier.SYSTEM_2, "failed", "", error="invalid_deadline")
         idem_key = (resolved.principal_id, req.request_id, req.payload_hash())
+        request_key = idem_key[:2]
         now = time.time()
 
         # 2. Atomic cross-process claim BEFORE any external side effect
@@ -255,11 +287,18 @@ class ExecutiveBrain:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
-                    "SELECT * FROM exec_idempotency WHERE principal_id=? AND request_id=? AND payload_hash=?",
-                    idem_key,
+                    "SELECT * FROM exec_idempotency WHERE principal_id=? AND request_id=? "
+                    "ORDER BY created_at ASC, payload_hash ASC LIMIT 1",
+                    request_key,
                 ).fetchone()
                 if row is not None:
                     self._conn.execute("COMMIT")
+                    if row["payload_hash"] != idem_key[2]:
+                        return ExecutiveResult(
+                            req.request_id, IntelligenceTier(row["tier"]), "conflict",
+                            "Request ID was already used for a different operation.",
+                            error="idempotency_conflict",
+                        )
                     if row["status"] == "IN_FLIGHT":
                         return ExecutiveResult(
                             request_id=req.request_id,
@@ -293,191 +332,117 @@ class ExecutiveBrain:
                 self._conn.execute("ROLLBACK")
                 raise
 
-        acquired = self._sem.acquire(timeout=min(2.0, max(0.05, req.deadline_s)))
-        if not acquired:
-            return self._update_claim(
-                idem_key,
-                ExecutiveResult(
-                    request_id=req.request_id,
-                    tier=IntelligenceTier.SYSTEM_1,
-                    status="failed",
-                    response="Execution concurrency budget exhausted.",
-                    verified=False,
-                    error="concurrency_timeout",
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                ),
-            )
+        if not self._sem.acquire(blocking=False):
+            return self._update_claim(idem_key, ExecutiveResult(
+                req.request_id, IntelligenceTier.SYSTEM_1, "failed",
+                "Execution capacity is currently busy.", error="concurrency_timeout",
+            ))
 
-        token = trust_context.set(resolved.trust_level)
+        cancelled = threading.Event()
+        with self._lock:
+            if self._is_cancelled(*request_key):
+                cancelled.set()
+            self._active_requests[request_key] = cancelled
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        deadline = t0 + req.deadline_s
+
+        def run():
+            token = trust_context.set(resolved.trust_level)
+            try:
+                if cancelled.is_set() or time.perf_counter() >= deadline:
+                    future.set_result(None)
+                else:
+                    future.set_result(self._run_request(req, cancelled, deadline))
+            except Exception as exc:
+                future.set_result((IntelligenceTier.SYSTEM_2,
+                                   ExecutiveOutcome("Execution could not complete.", "failed", "backend_error")))
+                audit.write({"action": "executive.callback_failed", "error_type": type(exc).__name__})
+            finally:
+                trust_context.reset(token)
+                self._sem.release()
+
         try:
-            if (time.perf_counter() - t0) > req.deadline_s:
-                return self._update_claim(
-                    idem_key,
-                    ExecutiveResult(
-                        request_id=req.request_id,
-                        tier=IntelligenceTier.SYSTEM_1,
-                        status="failed",
-                        response="Request deadline exceeded before execution.",
-                        verified=False,
-                        error="deadline_exceeded",
-                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    ),
-                )
-
-            # 3. Deterministic reflex check BEFORE memory/world-state assembly
-            if self.reflex_match_fn is not None:
-                matched = self.reflex_match_fn(req.text)
-                if matched is not None:
-                    out_text = self.reflex_fn(req.text) if self.reflex_fn else matched
-                    return self._verify_and_finish(resolved, req, idem_key, IntelligenceTier.SYSTEM_1, out_text or "", t0)
-            elif self.reflex_fn is not None:
-                reflex_out = self.reflex_fn(req.text)
-                if reflex_out is not None:
-                    return self._verify_and_finish(resolved, req, idem_key, IntelligenceTier.SYSTEM_1, reflex_out, t0)
-
-            tier = self.classify_tier(req.text, has_reflex_match=False)
-
-            if tier == IntelligenceTier.SYSTEM_3:
-                if self.system3_fn is None:
-                    return self._update_claim(
-                        idem_key,
-                        ExecutiveResult(
-                            request_id=req.request_id,
-                            tier=IntelligenceTier.SYSTEM_3,
-                            status="failed",
-                            response="Complex mission backend unavailable.",
-                            verified=False,
-                            error="system3_backend_unavailable",
-                            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                        ),
-                    )
-                ctx = self._build_context(req)
-                out_text, fn_verified = self.system3_fn(req.text, ctx)
-                if self._is_cancelled(resolved.principal_id, req.request_id):
-                    return self._update_claim(
-                        idem_key,
-                        ExecutiveResult(
-                            request_id=req.request_id,
-                            tier=IntelligenceTier.SYSTEM_3,
-                            status="cancelled",
-                            response="",
-                            verified=False,
-                            error="cancelled",
-                            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                        ),
-                    )
-                return self._verify_and_finish(
-                    resolved, req, idem_key, IntelligenceTier.SYSTEM_3, out_text, t0, callback_verified=fn_verified
-                )
-
-            if self.system2_fn is not None:
-                ctx = self._build_context(req)
-                out_text = self.system2_fn(req.text, ctx)
-                return self._verify_and_finish(resolved, req, idem_key, IntelligenceTier.SYSTEM_2, out_text, t0)
-
-            return self._update_claim(
-                idem_key,
-                ExecutiveResult(
-                    request_id=req.request_id,
-                    tier=tier,
-                    status="failed",
-                    response="No execution backend configured for this tier.",
-                    verified=False,
-                    error="no_backend",
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                ),
-            )
-        except Exception as exc:
-            return self._update_claim(
-                idem_key,
-                ExecutiveResult(
-                    request_id=req.request_id,
-                    tier=IntelligenceTier.SYSTEM_2,
-                    status="failed",
-                    response="Execution failed with an internal error.",
-                    verified=False,
-                    error=str(exc),
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                ),
-            )
-        finally:
-            trust_context.reset(token)
+            threading.Thread(target=run, daemon=True, name="ZayaExecutive").start()
+        except RuntimeError:
             self._sem.release()
+            future.set_result((IntelligenceTier.SYSTEM_2, ExecutiveOutcome("", "failed", "worker_unavailable")))
+
+        try:
+            tier = IntelligenceTier.SYSTEM_2
+            while True:
+                remaining = deadline - time.perf_counter()
+                if cancelled.is_set() or remaining <= 0:
+                    status = "cancelled" if cancelled.is_set() else "failed"
+                    error = "cancelled" if cancelled.is_set() else "deadline_exceeded"
+                    cancelled.set()
+                    outcome = ExecutiveOutcome(
+                        "Stopped waiting. Any work already dispatched may still be completing.",
+                        status, error,
+                    )
+                    break
+                try:
+                    completed = future.result(timeout=min(remaining, 0.05))
+                except concurrent.futures.TimeoutError:
+                    continue
+                if cancelled.is_set() or time.perf_counter() >= deadline or completed is None:
+                    continue
+                tier, outcome = completed
+                break
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return self._update_claim(idem_key, ExecutiveResult(
+                req.request_id, tier, outcome.status, outcome.response, outcome.verified,
+                outcome.evidence, outcome.evidence if outcome.status not in {"completed", "running"} else None,
+                elapsed,
+            ))
+        finally:
+            with self._lock:
+                self._active_requests.pop(request_key, None)
+
+    def _run_request(self, req: ExecutiveRequest, cancelled: threading.Event, deadline: float):
+        matched = self.reflex_match_fn(req.text) if self.reflex_match_fn else None
+        if cancelled.is_set() or time.perf_counter() >= deadline:
+            return None
+        output = None
+        if matched is not None:
+            output = self.reflex_fn(req.text) if self.reflex_fn else matched
+        elif self.reflex_match_fn is None and self.reflex_fn is not None:
+            output = self.reflex_fn(req.text)
+        if output is not None:
+            tier = IntelligenceTier.SYSTEM_1
+        else:
+            tier = self.classify_tier(req.text)
+            backend = self.system3_fn if tier == IntelligenceTier.SYSTEM_3 else self.system2_fn
+            if backend is None:
+                return tier, ExecutiveOutcome("Execution backend unavailable.", "failed", "no_backend")
+            context = self._build_context(req)
+            context.update(cancel_event=cancelled, deadline=deadline)
+            if cancelled.is_set() or time.perf_counter() >= deadline:
+                return None
+            output = backend(req.text, context)
+        if cancelled.is_set() or time.perf_counter() >= deadline:
+            return None
+
+        if isinstance(output, ExecutiveOutcome):
+            outcome = output
+        elif isinstance(output, tuple):
+            response, verified = output
+            status = "completed" if verified else "verification_failed"
+            outcome = ExecutiveOutcome(response, status, "backend_postcondition" if verified else "", verified)
+        else:
+            outcome = ExecutiveOutcome(str(output or ""))
+        if self.verifier_fn and outcome.status == "completed" and (tier != IntelligenceTier.SYSTEM_2 or req.metadata):
+            verified, evidence = self.verifier_fn(req, outcome.response)
+            outcome = ExecutiveOutcome(outcome.response, "completed" if verified else "verification_failed", evidence, verified)
+        return tier, outcome
 
     def _build_context(self, req: ExecutiveRequest) -> dict[str, Any]:
-        ctx: dict[str, Any] = {
+        context = {
             "world_state": self.world_state.snapshot(query=req.text, max_chars=1200),
             "memory_context": "",
         }
         if self.memory_service is not None:
-            mem_res = self.memory_service.retrieve(req.text, limit=5)
-            ctx["memory_context"] = mem_res.get("context", "")
-        return ctx
-
-    def _verify_and_finish(
-        self,
-        principal: AuthenticatedPrincipal,
-        req: ExecutiveRequest,
-        idem_key: tuple[str, str, str],
-        tier: IntelligenceTier,
-        out_text: str,
-        t0: float,
-        *,
-        callback_verified: bool = False,
-    ) -> ExecutiveResult:
-        if (time.perf_counter() - t0) > req.deadline_s:
-            return self._update_claim(
-                idem_key,
-                ExecutiveResult(
-                    request_id=req.request_id,
-                    tier=tier,
-                    status="failed",
-                    response="Execution exceeded deadline.",
-                    verified=False,
-                    error="deadline_exceeded",
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                ),
-            )
-
-        verified = False
-        evidence = "unverified_output"
-        status = "completed"
-        if tier == IntelligenceTier.SYSTEM_3 and not callback_verified and (
-            "status: running" in out_text or "status: queued" in out_text
-        ):
-            status = "running"
-            evidence = "mission_in_progress"
-        elif self.verifier_fn is not None:
-            verified, evidence = self.verifier_fn(req, out_text)
-            if not verified:
-                status = "verification_failed"
-        elif tier == IntelligenceTier.SYSTEM_3:
-            if callback_verified:
-                verified = True
-                evidence = "system3_postcondition_ok"
-            else:
-                status = "verification_failed"
-
-        res = ExecutiveResult(
-            request_id=req.request_id,
-            tier=tier,
-            status=status,
-            response=out_text,
-            verified=verified,
-            verification_evidence=evidence,
-            error=(evidence if status == "verification_failed" else None),
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        )
-        if status == "completed" and tier != IntelligenceTier.SYSTEM_1:
-            self._learn_after(principal, req)
-        return self._update_claim(idem_key, res)
-
-    def _learn_after(self, principal: AuthenticatedPrincipal, req: ExecutiveRequest) -> None:
-        if self.memory_service is not None:
-            try:
-                self.memory_service.learn_from_interaction(req.text, trust_level=principal.trust_level)
-            except Exception:
-                pass
+            context["memory_context"] = self.memory_service.retrieve(req.text, limit=5).get("context", "")
+        return context
 
     def _update_claim(self, idem_key: tuple[str, str, str], result: ExecutiveResult) -> ExecutiveResult:
         now = time.time()
