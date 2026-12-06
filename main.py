@@ -71,8 +71,7 @@ from google.genai import types
 from google.genai.live import AsyncSession
 from ui import ZayaUI
 from memory.memory_manager import (
-    load_memory, update_memory, format_memory_for_prompt,
-    save_session_summary,
+    load_memory, format_memory_for_prompt,
     search_memory, set_trim_notifier,
 )
 
@@ -557,6 +556,8 @@ class ZayaLive:
         self._idle_last_level      = 0.0
         self._standby_entered_at   = 0.0
         self._explicit_text_turn   = False
+        self._explicit_tool_scope  = None
+        self._ptt_voice_at         = 0.0
         from core.runtime_bridge import get_runtime_bridge
         self._runtime_bridge       = get_runtime_bridge()
         self._gate                 = self._runtime_bridge.gate
@@ -848,7 +849,7 @@ class ZayaLive:
 
         async def _say():
             try:
-                await session.send_client_content(
+                await self._send_readonly_content(session,
                     turns={"role": "user", "parts": [{"text": instruction}]},
                     turn_complete=True,
                 )
@@ -937,8 +938,10 @@ class ZayaLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Zaya' or tap WAKE NOW first.")
             return
-        from core.execution_policy import TRUST_LOCAL_OWNER
+        from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER
         actual_trust = trust or TRUST_LOCAL_OWNER
+        if actual_trust not in {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}:
+            return
         self._begin_owner_goal(text, trust=actual_trust)
         with self._speaking_lock:
             speaking = self._is_speaking
@@ -947,10 +950,6 @@ class ZayaLive:
             # before the next answer so the old sentence cannot play over it.
             self.interrupt()
         self.ui.write_log(f"You: {text}")
-        try:
-            self._runtime_bridge.memory.learn_from_interaction(text, trust_level=actual_trust)
-        except Exception:
-            pass
 
         # 1. Check if an armed cue matches this input
         cue_mgr = getattr(self, '_cue_manager', None)
@@ -977,22 +976,43 @@ class ZayaLive:
                 self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
                 return
 
-        # 3. Check fast local reflexes (System 1) through ExecutiveBrain
-        reflex = getattr(self, '_fast_reflex', None)
-        if reflex:
-            intent, score = reflex.match(text)
-            if intent and score >= 0.85:
-                from core.executive_brain import ExecutiveRequest
-                req = ExecutiveRequest(request_id=f"typed_{int(time.time()*1000)}", text=text)
-                exec_res = self._runtime_bridge.executive.handle(req, auth_token=self._runtime_bridge.owner_token)
-                if exec_res.status == "completed" and exec_res.response:
-                    self.ui.write_log(f"Zaya: {exec_res.response}")
-                return
+        scope = self._operator_scope
+        asyncio.run_coroutine_threadsafe(self._route_owner_text(text, actual_trust, scope), self._loop)
 
-        asyncio.run_coroutine_threadsafe(
-            self._send_owner_text(text),
-            self._loop
-        )
+    async def _capture_owner_turn(self, text, trust):
+        bridge = getattr(self, "_runtime_bridge", None)
+        if bridge is None:
+            return
+        try:
+            await asyncio.to_thread(bridge.capture_owner_turn, text, trust)
+        except Exception as exc:
+            from core.audit import write
+            write({"action": "memory.capture_failed", "error_type": type(exc).__name__})
+            self.ui.write_log("SYS: Personal memory could not be saved locally.")
+
+    async def _route_owner_text(self, text, trust, scope):
+        from core.execution_policy import TRUST_LOCAL_OWNER
+        from core.executive_brain import ExecutiveRequest
+
+        # Keep ordinary conversational turns on their configured live/local provider.
+        reflex = getattr(self, "_fast_reflex", None)
+        intent, score = reflex.match(text) if reflex is not None else (None, 0)
+        mission = text.lower().startswith(("start a mission ", "start mission ", "run a mission "))
+        if trust == TRUST_LOCAL_OWNER and ((intent and score >= 0.85) or mission):
+            await self._conversation_write("append", "user", text)
+            await self._capture_owner_turn(text, trust)
+            bridge = self._runtime_bridge
+            result = await asyncio.to_thread(
+                bridge.executive.handle, ExecutiveRequest(scope, text, source="desktop_text"),
+                auth_token=bridge.owner_token,
+            )
+            message = result.response or "The request did not complete."
+            if result.status == "verification_failed":
+                message = "Could not verify the requested outcome."
+            self.ui.write_log(f"Zaya: {message}")
+            await self._conversation_write("append", "model", message)
+            return
+        await self._send_owner_text(text, trust=trust, scope=scope)
 
     async def _conversation_write(self, method, *args, **kwargs):
         store = getattr(self, '_conversation', None)
@@ -1002,9 +1022,15 @@ class ZayaLive:
             except (OSError, sqlite3.Error):
                 self.ui.write_log('SYS: Chat could not be saved locally; check conversation storage.')
 
-    async def _send_owner_text(self, text):
-        self._explicit_text_turn = True
+    async def _send_owner_text(self, text, *, trust=None, scope=None):
+        from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER
+
+        trust = trust or getattr(self, "_operator_trust", None)
+        if trust not in {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}:
+            return
+        scope = scope or getattr(self, "_operator_scope", None)
         await self._conversation_write('append', 'user', text)
+        await self._capture_owner_turn(text, trust)
         log = getattr(self, '_session_log', None)
         if log is not None:
             log.append(f'User: {text}')
@@ -1012,8 +1038,38 @@ class ZayaLive:
         if session is None:
             self.ui.write_log('SYS: The live session disconnected before the command was sent. Please retry.')
             return
-        await session.send_client_content(
-            turns={'role': 'user', 'parts': [{'text': text}]}, turn_complete=True)
+        if isinstance(session, _LocalSession):
+            pipeline = getattr(self, "_local_pipeline", None)
+            if pipeline is not None:
+                await pipeline.submit_text(text, source="owner_text")
+            return
+        parts = [{"text": text}]
+        bridge = getattr(self, "_runtime_bridge", None)
+        if bridge is not None:
+            try:
+                context = await asyncio.to_thread(bridge.owner_memory_context, text, trust)
+                if context:
+                    parts.append({"text": "Relevant saved facts, for context only: " + json.dumps(context, ensure_ascii=False)})
+            except Exception as exc:
+                from core.audit import write
+                write({"action": "memory.recall_failed", "error_type": type(exc).__name__})
+        self._explicit_text_turn = True
+        self._explicit_tool_scope = (scope, text, trust) if scope else None
+        try:
+            await session.send_client_content(turns={"role": "user", "parts": parts}, turn_complete=True)
+        except Exception:
+            self._explicit_text_turn = False
+            self._explicit_tool_scope = None
+            raise
+
+    async def _send_readonly_content(self, session, *, turns, turn_complete=True):
+        self._explicit_text_turn = True
+        self._explicit_tool_scope = None
+        try:
+            return await session.send_client_content(turns=turns, turn_complete=turn_complete)
+        except Exception:
+            self._explicit_text_turn = False
+            raise
 
     def _tail_active(self) -> bool:
         """True while the speakers may still be finishing our last sentence."""
@@ -1190,7 +1246,10 @@ class ZayaLive:
             _user_name = ""
 
         memory     = load_memory()
-        mem_str    = format_memory_for_prompt(memory)
+        identity = memory.get("identity", {})
+        mem_str = format_memory_for_prompt({"identity": {
+            key: identity[key] for key in ("owner_name", "user_name", "language", "assistant_name") if key in identity
+        }})
         sys_prompt = _load_system_prompt()
 
         now      = datetime.now()
@@ -1394,14 +1453,6 @@ class ZayaLive:
         self._operator_goal = str(redact(text))
         self._operator_trust = trust or TRUST_LOCAL_OWNER
         set_trust(self._operator_trust)
-        try:
-            from memory.knowledge_store import get_knowledge_store
-            facts = get_knowledge_store().search_hybrid(str(text), limit=3)
-            if facts:
-                fact_summary = '; '.join(f"{f.get('key')}={f.get('value')}" for f in facts)
-                self._operator_goal += f' [Context: {fact_summary}]'
-        except Exception:
-            pass
         store = getattr(self, '_conversation', None)
         if store is not None:
             try:
@@ -1429,23 +1480,23 @@ class ZayaLive:
             traceback.print_exc()
             return None
 
-    async def _execute_tool(self, fc, *, owner_scope=None, owner_goal=None) -> types.FunctionResponse:
+    async def _execute_tool(self, fc, *, owner_scope=None, owner_goal=None, owner_trust=None) -> types.FunctionResponse:
         from core.operator import Operator
         from core.task_runtime import get_runtime
         from core.tool_result import normalize
         import hashlib
         from core.execution_policy import (get_trust, with_trust, TRUST_LOCAL_OWNER,
                                            TRUST_AUTHENTICATED_REMOTE_OWNER)
+        goal = owner_goal if owner_goal is not None else getattr(self, '_operator_goal', '')
         response = None
         async def invoke():
             nonlocal response
-            response = await self._execute_tool_impl(fc, owner_goal=owner_goal)
+            response = await self._execute_tool_impl(fc, owner_goal=goal)
             if response is None:
                 raise RuntimeError('Tool execution returned no response.')
             return normalize((response.response or {}).get("result"))
         signature = hashlib.sha256(json.dumps(dict(fc.args or {}), sort_keys=True).encode()).hexdigest()
         scope = owner_scope if owner_scope is not None else getattr(self, "_operator_scope", fc.id or "")
-        goal = owner_goal if owner_goal is not None else getattr(self, '_operator_goal', '')
         trust = getattr(self, '_operator_trust', None)
         request_id = f"{scope}:{fc.name}:{signature}" if scope else ""
         self._tools_active = getattr(self, '_tools_active', 0) + 1
@@ -1463,7 +1514,9 @@ class ZayaLive:
         # so fail closed and let require_owner() deny instead.
         from core.execution_policy import TRUST_UNKNOWN
         owner_levels = {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}
-        if current in owner_levels:
+        if owner_trust is not None:
+            effective = owner_trust if owner_trust in owner_levels else TRUST_UNKNOWN
+        elif current in owner_levels:
             effective = current
         elif trust in owner_levels:
             effective = trust
@@ -1517,23 +1570,60 @@ class ZayaLive:
         self.ui.set_state("THINKING")
 
 
+        goal = owner_goal or ""
+        memory_action = str(args.get("action", "search")).lower().strip()
+        store_requested = name == "save_memory" or (name == "semantic_recall" and memory_action == "store")
+        if store_requested:
+            from memory.config_manager import get_automatic_memory_enabled
+
+            consent = get_automatic_memory_enabled() or bool(
+                re.match(r"\s*(?:(?:hey )?zaya[, ]+)?(?:please\s+)?"
+                         r"(?:remember|memorize|save (?:this|that) to memory)\b", goal, re.I)
+            )
+            if not consent:
+                return types.FunctionResponse(id=fc.id, name=name, response={"result": {
+                    "status": "failed", "summary": "Ask me to remember this or enable automatic memory in Settings."
+                }})
+        if name == "semantic_recall" and memory_action == "delete" and not re.match(
+            r"\s*(?:(?:hey )?zaya[, ]+)?(?:please\s+)?(?:forget|delete|remove|erase)\b", goal, re.I
+        ):
+            return types.FunctionResponse(id=fc.id, name=name, response={"result": {
+                "status": "failed", "summary": "Ask me explicitly to forget a saved fact."
+            }})
+        if name == "conversation_history" and not re.search(
+            r"\b(?:chat history|conversation history|previous (?:chat|conversations?|sessions?)|"
+            r"prior (?:chat|conversations?|sessions?)|last (?:chat|conversations?|session)|"
+            r"what (?:were|did) we (?:do|doing|discuss|discussing|talk|talking|work|working)|"
+            r"where did we (?:leave off|stop)|what did (?:i|you) say (?:earlier|before))\b", goal, re.I
+        ):
+            return types.FunctionResponse(id=fc.id, name=name, response={"result": {
+                "status": "failed", "summary": "The conversation archive is available when you ask for prior chat."
+            }})
+
         if name == "save_memory":
-            category = args.get("category", "notes")
-            key      = args.get("key", "")
-            value    = args.get("value", "")
-            if key and value:
-                update_memory({category: {key: {"value": value}}})
+            from core.execution_policy import get_trust
+
+            key, value = str(args.get("key") or "").strip(), str(args.get("value") or "").strip()
+            category = str(args.get("category") or "notes")
+            saved = None
+            if key and value and consent:
                 try:
-                    from memory.knowledge_store import get_knowledge_store
-                    get_knowledge_store().put_fact(category, key, value)
-                except Exception as e:
-                    print(f"[KnowledgeStore] Fact sync error: {e}")
-                print(f"[Memory] Fact saved in category: {category}")
+                    saved = await asyncio.to_thread(
+                        self._runtime_bridge.memory.store, category=category, subject_key=f"fact:{key}",
+                        content=f"{key}: {value}", trust_level=get_trust(), source="owner_explicit",
+                        owner_consent=consent, supersede_existing=True,
+                    )
+                except (OSError, sqlite3.Error) as exc:
+                    from core.audit import write
+                    write({"action": "memory.explicit_save_failed", "error_type": type(exc).__name__})
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
             return types.FunctionResponse(
                 id=fc.id, name=name,
-                response={"result": {"status": "success", "summary": "Memory saved.", "evidence": [{"memory_key": key}], "side_effect": True}, "silent": True}
+                response={"result": {"status": "success" if saved else "failed",
+                                     "summary": "Memory saved." if saved else "Memory could not be saved. Check consent and storage.",
+                                     "evidence": [{"memory_id": saved}] if saved else [],
+                                     "side_effect": bool(saved)}, "silent": bool(saved)},
             )
 
         loop   = asyncio.get_event_loop()
@@ -1541,16 +1631,14 @@ class ZayaLive:
 
         try:
             if name == "recall_memory":
-                query_str = args.get("query", "")
-                result = search_memory(query_str, limit=8)
-                try:
-                    from memory.knowledge_store import get_knowledge_store
-                    hybrid = get_knowledge_store().search_hybrid(query_str, limit=6)
-                    if hybrid:
-                        extra = [f"[{h.get('category')}]: {h.get('key')} = {h.get('value')}" for h in hybrid]
-                        result = (str(result) + "\n\nKnowledge Graph Facts:\n" + "\n".join(extra)).strip()
-                except Exception as e:
-                    print(f"[KnowledgeStore] Hybrid search error: {e}")
+                from actions.semantic_recall import semantic_recall
+                from memory.unified_memory import is_live_telemetry_query
+
+                query_str = str(args.get("query") or "").strip()
+                result = await asyncio.to_thread(semantic_recall, {"query": query_str})
+                if (query_str and result.status == "success" and not result.data.get("matches")
+                        and not is_live_telemetry_query(query_str)):
+                    result = await asyncio.to_thread(search_memory, query_str, limit=5)
 
             elif name == "undo":
                 if str(args.get("action", "")).lower().strip() == "list":
@@ -1643,10 +1731,9 @@ class ZayaLive:
                 require_owner()
                 self.ui.write_log("SYS: Shutdown requested.")
                 async def _do_shutdown():
-                    await self._save_session_summary()
                     if self.session:
                         try:
-                            await self.session.send_client_content(
+                            await self._send_readonly_content(self.session,
                                 turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye to the user."}]},
                                 turn_complete=True,
                             )
@@ -2233,6 +2320,8 @@ class ZayaLive:
             self.interrupt()
             self._tail_until = 0.0
             self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0), level)
+        if getattr(self, "_ptt_enabled", False) and getattr(self, "_ptt_held", False):
+            self._ptt_voice_at = time.monotonic()
         for packet in packets:
             # Realtime speech must never accumulate seconds of stale audio.
             if queue.full():
@@ -2356,7 +2445,7 @@ class ZayaLive:
         src = ("[IMAGE SOURCE: WEBCAM]" if angle == "camera"
                else "[IMAGE SOURCE: SCREEN CAPTURE]")
         try:
-            await session.send_client_content(
+            await self._send_readonly_content(session,
                 turns=types.Content(role="user", parts=[
                     types.Part(inline_data=types.Blob(mime_type=mime_t, data=img_b)),
                     types.Part(text=f"{src}\n\n{question}"),
@@ -2385,7 +2474,7 @@ class ZayaLive:
         async with asyncio.TaskGroup() as workers:
             await self._receive_messages(workers)
 
-    async def _run_tool_batch(self, calls, canceled, owner_scope, owner_goal):
+    async def _run_tool_batch(self, calls, canceled, owner_scope, owner_goal, owner_trust):
         if not calls:
             return
 
@@ -2393,7 +2482,8 @@ class ZayaLive:
             if fc.id in canceled:
                 return None
             try:
-                res = await self._execute_tool(fc, owner_scope=owner_scope, owner_goal=owner_goal)
+                res = await self._execute_tool(fc, owner_scope=owner_scope, owner_goal=owner_goal,
+                                               owner_trust=owner_trust)
                 if fc.id in canceled:
                     return None
                 return res
@@ -2417,83 +2507,42 @@ class ZayaLive:
             await session.send_tool_response(function_responses=responses)
             await self._flush_pending_vision()
 
+    def _voice_input_trust(self):
+        from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER, TRUST_UNKNOWN
+
+        if is_standby() or self.ui.muted or (self._wake_enabled and not self._awake):
+            return TRUST_UNKNOWN
+        if getattr(self, "_phone_active", False):
+            return TRUST_AUTHENTICATED_REMOTE_OWNER
+        last_ptt = getattr(self, "_ptt_voice_at", 0.0)
+        if getattr(self, "_ptt_enabled", False) and last_ptt and time.monotonic() - last_ptt < 8:
+            return TRUST_LOCAL_OWNER
+        return TRUST_UNKNOWN
+
     def _evaluate_turn_gate(self, text: str, *, asr_confidence: float = 0.0):
-        """Evaluate an incoming utterance through ConversationalGate using real observed signals."""
-        if not get_voice_filter_enabled():
-            from core.conversational_gate import GateDecision, GateState, is_dismissal
-            if is_dismissal(text):
-                return GateDecision(
-                    state=GateState.IDLE,
-                    speaker_identity="owner" if getattr(self, '_phone_active', False) else "unknown",
-                    is_addressed=True,
-                    action_authorized=False,
-                    should_respond=True,
-                    should_clarify=False,
-                    cancel_playback=False,
-                    addressee_confidence=1.0,
-                    reason="conversation_dismissed",
-                )
-            return GateDecision(
-                state=GateState.ADDRESSED,
-                speaker_identity="owner" if getattr(self, '_phone_active', False) else "unknown",
-                is_addressed=True,
-                action_authorized=(not is_standby()) and (bool(self._awake) or not bool(self._wake_enabled)) and (not self.ui.muted),
-                should_respond=True,
-                should_clarify=False,
-                cancel_playback=False,
-                addressee_confidence=1.0,
-                reason="voice_filter_off",
-            )
-        from core.conversational_gate import SpeechSignals, is_vocative_wake
-        media_playing = False
-        try:
-            ws = self._runtime_bridge.world_state.snapshot()
-            media_obs = ws.get("media") or ws.get("media_playback") or {}
-            if isinstance(media_obs, dict):
-                media_playing = bool(media_obs.get("playing") or media_obs.get("active"))
-        except Exception:
-            pass
-        has_vocative = is_vocative_wake(text)
-        remote = bool(getattr(self, '_phone_active', False))
-        echo_sim = float(getattr(self._echo, 'last_similarity', 0.0))
-        mic_level = float(getattr(self, '_idle_last_level', 0.0))
+        """Use the same authorization and addressee gate across voice providers."""
+        from core.conversational_gate import SpeechSignals
+        from core.execution_policy import TRUST_UNKNOWN
+        from core.session_activity import activity
 
-        # Derive device-directed score from real acoustic & contextual signals
-        if remote:
-            directed = 0.85
-        else:
-            directed = 0.0
-            if mic_level >= 0.01:
-                directed += min(0.55, 0.45 + mic_level * 1.5)
-            elif mic_level >= 0.004 or text.strip():
-                directed += 0.45
-            if has_vocative:
-                directed += 0.30
-            if echo_sim < 0.35:
-                directed += 0.25
-            if media_playing and not has_vocative:
-                directed -= 0.35
-            directed = max(0.0, min(1.0, directed))
-
-        # Derive action authorization independently from authenticated session & attention state
-        session_active = (not is_standby()) and (bool(self._awake) or not bool(self._wake_enabled)) and (not self.ui.muted)
-        policy_allows = bool(session_active and (remote or (not media_playing) or has_vocative))
-
+        trusted_input = self._voice_input_trust() != TRUST_UNKNOWN
+        world = self._runtime_bridge.world_state.get("activity.session")
+        activities = world.value if world is not None and isinstance(world.value, list) else []
+        activity_kinds = {item.get("kind") for item in [*activities, *activity.snapshot()]
+                          if isinstance(item, dict)}
         return self._gate.evaluate(
             SpeechSignals(
-                vad_active=(mic_level >= 0.004 or remote or has_vocative or bool(text.strip())),
-                asr_text=text,
+                vad_active=trusted_input and bool(text.strip()),
+                asr_text=text if trusted_input else "",
                 asr_confidence=asr_confidence,
-                wake_word_confidence=0.85 if has_vocative else 0.0,
-                echo_similarity=echo_sim,
+                echo_similarity=float(getattr(self._echo, "last_similarity", 0.0)),
                 playback_active=bool(self._is_speaking),
-                device_directed_score=directed,
-                speaker_id="owner" if remote else "unknown",
-                speaker_confidence=0.95 if remote else 0.0,
-                media_playing=media_playing,
+                media_playing=bool(activity_kinds & {"media", "music"}),
+                in_meeting="meeting" in activity_kinds,
+                explicit_input=trusted_input,
             ),
-            policy_allows_action=policy_allows,
-            require_wake=bool(self._wake_enabled or media_playing),
+            policy_allows_action=trusted_input,
+            require_wake=not trusted_input,
         )
 
     async def _receive_messages(self, workers):
@@ -2505,7 +2554,7 @@ class ZayaLive:
             raise RuntimeError('Live message receiver cannot run for the local session.')
         out_buf, in_buf = [], []
         input_row = None
-        input_scope = None
+        input_scope = input_trust = input_goal = None
         turn_gate_accepted = False
         turn_gate_rejected = False
         turn_dismissed = False
@@ -2522,6 +2571,12 @@ class ZayaLive:
 
                     sc = response.server_content
                     if sc and sc.interrupted:
+                        self._explicit_tool_scope = None
+                        self._explicit_text_turn = False
+                        in_buf.clear()
+                        input_scope = input_trust = input_goal = None
+                        input_row = None
+                        turn_gate_accepted = turn_gate_rejected = turn_dismissed = False
                         # The server cancelled this response after owner speech.
                         # Drop queued sound immediately, then allow the next
                         # response instead of waiting for an old turn marker.
@@ -2550,14 +2605,80 @@ class ZayaLive:
                             self._resume_handle = _sru.new_handle
                             await self._conversation_write('save_handle', self._resume_handle, self._resume_scope)
 
-                    if response.data:
-                        if is_standby() or turn_gate_rejected or (self._wake_enabled and not self._awake):
-                            continue
-                        if in_buf and not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
-                            _d_audio = self._evaluate_turn_gate(' '.join(in_buf))
-                            if not _d_audio.should_respond:
+                    if sc and sc.input_transcription and sc.input_transcription.text:
+                        self._voice_mark('transcription')
+                        txt = _clean_transcript(sc.input_transcription.text)
+                        if txt:
+                            if is_standby():
+                                self.interrupt(reason="standby_drop")
+                                in_buf.clear()
+                                out_buf.clear()
+                                input_row = None
+                                input_scope = input_trust = input_goal = None
+                                turn_gate_accepted = False
+                                turn_gate_rejected = True
+                                turn_dismissed = False
                                 continue
-                            turn_gate_accepted = True
+                            in_buf.append(txt)
+                            current_speech = ' '.join(in_buf)
+                            confidence = getattr(sc.input_transcription, "confidence", None)
+                            _gate_dec = self._evaluate_turn_gate(current_speech, asr_confidence=float(confidence or 0.0))
+                            from core.execution_policy import TRUST_UNKNOWN
+                            candidate_trust = self._voice_input_trust()
+                            if _gate_dec.should_respond and candidate_trust != TRUST_UNKNOWN:
+                                turn_gate_accepted = True
+                                turn_gate_rejected = False
+                                if _gate_dec.reason == "conversation_dismissed":
+                                    turn_dismissed = True
+                                if _gate_dec.cancel_playback:
+                                    self.interrupt()
+                                self._interrupted = False
+                                self._last_user_speech = time.monotonic()
+                                if _gate_dec.action_authorized:
+                                    input_trust = candidate_trust
+                                    input_goal = current_speech
+                                    self._begin_owner_goal(
+                                        current_speech,
+                                        scope=input_scope,
+                                        trust=input_trust,
+                                    )
+                                    input_scope = self._operator_scope
+                                else:
+                                    input_scope = input_trust = input_goal = None
+
+                                # Fast cue and custom trigger reflex check (only when authorized)
+                                cue_mgr = getattr(self, '_cue_manager', None)
+                                if _gate_dec.action_authorized and cue_mgr and cue_mgr.has_armed_cue():
+                                    matched_cue, params = cue_mgr.evaluate(text=current_speech)
+                                    if matched_cue:
+                                        print(f"[Zaya] 🎯 Armed cue triggered: {matched_cue.id} -> {matched_cue.tool_name}")
+                                        self.interrupt()
+                                        workers.create_task(self._run_tool_direct(matched_cue.tool_name, params, owner_goal=current_speech))
+                                        self.ui.write_log(f"Zaya: Triggered {matched_cue.tool_name} on your mark.")
+                                elif _gate_dec.action_authorized and cue_mgr:
+                                    setup = cue_mgr.detect_cue_intent(current_speech)
+                                    if setup:
+                                        cue_mgr.arm_cue(
+                                            trigger_type=setup["trigger_type"],
+                                            tool_name=setup["tool_name"],
+                                            parameters=setup["parameters"],
+                                            ack_phrase=setup["ack_phrase"],
+                                        )
+                                        print(f"[Zaya] 🎯 Cue armed via speech: {setup['parameters'].get('source')}")
+                                        self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
+                            else:
+                                input_scope = input_trust = input_goal = None
+                                turn_gate_accepted = False
+                                turn_gate_rejected = True
+                                if _gate_dec.should_clarify:
+                                    self.ui.write_log("Zaya: I couldn't hear that clearly. Please repeat it.")
+
+                    output_allowed = (
+                        not is_standby() and not turn_gate_rejected
+                        and not (self._wake_enabled and not self._awake)
+                        and (turn_gate_accepted or (getattr(self, "_explicit_text_turn", False) and not in_buf))
+                    )
+                    if response.data and output_allowed:
                         if getattr(self, '_notification_active', False):
                             self.interrupt()  # The owner's model response takes the speaker back.
                         if self._interrupted:
@@ -2575,14 +2696,7 @@ class ZayaLive:
                     if response.server_content:
                         sc = response.server_content
 
-                        if sc.output_transcription and sc.output_transcription.text:
-                            if is_standby() or turn_gate_rejected or (self._wake_enabled and not self._awake):
-                                continue
-                            if in_buf and not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
-                                _d_out = self._evaluate_turn_gate(' '.join(in_buf))
-                                if not _d_out.should_respond:
-                                    continue
-                                turn_gate_accepted = True
+                        if output_allowed and sc.output_transcription and sc.output_transcription.text:
                             txt = _clean_transcript(sc.output_transcription.text)
                             if not txt:
                                 continue
@@ -2603,69 +2717,6 @@ class ZayaLive:
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
 
-                        if sc.input_transcription and sc.input_transcription.text:
-                            self._voice_mark('transcription')
-                            txt = _clean_transcript(sc.input_transcription.text)
-                            if txt:
-                                if is_standby():
-                                    self.interrupt(reason="standby_drop")
-                                    in_buf.clear()
-                                    out_buf.clear()
-                                    input_row = None
-                                    input_scope = None
-                                    turn_gate_accepted = False
-                                    turn_gate_rejected = True
-                                    turn_dismissed = False
-                                    continue
-                                in_buf.append(txt)
-                                current_speech = ' '.join(in_buf)
-                                _gate_dec = self._evaluate_turn_gate(current_speech)
-                                if _gate_dec.should_respond:
-                                    turn_gate_accepted = True
-                                    turn_gate_rejected = False
-                                    if _gate_dec.reason == "conversation_dismissed":
-                                        turn_dismissed = True
-                                    self._interrupted = False
-                                    self._last_user_speech = time.monotonic()
-                                    if _gate_dec.action_authorized:
-                                        from core.execution_policy import (TRUST_LOCAL_OWNER,
-                                                                           TRUST_AUTHENTICATED_REMOTE_OWNER)
-                                        self._begin_owner_goal(
-                                            current_speech,
-                                            scope=input_scope,
-                                            trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                                                   else TRUST_LOCAL_OWNER),
-                                        )
-                                        input_scope = self._operator_scope
-
-                                    # Fast cue and custom trigger reflex check (only when authorized)
-                                    cue_mgr = getattr(self, '_cue_manager', None)
-                                    if _gate_dec.action_authorized and cue_mgr and cue_mgr.has_armed_cue():
-                                        matched_cue, params = cue_mgr.evaluate(text=current_speech)
-                                        if matched_cue:
-                                            print(f"[Zaya] 🎯 Armed cue triggered: {matched_cue.id} -> {matched_cue.tool_name}")
-                                            self.interrupt()
-                                            workers.create_task(self._run_tool_direct(matched_cue.tool_name, params, owner_goal=current_speech))
-                                            self.ui.write_log(f"Zaya: Triggered {matched_cue.tool_name} on your mark.")
-                                    elif _gate_dec.action_authorized and cue_mgr:
-                                        setup = cue_mgr.detect_cue_intent(current_speech)
-                                        if setup:
-                                            cue_mgr.arm_cue(
-                                                trigger_type=setup["trigger_type"],
-                                                tool_name=setup["tool_name"],
-                                                parameters=setup["parameters"],
-                                                ack_phrase=setup["ack_phrase"],
-                                            )
-                                            print(f"[Zaya] 🎯 Cue armed via speech: {setup['parameters'].get('source')}")
-                                            self.ui.write_log(f"Zaya: {setup['ack_phrase']}")
-                                elif _gate_dec.reason in (
-                                    "already_dismissed",
-                                    "dismissed_cooldown_active",
-                                    "suppressed_self_playback_echo",
-                                    "background_speech_during_playback",
-                                ):
-                                    turn_gate_rejected = True
-
                         if getattr(sc, 'generation_complete', False) or getattr(sc, 'waiting_for_input', False):
                             self._owner_request_pending = False
                             self._owner_turn_pending = False
@@ -2680,10 +2731,13 @@ class ZayaLive:
                             # If this turn_complete ends an interrupted response, clear the
                             # flag and skip all further processing for that turn.
                             if self._interrupted:
+                                self._explicit_tool_scope = None
+                                self._explicit_text_turn = False
+                                self._ptt_voice_at = 0.0
                                 self._interrupted = False
                                 in_buf  = []
                                 input_row = None
-                                input_scope = None
+                                input_scope = input_trust = input_goal = None
                                 out_buf = []
                                 turn_gate_accepted = False
                                 turn_gate_rejected = False
@@ -2693,18 +2747,14 @@ class ZayaLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in and not turn_gate_accepted:
-                                _final_dec = self._evaluate_turn_gate(full_in)
-                                if _final_dec.should_respond:
-                                    turn_gate_accepted = True
-                                    if _final_dec.reason == "conversation_dismissed":
-                                        turn_dismissed = True
-                                else:
-                                    turn_gate_rejected = True
+                                turn_gate_rejected = True
+                            self._explicit_tool_scope = None
+                            self._ptt_voice_at = 0.0
 
                             if turn_gate_rejected or is_standby():
                                 in_buf = []
                                 input_row = None
-                                input_scope = None
+                                input_scope = input_trust = input_goal = None
                                 out_buf = []
                                 turn_gate_accepted = False
                                 turn_gate_rejected = False
@@ -2715,23 +2765,10 @@ class ZayaLive:
                             if full_in:
                                 self._last_out_logged = ""   # new exchange
                                 input_row = await self._conversation_write('record', 'user', full_in, input_row)
-                                from core.execution_policy import (TRUST_LOCAL_OWNER,
-                                                                   TRUST_AUTHENTICATED_REMOTE_OWNER)
-                                _mem_trust = (TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                                              else TRUST_LOCAL_OWNER)
-                                if not turn_dismissed:
-                                    self._begin_owner_goal(full_in, scope=input_scope, trust=_mem_trust)
-                                    input_scope = self._operator_scope
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
-                                try:
-                                    asyncio.create_task(asyncio.to_thread(
-                                        self._runtime_bridge.memory.learn_from_interaction,
-                                        full_in,
-                                        trust_level=_mem_trust,
-                                    ))
-                                except Exception:
-                                    pass
+                                if input_scope is not None and input_trust is not None:
+                                    await self._capture_owner_turn(full_in, input_trust)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -2740,7 +2777,7 @@ class ZayaLive:
                                     }))
                             in_buf = []
                             input_row = None
-                            input_scope = None
+                            input_scope = input_trust = input_goal = None
                             if turn_dismissed:
                                 self._gate.close_conversation()
                             elif full_in:
@@ -2787,27 +2824,17 @@ class ZayaLive:
                                 asyncio.create_task(_cam_close())
 
                     if response.tool_call:
-                        if is_standby() or turn_gate_rejected:
+                        authorization = ((input_scope, input_goal, input_trust)
+                                         if turn_gate_accepted and input_scope else None) if in_buf else (
+                            getattr(self, "_explicit_tool_scope", None)
+                        )
+                        if is_standby() or turn_gate_rejected or authorization is None:
+                            rejects = [types.FunctionResponse(id=fc.id, name=fc.name, response={
+                                "error": "No authorized input for this tool call."
+                            }) for fc in response.tool_call.function_calls or []]
+                            if rejects:
+                                await session.send_tool_response(function_responses=rejects)
                             continue
-                        if not turn_gate_accepted and not getattr(self, '_explicit_text_turn', False):
-                            if in_buf:
-                                _d_tool = self._evaluate_turn_gate(' '.join(in_buf))
-                                if not (_d_tool.should_respond and _d_tool.action_authorized):
-                                    turn_gate_rejected = True
-                                    continue
-                                turn_gate_accepted = True
-                            else:
-                                continue
-                        if input_scope is None and in_buf:
-                            from core.execution_policy import (TRUST_LOCAL_OWNER,
-                                                               TRUST_AUTHENTICATED_REMOTE_OWNER)
-                            self._begin_owner_goal(
-                                ' '.join(in_buf),
-                                scope=input_scope,
-                                trust=(TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                                       else TRUST_LOCAL_OWNER),
-                            )
-                            input_scope = self._operator_scope
                         self._owner_turn_pending = True
                         calls = []
                         for fc in response.tool_call.function_calls or []:
@@ -2818,9 +2845,7 @@ class ZayaLive:
                             print(f"[Zaya] 📞 {fc.name}")
                             calls.append(fc)
                         if calls:
-                            workers.create_task(self._run_tool_batch(calls, canceled,
-                                                getattr(self, '_operator_scope', None),
-                                                getattr(self, '_operator_goal', '')))
+                            workers.create_task(self._run_tool_batch(calls, canceled, *authorization))
         except Exception as e:
             print(f"[Zaya] ❌ Recv: {e}")
             traceback.print_exc()
@@ -2897,7 +2922,7 @@ class ZayaLive:
             self._turn_done_event.clear()
 
         self._explicit_text_turn = True
-        await self.session.send_client_content(
+        await self._send_readonly_content(self.session,
             turns={"role": "user", "parts": [{"text": p1}]},
             turn_complete=True,
         )
@@ -2959,7 +2984,7 @@ class ZayaLive:
                 p2 = build_briefing_prompt(brief_ctx, news_for_brief, lang_str)
 
                 self._explicit_text_turn = True
-                await self.session.send_client_content(
+                await self._send_readonly_content(self.session,
                     turns={"role": "user", "parts": [{"text": p2}]},
                     turn_complete=True,
                 )
@@ -2970,41 +2995,6 @@ class ZayaLive:
                 self.ui.write_log("SYS: Could not fetch the news for the briefing.")
 
         asyncio.create_task(_deliver_news())
-
-    # ── Session memory ──────────────────────────────────────────────────────────
-
-    async def _save_session_summary(self) -> None:
-        """Summarise the current session in 1-2 sentences and save to long_term.json."""
-        log = self._session_log
-        if len(log) < 3:          # need at least one exchange to be worth saving
-            return
-
-        memory = load_memory()
-        lang_entry = memory.get("identity", {}).get("language", {})
-        lang = (lang_entry.get("value", "") if isinstance(lang_entry, dict) else str(lang_entry)).strip()
-        lang = lang or "English"
-
-        convo = "\n".join(log[-40:])   # cap at last 40 turns to stay within token budget
-        prompt = (
-            f"Summarize this conversation in 1-2 sentences in {lang}. "
-            "Focus on what the user accomplished or discussed. "
-            "Output ONLY the summary text, nothing else:\n\n" + convo
-        )
-        self._session_log = []    # isolate new turns while this snapshot is saved
-        try:
-            from core import gemini
-            summary = await asyncio.to_thread(
-                gemini.text, prompt, gemini.SMART, None, 30_000,
-            )
-            if not summary:
-                raise ValueError('Session summary was empty.')
-            save_session_summary(summary, lang)
-        except asyncio.CancelledError:
-            self._session_log = (log + self._session_log)[-80:]
-            raise
-        except Exception as e:
-            self._session_log = (log + self._session_log)[-80:]
-            print(f"[Memory] ⚠️ Session summary failed: {e}")
 
     # ── System monitor ──────────────────────────────────────────────────────────
 
@@ -3023,7 +3013,7 @@ class ZayaLive:
             if speaking or getattr(self, '_owner_turn_pending', False) or (time.monotonic() - self._last_user_speech) < 10:
                 continue
             try:
-                await self.session.send_client_content(
+                await self._send_readonly_content(self.session,
                     turns={"role": "user", "parts": [{"text": alert}]},
                     turn_complete=True,
                 )
@@ -3053,7 +3043,7 @@ class ZayaLive:
                                 f"Inform the user about this development naturally in {lang}. "
                                 "One brief sentence only."
                             )
-                            await self.session.send_client_content(
+                            await self._send_readonly_content(self.session,
                                 turns={"role": "user", "parts": [{"text": msg}]},
                                 turn_complete=True,
                             )
@@ -3223,7 +3213,7 @@ class ZayaLive:
                     await self._deliver_owner_notice({'summary': 'An urgent WhatsApp message needs you.',
                         'announcement': call.detail or call.reason, 'call_id': call.call_id})
                     return
-                await session.send_client_content(
+                await self._send_readonly_content(session,
                     turns={'role': 'user', 'parts': [{'text': instruction}]},
                     turn_complete=True,
                 )
@@ -3304,32 +3294,25 @@ class ZayaLive:
         _ = language
         self._last_user_speech = time.monotonic()
         self._local_caption = ""
-        from core.execution_policy import (
-            TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER, TRUST_UNKNOWN,
-        )
-        if source == "microphone":
-            actual_trust = (TRUST_AUTHENTICATED_REMOTE_OWNER if self._phone_active
-                            else TRUST_LOCAL_OWNER)
-        elif source == "typed":
-            actual_trust = TRUST_LOCAL_OWNER
-        else:
-            actual_trust = TRUST_UNKNOWN
+        if source != "microphone":
+            return  # Owner text was already archived at ingress.
+        from core.execution_policy import TRUST_UNKNOWN
+        from core.event_bus import bus
 
-        if source == "microphone":
-            self._begin_owner_goal(text, trust=actual_trust)
-            self.ui.write_log(f"You: {text}")
-            try:
-                self._runtime_bridge.memory.learn_from_interaction(text, trust_level=actual_trust)
-            except Exception:
-                pass
-            self._session_log.append(f"User: {text}")
-            asyncio.create_task(self._conversation_write("append", "user", text))
-            from core.event_bus import bus
-            bus.publish("owner.message", text=text, source="local_voice")
-            if self._dashboard:
-                asyncio.create_task(self._dashboard.broadcast({
-                    "type": "log", "speaker": "user", "text": text,
-                }))
+        trust = self._voice_input_trust()
+        if trust == TRUST_UNKNOWN:
+            return
+        self._ptt_voice_at = 0.0
+        self._begin_owner_goal(text, trust=trust)
+        self.ui.write_log(f"You: {text}")
+        self._session_log.append(f"User: {text}")
+        asyncio.create_task(self._conversation_write("append", "user", text))
+        asyncio.create_task(self._capture_owner_turn(text, trust))
+        bus.publish("owner.message", text=text, source="local_voice")
+        if self._dashboard:
+            asyncio.create_task(self._dashboard.broadcast({
+                "type": "log", "speaker": "user", "text": text,
+            }))
 
     def _local_on_state(self, state: str) -> None:
         if state == "SPEAKING":
@@ -3475,6 +3458,10 @@ class ZayaLive:
                     callbacks=PipelineCallbacks(
                         on_state=self._local_on_state,
                         on_user_text=self._local_on_user_text,
+                        authorize_speech=self._evaluate_turn_gate,
+                        owner_context=lambda text: self._runtime_bridge.owner_memory_context(
+                            text, self._operator_trust),
+
                         on_display_delta=self._local_on_delta,
                         on_display_final=self._local_on_display_final,
                         on_tool_result=self._local_on_tool_result,

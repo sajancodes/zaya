@@ -37,6 +37,7 @@ class SpeechSignals:
     speaker_confidence: float = 0.0
     visual_attention_score: float = 0.0
     media_playing: bool = False
+    explicit_input: bool = False
     in_meeting: bool = False
     timestamp: Optional[float] = None
 
@@ -248,8 +249,15 @@ class ConversationalGate:
                     reason="no_voice_activity",
                 )
 
+            if 0.0 < signals.asr_confidence < 0.35:
+                return GateDecision(
+                    state=self._state, speaker_identity=speaker_id, is_addressed=False,
+                    action_authorized=False, should_respond=False, should_clarify=signals.explicit_input,
+                    cancel_playback=False, addressee_confidence=0.0, reason="low_asr_confidence",
+                )
+
             has_vocative = is_vocative_wake(text)
-            has_wake = signals.wake_word_confidence >= 0.65 or has_vocative
+            has_wake = signals.wake_word_confidence >= 0.65 or has_vocative or signals.explicit_input
 
             # 2. Genuine owner barge-in while Zaya is SPEAKING (never attribute unknown speaker to owner)
             if self._state == GateState.SPEAKING:
@@ -346,8 +354,7 @@ class ConversationalGate:
                 self._active_speaker_id = None
 
             speaker_matches_followup = (
-                (self._active_speaker_id is not None and speaker_id == self._active_speaker_id)
-                or (self._active_speaker_id is None and speaker_id == "unknown" and signals.device_directed_score >= 0.65)
+                self._active_speaker_id is not None and speaker_id == self._active_speaker_id
             )
             in_follow_up = (
                 self._state in {GateState.FOLLOW_UP, GateState.LISTENING, GateState.ADDRESSED}
@@ -375,8 +382,6 @@ class ConversationalGate:
                     score += 0.25
             if signals.visual_attention_score >= 0.6:
                 score += 0.12
-            if signals.asr_confidence > 0.0 and signals.asr_confidence < 0.35 and not has_wake:
-                score -= 0.18
             if looks_like_ambient and not has_wake:
                 score -= 0.40
             if (signals.in_meeting or signals.media_playing) and not has_wake and not in_follow_up:

@@ -9,7 +9,8 @@ from memory.unified_memory import UnifiedMemoryService
 from services.messaging import MessagingCoordinator
 
 
-def test_runtime_bridge_bootstrap_and_owner_execution(tmp_path):
+def test_runtime_bridge_bootstrap_and_owner_execution(tmp_path, monkeypatch):
+    monkeypatch.setattr("memory.config_manager.get_automatic_memory_enabled", lambda: True)
     mem = UnifiedMemoryService(tmp_path / "mem.db")
     msg = MessagingCoordinator(tmp_path / "msg.db")
     pro = ProactiveScorer(tmp_path / "pro.db")
@@ -37,7 +38,7 @@ def test_runtime_bridge_bootstrap_and_owner_execution(tmp_path):
         # Unauthenticated call fails closed
         assert bridge.executive.handle(ExecutiveRequest("r_unauth", "hello")).status == "denied"
 
-        # Authenticated owner token learns and recalls
+        assert bridge.capture_owner_turn("I ate a sandwich yesterday.", "local_owner")
         r1 = bridge.executive.handle(
             ExecutiveRequest("r1", "I ate a sandwich yesterday."),
             auth_token=bridge.owner_token,
@@ -60,28 +61,14 @@ def test_runtime_bridge_default_executive_backends_and_verifier(tmp_path, monkey
     pro = ProactiveScorer(tmp_path / "pro2.db")
     sk = SkillEvolutionStore(tmp_path / "skills2.db")
     ws = WorldStateService()
-    bridge = ZayaRuntimeBridge(memory=mem, world_state=ws, messaging=msg, proactive=pro, skills=sk)
-    bridge.executive.close()
-    bridge.executive = ExecutiveBrain(
-        db_path=tmp_path / "exec2.db",
-        world_state=ws,
-        memory_service=mem,
-        reflex_match_fn=bridge.executive.reflex_match_fn,
-        reflex_fn=bridge.executive.reflex_fn,
-        system2_fn=bridge.executive.system2_fn,
-        system3_fn=bridge.executive.system3_fn,
-        verifier_fn=bridge.executive.verifier_fn,
-    )
-    bridge.executive.register_session(
-        bridge.owner_token,
-        __import__("core.executive_brain", fromlist=["AuthenticatedPrincipal"]).AuthenticatedPrincipal(
-            principal_id="local_owner",
-            trust_level="local_owner",
-            granted_permissions=("audio.control", "memory.write", "messaging.manage", "tools.local"),
-        ),
-    )
+    bridge = ZayaRuntimeBridge(memory=mem, world_state=ws, messaging=msg, proactive=pro,
+                               skills=sk, executive_db_path=tmp_path / "exec2.db")
     try:
-        # System 1 reflex executes without AttributeError on req.tier
+        monkeypatch.setattr("core.gemini.text", lambda prompt, **kwargs: "Contextual answer")
+        reply = bridge.executive.handle(ExecutiveRequest("normal", "Why do apps use memory?"), auth_token=bridge.owner_token)
+        assert (reply.status, reply.response, reply.verified) == ("completed", "Contextual answer", False)
+
+        # The standby reflex uses an observed postcondition.
         r_standby = bridge.executive.handle(
             ExecutiveRequest("rt1", "enter standby mode"),
             auth_token=bridge.owner_token,
@@ -104,7 +91,7 @@ def test_runtime_bridge_default_executive_backends_and_verifier(tmp_path, monkey
         class FakeMission:
             id = "m-123"
             status = "running"
-        monkeypatch.setattr("core.mission_supervisor.get_supervisor", lambda: type("Sup", (), {"start_mission": lambda self, g: FakeMission()})())
+        monkeypatch.setattr("core.mission_supervisor.get_supervisor", lambda: type("Sup", (), {"start_mission": lambda self, g, **kw: FakeMission()})())
         r_m = bridge.executive.handle(
             ExecutiveRequest("rm1", "build and deploy the new service with unit tests"),
             auth_token=bridge.owner_token,
@@ -115,3 +102,23 @@ def test_runtime_bridge_default_executive_backends_and_verifier(tmp_path, monkey
         bridge.close()
         mem.close()
         msg.close()
+
+
+
+def test_bridge_capture_requires_opt_in_and_authenticated_input(tmp_path, monkeypatch):
+    memory = UnifiedMemoryService(tmp_path / "private.db")
+    bridge = ZayaRuntimeBridge(memory=memory, executive_db_path=tmp_path / "exec.db",
+                               messaging=MessagingCoordinator(tmp_path / "msg.db"),
+                               skills=SkillEvolutionStore(tmp_path / "skills.db"),
+                               proactive=ProactiveScorer(tmp_path / "pro.db"))
+    try:
+        get_enabled = "memory.config_manager.get_automatic_memory_enabled"
+        monkeypatch.setattr(get_enabled, lambda: False)
+        assert bridge.capture_owner_turn("I visited Kathmandu yesterday.", "local_owner") == []
+        monkeypatch.setattr(get_enabled, lambda: True)
+        assert bridge.capture_owner_turn("I visited Kathmandu yesterday.", "external_message") == []
+        assert bridge.capture_owner_turn("I visited Kathmandu yesterday.", "local_owner")
+        assert not bridge.owner_memory_context("Where did I visit yesterday?", "external_message")
+        assert "Kathmandu" in bridge.owner_memory_context("Where did I visit yesterday?", "local_owner")
+    finally:
+        bridge.close()

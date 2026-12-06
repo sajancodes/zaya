@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
+import math
 
 from core.providers.speech.base import SpeechError, STTProvider, STTResult
 
@@ -98,14 +99,17 @@ class FasterWhisperSTT(STTProvider):
                         "start": float(getattr(segment, "start", 0.0) or 0.0),
                         "end": float(getattr(segment, "end", 0.0) or 0.0),
                         "text": text,
-                        "avg_logprob": float(getattr(segment, "avg_logprob", 0.0) or 0.0),
+                        "avg_logprob": getattr(segment, "avg_logprob", None),
                     })
             except Exception as error:
                 raise SpeechError("stt", str(error), provider="faster_whisper") from error
         probability = float(getattr(info, "language_probability", 0.0) or 0.0)
         detected = str(getattr(info, "language", "") or selected_language or "")
         duration = float(getattr(info, "duration", 0.0) or (len(pcm) / 2 / max(1, sample_rate)))
-        confidence = max(0.0, min(1.0, probability))
+        measured = [(max(1, len(row["text"].split())), row["avg_logprob"])
+                    for row in rows if row["avg_logprob"] is not None]
+        confidence = (math.exp(min(0.0, sum(n * score for n, score in measured) / sum(n for n, _ in measured)))
+                      if measured else 0.0)
         return STTResult(
             text=" ".join(pieces).strip(),
             language=detected,

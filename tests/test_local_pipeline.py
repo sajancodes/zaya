@@ -135,6 +135,8 @@ def test_local_pipeline_streams_speech_and_runs_one_bounded_tool_round():
             [StreamChunk("It is ready.")],
         ])
         pipeline, events = _pipeline(router)
+        from types import SimpleNamespace
+        pipeline.callbacks.authorize_speech = lambda *args, **kwargs: SimpleNamespace(should_respond=True, action_authorized=True)
         await pipeline.speech.start()
         await pipeline._handle_utterance(Utterance(text="status please", source="microphone"))
         for _ in range(80):
@@ -246,3 +248,21 @@ def test_language_fallback_chain():
     pipeline.settings.stt_language = ""
     assert pipeline.resolve_language(detected="", utterance_language="") == ""
 
+
+
+
+def test_unknown_microphone_is_rejected_before_llm_or_history():
+    from types import SimpleNamespace
+
+    async def scenario():
+        router = FakeRouter([])
+        pipeline, events = _pipeline(router)
+        pipeline.callbacks.authorize_speech = lambda *args, **kwargs: SimpleNamespace(
+            should_respond=True, action_authorized=False,
+        )
+        await pipeline._handle_utterance(Utterance(text="Zaya, show me the owner's files", source="microphone"))
+        assert not router.calls
+        assert not events["user"]
+        assert not pipeline._history
+
+    asyncio.run(scenario())

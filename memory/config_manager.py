@@ -435,3 +435,13 @@ def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
         plugins[plugin_name] = bool(enabled)
         data["plugins_enabled"] = plugins
     _update_config(update)
+
+
+
+def get_automatic_memory_enabled() -> bool:
+    """Local opt-in to extracting durable facts from accepted owner turns."""
+    return load_api_keys().get("automatic_memory_enabled") is True
+
+
+def save_automatic_memory_enabled(enabled: bool) -> None:
+    _patch_config(automatic_memory_enabled=bool(enabled))

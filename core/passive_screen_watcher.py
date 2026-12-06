@@ -150,19 +150,31 @@ class PassiveScreenWatcher:
             await asyncio.sleep(self.check_interval)
 
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None):
-        """Starts passive watcher loop."""
-        if self._running:
+        """Start or resume the watcher on its owning event loop."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        target_loop = loop or getattr(self, "_loop", None) or running_loop
+        if target_loop is None or target_loop.is_closed():
             return
-        self._running = True
-        current_loop = loop or asyncio.get_event_loop()
-        self._task = current_loop.create_task(self._watch_loop())
+        if running_loop is not target_loop:
+            target_loop.call_soon_threadsafe(self.start, target_loop)
+            return
+        if not self._running:
+            self._loop = target_loop
+            self._running = True
+            self._task = target_loop.create_task(self._watch_loop())
 
     def stop(self):
-        """Stops passive watcher loop."""
+        """Stop the watcher on its owning event loop."""
+        task = self._task
+        if task is not None and not task.done():
+            loop = task.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
         self._running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            self._task = None
+        self._task = None
 
 
 # Global singleton instance

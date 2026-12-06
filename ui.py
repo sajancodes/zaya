@@ -4222,6 +4222,13 @@ class MainWindow(QMainWindow):
         self._voice_filter_btn = _row(QPushButton())
         self._voice_filter_btn.clicked.connect(self._toggle_voice_filter)
 
+        from memory.config_manager import get_automatic_memory_enabled, save_automatic_memory_enabled
+        self._automatic_memory_btn = _row(QPushButton("Learn personal facts from accepted turns"))
+        self._automatic_memory_btn.setCheckable(True)
+        self._automatic_memory_btn.setChecked(get_automatic_memory_enabled())
+        self._automatic_memory_btn.setToolTip("Save extracted personal facts locally. Conversation history remains separate.")
+        self._automatic_memory_btn.toggled.connect(save_automatic_memory_enabled)
+
         self._wake_btn = _row(QPushButton())
         self._wake_btn.clicked.connect(self._toggle_wake_word)
         self._wake_sleep_btn = _row(QPushButton())
