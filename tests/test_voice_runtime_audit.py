@@ -69,3 +69,29 @@ def test_tool_needs_owner_intent_to_capture_memory_or_open_archive(monkeypatch):
             assert result.response["result"]["status"] == "failed"
 
     asyncio.run(check())
+
+
+def test_desktop_microphone_forwards_audio_only_while_push_to_talk_is_held():
+    host = object.__new__(ZayaLive)
+    host.ui = SimpleNamespace(muted=False)
+    host._wake_enabled = False
+    host._phone_active = False
+    host._phone_call_active = lambda: False
+    host._ptt_enabled = False
+    host._ptt_held = False
+    host._companion_audio_active = False
+    host._companion_tail_until = 0.0
+    host._block_barge_input = Mock()
+    host._voice_mark = Mock()
+    host.out_queue = object()
+    audio = SimpleNamespace(tobytes=lambda: b"voice")
+    loop = Mock()
+
+    host._microphone_input(audio, loop)
+    loop.call_soon_threadsafe.assert_not_called()
+    host._ptt_enabled = True
+    host._microphone_input(audio, loop)
+    loop.call_soon_threadsafe.assert_not_called()
+    host._ptt_held = True
+    host._microphone_input(audio, loop)
+    loop.call_soon_threadsafe.assert_called_once_with(host._process_microphone_block, b"voice", host.out_queue)

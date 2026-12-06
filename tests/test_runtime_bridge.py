@@ -68,6 +68,9 @@ def test_runtime_bridge_default_executive_backends_and_verifier(tmp_path, monkey
         reply = bridge.executive.handle(ExecutiveRequest("normal", "Why do apps use memory?"), auth_token=bridge.owner_token)
         assert (reply.status, reply.response, reply.verified) == ("completed", "Contextual answer", False)
 
+        clock = bridge.executive.handle(ExecutiveRequest("clock", "What time is it?"), auth_token=bridge.owner_token)
+        assert clock.status == "completed" and clock.verified and clock.verification_evidence == "local_clock_reading"
+
         # The standby reflex uses an observed postcondition.
         r_standby = bridge.executive.handle(
             ExecutiveRequest("rt1", "enter standby mode"),

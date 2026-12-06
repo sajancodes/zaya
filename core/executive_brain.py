@@ -430,7 +430,8 @@ class ExecutiveBrain:
             outcome = ExecutiveOutcome(response, status, "backend_postcondition" if verified else "", verified)
         else:
             outcome = ExecutiveOutcome(str(output or ""))
-        if self.verifier_fn and outcome.status == "completed" and (tier != IntelligenceTier.SYSTEM_2 or req.metadata):
+        needs_verification = not outcome.verified and tier != IntelligenceTier.SYSTEM_2
+        if self.verifier_fn and outcome.status == "completed" and (needs_verification or req.metadata):
             verified, evidence = self.verifier_fn(req, outcome.response)
             outcome = ExecutiveOutcome(outcome.response, "completed" if verified else "verification_failed", evidence, verified)
         return tier, outcome

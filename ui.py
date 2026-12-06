@@ -5147,7 +5147,7 @@ class MainWindow(QMainWindow):
         self._ptt_btn.setToolTip(
             "Microphone stays closed until you hold the key — nothing is sent "
             "while you are not holding it." if ptt
-            else "Hold a key to talk instead of streaming the mic continuously.")
+            else "Enable push-to-talk to use the desktop microphone.")
 
 
     def _refresh_hud_btn(self):

@@ -124,6 +124,7 @@ def test_run_tool_batch_catches_tool_exceptions():
 
     # Simulate tool raising an exception
     async def bad_tool(fc, **kwargs):
+        assert kwargs["owner_trust"] == "local_owner"
         raise RuntimeError("Something went wrong in the tool")
 
     inst._execute_tool = bad_tool
@@ -136,7 +137,7 @@ def test_run_tool_batch_catches_tool_exceptions():
     canceled = set()
 
     async def _runner():
-        await inst._run_tool_batch(calls, canceled, "scope_1", "goal_1")
+        await inst._run_tool_batch(calls, canceled, "scope_1", "goal_1", "local_owner")
 
     # Must NOT raise exception
     asyncio.run(_runner())

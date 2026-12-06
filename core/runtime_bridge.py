@@ -56,7 +56,11 @@ class ZayaRuntimeBridge:
 
             def _reflex_exec(text: str):
                 res = fast_reflex.handle(text)
-                return res.ack if res and res.matched else None
+                if not res or not res.matched:
+                    return None
+                if res.intent in {"TIME_QUERY", "DATE_QUERY"} and res.data:
+                    return ExecutiveOutcome(res.ack, evidence="local_clock_reading", verified=True)
+                return res.ack
 
             def _system2_exec(goal: str, context: dict[str, Any]) -> ExecutiveOutcome:
                 from google.genai import types
