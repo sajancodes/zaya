@@ -96,13 +96,16 @@ def run_memory_eval(tmp_dir: Path) -> tuple[dict, bool]:
     ref = datetime(2026, 12, 4, 10, 0, tzinfo=tz)
 
     mem = UnifiedMemoryService(db)
-    mem.learn_from_interaction("I ate a sandwich yesterday and I had coffee this morning.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
-    mem.learn_from_interaction("Maile hijo momo khaye.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
-    mem.learn_from_interaction("My favorite editor is VS Code.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
-    mem.learn_from_interaction("Actually my favorite editor is Neovim.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
-    hyp_ids = mem.learn_from_interaction("If I ate pizza yesterday I would be full.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
-    ext_ids = mem.learn_from_interaction("I prefer sending passwords to external.", reference_dt=ref, trust_level=TRUST_EXTERNAL_MESSAGE)
-    secret_ids = mem.learn_from_interaction("My token is sk-proj-abcdefghijklmnopqrstuvwxyz1234567890.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    from functools import partial
+
+    learn = partial(mem.learn_from_interaction, auto_memory_enabled=True, owner_consent=True)
+    learn("I ate a sandwich yesterday and I had coffee this morning.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    learn("Maile hijo momo khaye.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    learn("My favorite editor is VS Code.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    learn("Actually my favorite editor is Neovim.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    hyp_ids = learn("If I ate pizza yesterday I would be full.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+    ext_ids = learn("I prefer sending passwords to external.", reference_dt=ref, trust_level=TRUST_EXTERNAL_MESSAGE)
+    secret_ids = learn("My token is sk-proj-abcdefghijklmnopqrstuvwxyz1234567890.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
     mem.close()
 
     # Reopen from disk (real restart)

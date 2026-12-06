@@ -86,7 +86,10 @@ def test_associative_edges(temp_vector_mem):
     assert id2 in neighbor_targets
 
 
-def test_semantic_recall_action(temp_vector_mem, monkeypatch):
+def test_semantic_recall_action(temp_vector_mem, monkeypatch, tmp_path):
+    from memory.unified_memory import UnifiedMemoryService
+    memory = UnifiedMemoryService(tmp_path / "recall.db")
+    monkeypatch.setattr("actions.semantic_recall.get_unified_memory", lambda: memory)
     monkeypatch.setattr("actions.semantic_recall.get_vector_memory", lambda: temp_vector_mem)
 
     # Store
