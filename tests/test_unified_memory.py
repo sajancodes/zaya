@@ -200,3 +200,15 @@ def test_memory_relevance_dates_and_multiple_interests():
     svc.store(category="episodic", subject_key="client", content="Met school client about rollout",
               event_date="2026-12-01", trust_level=TRUST_LOCAL_OWNER)
     assert "rollout" in svc.retrieve("What did I discuss with my school client last Tuesday?", reference_dt=ref)["context"]
+
+
+def test_prior_client_meeting_is_a_work_event(tmp_path):
+    svc = UnifiedMemoryService(tmp_path / "meeting.db")
+    ref = datetime(2026, 12, 6, 10)
+    try:
+        _learn(svc, "I had a meeting with a client yesterday.", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+        work = svc.retrieve("What work did I complete yesterday?", reference_dt=ref)
+        assert "meeting with a client" in work["items"][0]["content"]
+        assert svc.retrieve("What did I have for my meal yesterday?", reference_dt=ref)["abstain"]
+    finally:
+        svc.close()

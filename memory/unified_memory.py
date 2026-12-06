@@ -281,6 +281,8 @@ def extract_facts_deterministic(
                 else:
                     verb = m.group(1).lower()
                     obj = m.group(2).strip()
+                    if verb == "had" and re.match(r"(?:(?:a|an|the)\s+)?(?:meeting|appointment|interview|call)\b", obj, re.I):
+                        verb = "attended"
                     content = f"Owner {verb} {obj}"
                 content += f" on {when}." if when else "."
                 slug = hashlib.blake2b(content.lower().encode("utf-8"), digest_size=4).hexdigest()
