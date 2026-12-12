@@ -31,7 +31,7 @@ class ScreenContext:
     has_error: bool = False
 
     def is_recent(self, max_age_seconds: float = 60.0) -> bool:
-        return (time.time() - self.timestamp) <= max_age_seconds
+        return 0 <= time.time() - self.timestamp <= max_age_seconds
 
 
 _CRASH_PATTERNS = [
@@ -51,7 +51,6 @@ class PassiveScreenWatcher:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._current_context: Optional[ScreenContext] = None
-        self._last_window_text = ""
 
     def get_foreground_info(self) -> tuple[str, str, int]:
         """Returns (process_name, window_title, pid)."""
@@ -118,14 +117,13 @@ class PassiveScreenWatcher:
             timestamp=time.time(),
             has_error=has_err,
         )
-        if has_err or (self._current_context is None) or (self._current_context.window_title != title):
-            self._current_context = ctx
+        self._current_context = ctx
         return ctx
 
     def get_screen_context_prompt(self) -> str:
         """Generates dynamic prompt injection if there is recent active context or detected errors."""
         ctx = self._current_context
-        if not ctx or not ctx.is_recent(90.0):
+        if not ctx or not ctx.is_recent(90.0) or not (ctx.window_title or ctx.has_error):
             return ""
 
         parts = ["[ACTIVE SCREEN CONTEXT]"]
@@ -133,18 +131,13 @@ class PassiveScreenWatcher:
             parts.append(f"Foreground Window: {ctx.window_title} ({ctx.app_name or 'active'})")
         if ctx.has_error and ctx.detected_error:
             parts.append(f"Notice: An active error/traceback ({ctx.error_type}) was detected on the owner's screen:\n{ctx.detected_error}")
-            parts.append("If the owner asks what happened, why it failed, or to fix the error, assist immediately with this context.")
-
-        return "\n".join(parts)
+        from core.security.untrusted_content import wrap
+        return wrap("\n".join(parts), source="desktop foreground", kind="screen")
 
     async def _watch_loop(self):
         while self._running:
             try:
-                proc, title, pid = self.get_foreground_info()
-                # Fast title check
-                if title and title != self._last_window_text:
-                    self._last_window_text = title
-                    self.update_context()
+                self.update_context()
             except Exception:
                 pass
             await asyncio.sleep(self.check_interval)
@@ -174,6 +167,7 @@ class PassiveScreenWatcher:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(task.cancel)
         self._running = False
+        self._current_context = None
         self._task = None
 
 

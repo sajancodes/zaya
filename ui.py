@@ -2461,7 +2461,6 @@ class AIEngineOverlay(QWidget):
             self._status.setStyleSheet(f"color: #ff6b6b; background: transparent;")
             return
         try:
-            save_engine_mode(engine)
             key_text = self._key.text().strip()
             if key_text:
                 from core.security.key_vault import store_provider_key
@@ -2497,9 +2496,10 @@ class AIEngineOverlay(QWidget):
                 "base_url": self._base.text().strip(),
                 "api_key": key_text,
             }
-            self._status.setText("Saved. Restart Zaya to apply an engine or model change.")
+            save_engine_mode(engine)
+            self._status.setText("Saved. Applying engine settings…")
             self._status.setStyleSheet(f"color: {C.PRI}; background: transparent;")
-            self.saved.emit("SYS: AI engine settings saved. Restart Zaya to apply engine/provider changes.")
+            self.saved.emit("SYS: Applying AI engine settings…")
             QTimer.singleShot(900, self.hide)
         except Exception as error:
             self._status.setText(f"Not saved: {error}")
@@ -5443,6 +5443,7 @@ class MainWindow(QMainWindow):
         cw = self.centralWidget()
         ov = AIEngineOverlay(cw)
         ov.saved.connect(self._log.append_log)
+        ov.saved.connect(lambda _message: self.on_credentials_change() if self.on_credentials_change else None)
         width, height = AIEngineOverlay._OW, AIEngineOverlay._OH
         ov.setGeometry(
             max(0, (cw.width() - width) // 2),

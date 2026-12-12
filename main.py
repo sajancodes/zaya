@@ -580,7 +580,7 @@ class ZayaLive:
         self.ui.on_remote_clicked = self._make_remote_key
         self.ui.on_interrupt      = self.interrupt
         self.ui.on_voice_change   = self._on_voice_change     # voice picker → rebuild session
-        self.ui.on_credentials_change = lambda: self.request_reconnect(keep_context=False, reason='Gemini API keys')
+        self.ui.on_credentials_change = lambda: self.request_reconnect(keep_context=False, reason='AI settings')
         self.ui.on_audio_device_change = self._on_audio_device_change
         try:
             from core.event_bus import bus
@@ -924,7 +924,7 @@ class ZayaLive:
         return url, key, f"{url}/auto-login?key={qr_key}", manual
 
     def _on_text_command(self, text: str, *, trust: str | None = None):
-        if not self._loop or not self.session:
+        if not self._loop or self._loop.is_closed():
             return
         if is_standby():
             if check_wake_word(text):
@@ -941,6 +941,15 @@ class ZayaLive:
         from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER, TRUST_LOCAL_OWNER
         actual_trust = trust or TRUST_LOCAL_OWNER
         if actual_trust not in {TRUST_LOCAL_OWNER, TRUST_AUTHENTICATED_REMOTE_OWNER}:
+            return
+        if actual_trust == TRUST_LOCAL_OWNER:
+            from actions.mission_control import parse_mission_command
+            command = parse_mission_command(text)
+            if command or self.session is None:
+                self.ui.write_log(f"You: {text}")
+                asyncio.run_coroutine_threadsafe(self._handle_local_text(text, command), self._loop)
+                return
+        if self.session is None:
             return
         self._begin_owner_goal(text, trust=actual_trust)
         with self._speaking_lock:
@@ -978,6 +987,35 @@ class ZayaLive:
 
         scope = self._operator_scope
         asyncio.run_coroutine_threadsafe(self._route_owner_text(text, actual_trust, scope), self._loop)
+
+    async def _handle_local_text(self, text, command):
+        """Keep owner controls available through a voice provider outage."""
+        from core.execution_policy import TRUST_LOCAL_OWNER, with_trust
+        from actions.mission_control import mission_control
+        from actions.system_diagnostics import system_diagnostics
+
+        await self._conversation_write("append", "user", text)
+        query = text.strip().rstrip("?.").casefold()
+        try:
+            with with_trust(TRUST_LOCAL_OWNER):
+                if command:
+                    result = await asyncio.to_thread(mission_control, command)
+                    reply = result.summary
+                elif query in {"battery status", "hardware status", "system status"}:
+                    action = "battery" if query == "battery status" else "hardware"
+                    result = await asyncio.to_thread(system_diagnostics, {"action": action})
+                    reply = result.summary
+                elif query.startswith(("what do you remember about ", "recall ")):
+                    facts = await asyncio.to_thread(
+                        self._runtime_bridge.owner_memory_context, text, TRUST_LOCAL_OWNER)
+                    reply = facts or "I found no matching saved facts."
+                else:
+                    reply = ("Voice service disconnected. Local commands include run health check, mission status, "
+                             "list missions, hardware status, battery status and recall <topic>.")
+        except Exception as error:
+            reply = f"Local request failed ({type(error).__name__})."
+        self.ui.write_log(f"Zaya: {reply}")
+        await self._conversation_write("append", "model", reply)
 
     async def _capture_owner_turn(self, text, trust):
         bridge = getattr(self, "_runtime_bridge", None)
@@ -1075,10 +1113,21 @@ class ZayaLive:
         """True while the speakers may still be finishing our last sentence."""
         return time.monotonic() < self._tail_until
 
+    def _show_mission_progress(self, event):
+        if event.get("stage") == "started":
+            return
+        status = str(event.get("stage", "")).replace("_", " ")
+        detail = str(event.get("detail", ""))[:240]
+        from core.audit import redact
+        self.ui.write_log(f"SYS: Mission {event['mission_id']} · {status} · {redact(detail)}")
+
     def shutdown(self):
         if getattr(self, '_shutdown_requested', False):
             return
         self._shutdown_requested = True
+        unsubscribe = getattr(self, "_unsubscribe_missions", None)
+        if unsubscribe:
+            unsubscribe()
         from core.coding_jobs import close_jobs
         close_jobs()
         from actions.port_tunnel import stop_all_tunnels
@@ -1184,6 +1233,15 @@ class ZayaLive:
 
     def interrupt(self, reason: str = "user_speech") -> None:
         """Stop Zaya mid-speech: drain queued audio and open mic immediately."""
+        loop = getattr(self, "_loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not loop:
+                loop.call_soon_threadsafe(self.interrupt, reason)
+                return
         # Local inbox speech has no matching response in the main connection.
         # Waiting for a server interruption acknowledgement would drop the
         # owner's next response even though the server was never speaking.
@@ -3439,9 +3497,11 @@ class ZayaLive:
     async def _run_local_engine(self):
         from core.ai.pipeline import LocalConversationPipeline, PipelineCallbacks
         from core.ai.runtime import build_local_runtime
-        from core.ai.settings import local_pipeline_settings, write_readiness
+        from core.ai.settings import engine_mode, local_pipeline_settings, write_readiness
 
         while not getattr(self, "_shutdown_requested", False):
+            if engine_mode() != "local_pipeline":
+                return
             pipeline = None
             try:
                 values = local_pipeline_settings()
@@ -3524,12 +3584,15 @@ class ZayaLive:
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
                         tg.create_task(self._relay_phone_video())
+                    tg.create_task(self._watch_reconnect())
                     tg.create_task(pipeline.run())
             except asyncio.CancelledError:
                 raise
             except KeyboardInterrupt:
                 raise
             except Exception as error:
+                if _is_reconnect_signal(error):
+                    continue
                 # TaskGroup wraps the failing service. Report the actual cause
                 # (for example "STT failed (...)" or "LLM failed: provider")
                 # instead of a generic ExceptionGroup.
@@ -3538,7 +3601,7 @@ class ZayaLive:
                     root = root.exceptions[0]
                 self.ui.write_log(f"ERR: Modular engine stopped — {type(root).__name__}: {root}")
                 self.ui.set_state("SLEEPING")
-                await asyncio.sleep(8)
+                await self._wait_for_retry(8)
             finally:
                 self._local_pipeline = None
                 if pipeline is not None:
@@ -3579,6 +3642,16 @@ class ZayaLive:
         audio_devices.prefetch()
 
         asyncio.create_task(self._operator_notifications())
+
+        from core.event_bus import bus
+        self._unsubscribe_missions = bus.subscribe("mission.progress", self._show_mission_progress)
+        try:
+            from core.mission_supervisor import get_supervisor
+            resumed = await asyncio.to_thread(get_supervisor().recover_interrupted)
+            if resumed:
+                self.ui.write_log(f"SYS: Resumed {resumed} interrupted mission(s).")
+        except Exception as exc:
+            self.ui.write_log(f"SYS: Mission recovery unavailable ({type(exc).__name__}).")
 
         try:
             from core.passive_screen_watcher import passive_screen_watcher
@@ -3626,11 +3699,11 @@ class ZayaLive:
         self._calls.set_available_provider(lambda: self.session is not None)
 
         from core.ai.settings import engine_mode
-        if engine_mode() == "local_pipeline":
-            await self._run_local_engine()
-            return
-
-        while True:
+        while not getattr(self, "_shutdown_requested", False):
+            if engine_mode() == "local_pipeline":
+                self._resume_handle = None
+                await self._run_local_engine()
+                continue
             _resumed_with = False
             live_key = None
             try:
@@ -3669,6 +3742,7 @@ class ZayaLive:
                     _connect_live(client, live_model, config) as session,
                     asyncio.TaskGroup() as tg,
                 ):
+                    self._conn_backoff = 3
                     self.session          = session
                     self._active_selective_audio = bool(config.proactivity and config.proactivity.proactive_audio)
                     self.audio_in_queue   = asyncio.Queue()
@@ -3715,7 +3789,6 @@ class ZayaLive:
                     if self._dashboard:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})
 
-                    self._reconnect_event.clear()  # ignore requests from before this session
                     tg.create_task(self._watch_reconnect())
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())
@@ -3756,11 +3829,7 @@ class ZayaLive:
                     self.ui.set_state('SLEEPING')
                     self.ui.write_log(f'SYS: Gemini keys are rate-limited — waiting {int(cooling.retry_after) + 1}s before retrying.')
                     bus.publish('avatar.caption', text='Gemini is rate-limited. Waiting to reconnect…')
-                    try:
-                        await asyncio.wait_for(self._reconnect_event.wait(), timeout=cooling.retry_after)
-                        self._reconnect_event.clear()
-                    except asyncio.TimeoutError:
-                        pass
+                    await self._wait_for_retry(cooling.retry_after)
                     continue
                 if _is_reconnect_signal(e):
                     print("[Zaya] Voluntary reconnect requested.")
@@ -3881,7 +3950,7 @@ class ZayaLive:
                     self.ui.write_log("ERR: API key invalid — please re-enter your key.")
                     self.ui.set_state("SLEEPING")
                     self.ui.prompt_reconfig()
-                    while not self.ui.is_ready():
+                    while not self.ui.is_ready() and engine_mode() != "local_pipeline":
                         await asyncio.sleep(1)
                     print("[Zaya] New API key saved — reconnecting...")
                     _conn_backoff = 3
@@ -3893,7 +3962,7 @@ class ZayaLive:
                     "ConnectionRefusedError", "OSError", "Cannot connect",
                 ))
                 if is_net_err:
-                    _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
+                    _conn_backoff = min(max(3, getattr(self, "_conn_backoff", 3) * 2), 60)
                     self._conn_backoff = _conn_backoff
                     self.ui.write_log(
                         f"NET: Connection failed — retrying in {_conn_backoff}s. "
@@ -3904,6 +3973,14 @@ class ZayaLive:
                     self._conn_backoff = 3
             finally:
                 self.session = None
+                self._explicit_text_turn = False
+                self._explicit_tool_scope = None
+                self._owner_turn_pending = False
+                self._owner_request_pending = False
+                if self._vision_cam_active or self._vision_close_pending:
+                    self._vision_cam_active = False
+                    self._vision_close_pending = False
+                    self.ui.stop_camera_stream()
                 # Turns are already archived locally. Do not send the whole
                 # session for an automatic summary on every reconnect/exit.
 
@@ -3915,7 +3992,19 @@ class ZayaLive:
 
             delay = getattr(self, "_conn_backoff", 3)
             print(f"[Zaya] Reconnecting in {delay}s...")
-            await asyncio.sleep(delay)
+            await self._wait_for_retry(delay)
+
+    async def _wait_for_retry(self, delay):
+        """Apply new engine settings immediately while the provider is offline."""
+        try:
+            await asyncio.wait_for(self._reconnect_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            return
+        self._reconnect_event.clear()
+        if not self._reconnect_keep:
+            self._resume_handle = None
+            await self._conversation_write("clear_handle")
+
 
 def _run_desktop_agent(ui, stopping):
     agent = None

@@ -154,6 +154,8 @@ class TaskRuntime:
                     or not isinstance(payload.get('data', {}), dict)
                     or not isinstance(payload.get('evidence', []), list)):
                 raise ValueError('Invalid cached result')
+            # The wire format includes this derived label alongside status.
+            payload.pop("semantic_status", None)
             return ToolResult(**payload)
         except (ValueError, TypeError):
             # A recorded request must not execute again just because its stored

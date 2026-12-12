@@ -266,3 +266,23 @@ def test_unknown_microphone_is_rejected_before_llm_or_history():
         assert not pipeline._history
 
     asyncio.run(scenario())
+
+def test_pretranscribed_microphone_packet_does_not_read_uninitialized_stt_result():
+    async def scenario():
+        router = FakeRouter([[StreamChunk("Acknowledged.")]])
+        pipeline, events = _pipeline(router)
+        confidences = []
+        def authorize(text, *, asr_confidence):
+            confidences.append(asr_confidence)
+            return SimpleNamespace(should_respond=True, action_authorized=True)
+        pipeline.callbacks.authorize_speech = authorize
+        await pipeline.speech.start()
+        try:
+            await pipeline._handle_utterance(
+                Utterance(text="Zaya, hello", pcm=b"\x00\x00", source="microphone"))
+            assert confidences == [0.0]
+            assert pipeline.stt.calls == 0
+            assert events["display"] == ["Acknowledged."]
+        finally:
+            await pipeline.speech.stop()
+    asyncio.run(scenario())

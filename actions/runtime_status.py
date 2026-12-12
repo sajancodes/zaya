@@ -15,7 +15,10 @@ def runtime_status(parameters: dict, **_kwargs) -> ToolResult:
         tasks = [t for t in tasks if t.state == 'failed']
     elif operation == 'waiting':
         tasks = [t for t in tasks if t.state.startswith('waiting') or t.state == 'paused']
-    return ToolResult('success', f'{len(tasks)} recorded tasks.', {'tasks': [asdict(t) for t in tasks]},
+    summary = f'{len(tasks)} recorded tasks.'
+    if operation == 'failures':
+        summary = f'{len(tasks)} failed tasks among the last 30 records.'
+    return ToolResult('success', summary, {'tasks': [asdict(t) for t in tasks]},
                       [{'source': 'runtime_tasks'}])
 
 

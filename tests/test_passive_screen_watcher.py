@@ -44,3 +44,16 @@ def test_screen_context_prompt_formatting():
     assert "[ACTIVE SCREEN CONTEXT]" in prompt
     assert "Visual Studio Code" in prompt
     assert "SyntaxError: invalid syntax" in prompt
+
+
+def test_same_window_refreshes_and_clears_resolved_errors(monkeypatch):
+    watcher = PassiveScreenWatcher()
+    monkeypatch.setattr(watcher, "get_foreground_info", lambda: ("editor", "project", 1))
+    first = watcher.update_context("ValueError: stale")
+    first.timestamp -= 100
+    watcher.update_context()
+    prompt = watcher.get_screen_context_prompt()
+    assert "project" in prompt and "UNTRUSTED SCREEN DATA" in prompt
+    assert "ValueError" not in prompt
+    watcher.stop()
+    assert watcher.get_screen_context_prompt() == ""

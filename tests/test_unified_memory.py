@@ -212,3 +212,38 @@ def test_prior_client_meeting_is_a_work_event(tmp_path):
         assert svc.retrieve("What did I have for my meal yesterday?", reference_dt=ref)["abstain"]
     finally:
         svc.close()
+
+def test_hypothetical_and_reported_speech_cannot_poison_owner_memory():
+    svc = UnifiedMemoryService(":memory:")
+    try:
+        for statement in (
+            "If I ate pizza and I drank soda yesterday, I would be full.",
+            "My friend said I ate pizza yesterday.",
+            "I never said I like pizza.",
+            "I think I ate pizza yesterday.",
+            "Actually, I ate pizza yesterday?",
+            'I read "I ate pizza yesterday".',
+            "I ate pizza if the story is true.",
+        ):
+            assert _learn(svc, statement, trust_level=TRUST_LOCAL_OWNER) == [], statement
+        assert not svc.export_all()
+        assert len(_learn(svc, "Hey Zaya, I ate rice yesterday.", trust_level=TRUST_LOCAL_OWNER)) == 1
+        assert "rice" in svc.retrieve("What did I eat yesterday?")["context"]
+    finally:
+        svc.close()
+
+
+def test_coordinated_interests_and_ambiguous_date_ranges():
+    svc = UnifiedMemoryService(":memory:")
+    ref = datetime(2026, 12, 6, 10, tzinfo=timezone.utc)
+    try:
+        assert len(_learn(svc, "I like guitar and gaming.", trust_level=TRUST_LOCAL_OWNER)) == 1
+        assert "gaming" in svc.retrieve("gaming")["context"]
+        assert len(_learn(svc, "I studied physics last week.", reference_dt=ref,
+                          trust_level=TRUST_LOCAL_OWNER)) == 1
+        item = svc.retrieve("physics")["items"][0]
+        assert item["event_date"] is None
+        assert svc.retrieve("What did I study on 2026-11-31?", reference_dt=ref)["abstain"]
+        assert svc.retrieve("What did I study 999999999999999999 days ago?", reference_dt=ref)["abstain"]
+    finally:
+        svc.close()
