@@ -67,6 +67,7 @@ class LocalPipelineSettings:
     max_tools: int = 0
     max_tool_schema_chars: int = 0
     timings: bool = True
+    live_local_fallback: bool = False
 
 
 def _as_int(value: Any, default: int, low: int, high: int) -> int:
@@ -124,6 +125,7 @@ def local_pipeline_settings() -> LocalPipelineSettings:
         max_tools=_as_int(data.get("local_max_tools"), 0, 0, 64),
         max_tool_schema_chars=_as_int(data.get("local_max_tool_schema_chars"), 0, 0, 64000),
         timings=data.get("local_timings", True) is not False,
+        live_local_fallback=data.get("live_local_fallback") is True,
     )
 
 
@@ -146,7 +148,7 @@ def save_local_pipeline_settings(values: dict[str, Any]) -> LocalPipelineSetting
         "local_stt_language", "local_tts_provider", "local_tts_model", "local_tts_voice_map",
         "local_tts_fallback_voice", "allow_cloud_fallback", "local_history_messages",
         "local_vad_silence_ms", "local_vad_min_speech_ms", "local_max_tools",
-        "local_max_tool_schema_chars", "local_timings",
+        "local_max_tool_schema_chars", "local_timings", "live_local_fallback",
     }
     update = {key: value for key, value in values.items() if key in allowed}
     if update:

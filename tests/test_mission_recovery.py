@@ -88,3 +88,29 @@ def test_recovered_read_cannot_plan_new_actions(tmp_path, runtime, monkeypatch):
     monkeypatch.setattr(restarted, "_review_followup", lambda *args: pytest.fail("replanned"))
     assert restarted.recover_interrupted() == 1
     assert restarted.get_mission("job").status == "completed_unverified", restarted.get_mission("job").error
+
+
+def test_pause_during_action_preserves_completion_across_restart(tmp_path, monkeypatch):
+    path = tmp_path / "missions.json"
+    supervisor = MissionSupervisor(path)
+    mission = Mission("job", "inspect runtime", status="running", steps=[
+        dict(id=1, tool="runtime_status", status="pending", parameters={}),
+        dict(id=2, tool="runtime_status", status="pending", parameters={}),
+    ])
+    supervisor._missions["job"] = mission
+
+    def run(*args):
+        assert supervisor.pause_mission("job").status == "success"
+        return ToolResult("success", "Recorded"), False
+
+    monkeypatch.setattr(supervisor, "_execute_step_via_operator", run)
+    supervisor.execute_step_sync("job")
+    restarted = MissionSupervisor(path)
+    assert restarted.recover_interrupted() == 0
+    saved = restarted.get_mission("job")
+    assert saved.status == "paused"
+    assert [step["status"] for step in saved.steps] == ["completed", "pending"]
+    monkeypatch.setattr(restarted, "_spawn_worker", lambda *args: None)
+    assert restarted.continue_mission("job").status == "success"
+    assert saved.status == "running"
+    assert saved.steps[0]["status"] == "completed"

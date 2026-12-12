@@ -120,10 +120,20 @@ class PassiveScreenWatcher:
         self._current_context = ctx
         return ctx
 
-    def get_screen_context_prompt(self) -> str:
+    def for_owner_query(self, text: str) -> str:
+        """Only supply recent foreground observations for screen-related questions."""
+        if not re.search(
+            r"\b(?:on (?:my |the )?screen|current window|active window|foreground app|"
+            r"this (?:error|exception|traceback|window)|what (?:went wrong|just failed)|"
+            r"what am i (?:looking at|working on))\b", text, re.I,
+        ):
+            return ""
+        return self.get_screen_context_prompt(max_age_seconds=max(5.0, self.check_interval * 2))
+
+    def get_screen_context_prompt(self, max_age_seconds: float = 90.0) -> str:
         """Generates dynamic prompt injection if there is recent active context or detected errors."""
         ctx = self._current_context
-        if not ctx or not ctx.is_recent(90.0) or not (ctx.window_title or ctx.has_error):
+        if not ctx or not ctx.is_recent(max_age_seconds) or not (ctx.window_title or ctx.has_error):
             return ""
 
         parts = ["[ACTIVE SCREEN CONTEXT]"]

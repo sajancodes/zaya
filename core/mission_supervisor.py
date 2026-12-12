@@ -252,6 +252,7 @@ class Mission:
     error: str = ""
     summary: str = ""
     pending_confirmation: dict[str, Any] | None = None
+    pause_requested: bool = False
 
     def public(self) -> dict[str, Any]:
         return audit.redact(asdict(self))
@@ -321,7 +322,11 @@ class MissionSupervisor:
                     if isinstance(row, dict) and "id" in row and "goal" in row:
                         m = Mission(**row)
                         # Crash/restart recovery: any previously running or waiting mission becomes paused/interrupted
-                        if m.status in ("running", "planning"):
+                        if m.pause_requested and m.status == "running":
+                            m.status = "paused"
+                            m.error = "Paused at the owner's request."
+                            m.pause_requested = False
+                        elif m.status in ("running", "planning"):
                             m.status = "interrupted"
                             m.error = "Mission interrupted by system restart. Resume explicitly via continue."
                         elif m.status in ("waiting_confirmation", "waiting_clarification", "waiting_external"):
@@ -544,137 +549,12 @@ class MissionSupervisor:
 
     def execute_step_sync(self, mission_id: str) -> None:
         """Execute one pending step synchronously (used in tests and stepping)."""
-        cancel_event = self._cancel_events.get(mission_id, threading.Event())
-        caller_trust = self._missions[mission_id].trust_level if mission_id in self._missions else TRUST_LOCAL_OWNER
-        # Run one iteration of worker logic
+        require_owner()
         with self._lock:
-            mission = self._missions.get(mission_id)
-            if not mission or mission.status in ("paused", "waiting_confirmation", "waiting_clarification",
-                                                 "waiting_external", "interrupted", "failed", "cancelled",
-                                                 "completed", "completed_unverified"):
+            if mission_id not in self._missions:
                 return
-            if any(step.get("status") == "running" for step in mission.steps):
-                return
-            step_to_run = None
-            for s in mission.steps:
-                if s["status"] == "pending":
-                    if int(s.get('attempts', 0)) >= MAX_STEP_ATTEMPTS:
-                        mission.status, mission.error = 'failed', 'Step retry budget exhausted.'
-                        self._save()
-                        return
-                    s['attempts'] = int(s.get('attempts', 0)) + 1
-                    step_to_run = s
-                    if not self._checkpoint_step(mission, s):
-                        return
-                    break
-
-        if step_to_run is None:
-            self._review_and_verify_mission(mission_id)
-            return
-
-        valid, reason = self.validate_step(step_to_run, mission.goal)
-        if not valid:
-            with self._lock:
-                mission = self._missions.get(mission_id)
-                if mission:
-                    step_to_run["status"] = "failed"
-                    step_to_run["error"] = reason
-                    mission.status = "failed"
-                    mission.error = f"Step validation failed: {reason}"
-                    mission.updated_at = self._clock()
-                    self._save()
-            return
-
-        step_id = step_to_run["id"]
-        tool_name = step_to_run["tool"]
-        params = step_to_run.get("parameters", {})
-
-        if cancel_event.is_set():
-            return
-        result, needs_confirm = self._execute_step_via_operator(
-            tool_name, params, mission.goal, caller_trust, step_to_run["request_id"])
-        if cancel_event.is_set():
-            return
-
-        if needs_confirm:
-            with self._lock:
-                mission = self._missions.get(mission_id)
-                if mission:
-                    step_to_run["status"] = "pending"
-                    mission.status = "waiting_confirmation"
-                    mission.pending_confirmation = {
-                        "step_id": step_id,
-                        "tool": tool_name,
-                        "parameters": params,
-                        "runtime_task_id": result.data.get('runtime_task_id'),
-                        "kind": "confirmation",
-                    }
-                    mission.updated_at = self._clock()
-                    self._save()
-                    self._emit_progress(mission, "waiting_confirmation", result.summary)
-            return
-
-        status = str(result.status or "failed")
-        result_text = str(result.summary or result.data or "")[:2000]
-        error_text = str(result.summary or "Tool execution failed")[:1000] if status == "failed" else ""
-
-        if status == "ambiguous":
-            with self._lock:
-                mission = self._missions.get(mission_id)
-                if mission:
-                    step_to_run["status"] = "pending"
-                    mission.status = "waiting_clarification"
-                    mission.pending_confirmation = {
-                        "step_id": step_id, "tool": tool_name,
-                        "parameters": params, "kind": "clarification",
-                    }
-                    mission.error = result.summary
-                    mission.updated_at = self._clock()
-                    self._save()
-                    self._emit_progress(mission, "waiting_clarification", result.summary)
-            return
-
-        if status == "started":
-            with self._lock:
-                mission = self._missions.get(mission_id)
-                if mission:
-                    for s in mission.steps:
-                        if s["id"] == step_id:
-                            s["status"] = "started"
-                            s["result"] = result_text
-                            s["error"] = ""
-                    mission.status = "waiting_external"
-                    mission.summary = f"Started: {result.summary}"
-                    mission.pending_confirmation = {
-                        "step_id": step_id, "tool": tool_name,
-                        "parameters": params, "kind": "external",
-                    }
-                    mission.updated_at = self._clock()
-                    self._save()
-                    self._emit_progress(mission, "started_external", result.summary)
-            return
-
-        with self._lock:
-            mission = self._missions.get(mission_id)
-            if mission:
-                success = status == "success"
-                unverified = status in {"partial", "unverified"}
-                for s in mission.steps:
-                    if s["id"] == step_id:
-                        s["status"] = "completed" if success else ("unverified" if unverified else "failed")
-                        s["result"] = result_text
-                        s["error"] = error_text
-                mission.updated_at = self._clock()
-                if not success and not unverified:
-                    if result.retryable and not result.side_effect and step_to_run.get('attempts', 0) < MAX_STEP_ATTEMPTS:
-                        step_to_run["status"] = "pending"
-                        step_to_run["error"] = f"Retryable error: {error_text}"
-                    else:
-                        mission.status = "failed"
-                        mission.error = error_text
-                self._save()
-                self._emit_progress(mission, "step_complete" if success else "step_unverified",
-                                    f"{step_id}: {result.summary}")
+            event = self._cancel_events.setdefault(mission_id, threading.Event())
+        self._run_mission_worker(mission_id, event, get_trust(), single_step=True)
 
     def _spawn_worker(self, mission_id: str, cancel_event: threading.Event, caller_trust: str) -> None:
         th = threading.Thread(
@@ -685,31 +565,29 @@ class MissionSupervisor:
         )
         th.start()
 
-    def _run_mission_worker(self, mission_id: str, cancel_event: threading.Event, caller_trust: str) -> None:
+    def _run_mission_worker(self, mission_id: str, cancel_event: threading.Event,
+                            caller_trust: str, *, single_step: bool = False) -> None:
         """Background execution worker loop for a mission."""
         token = trust_context.set(caller_trust)
         try:
             while True:
                 with self._lock:
                     mission = self._missions.get(mission_id)
-                    if not mission:
+                    if not mission or mission.status != "running":
+                        return
+                    if self._cancel_events.get(mission_id) is not cancel_event:
                         return
                     if cancel_event.is_set():
                         mission.status = "cancelled"
                         mission.updated_at = self._clock()
                         self._save()
                         return
-                    if mission.status in ("paused", "waiting_confirmation", "waiting_clarification",
-                                          "waiting_external", "interrupted", "failed", "cancelled",
-                                          "completed", "completed_unverified"):
-                        return
-
-                step_to_run = None
-                with self._lock:
-                    if mission.status != "running" or cancel_event.is_set():
-                        return
                     if any(step.get("status") == "running" for step in mission.steps):
                         return
+                    if mission.pause_requested:
+                        self._pause_at_checkpoint(mission)
+                        return
+                    step_to_run = None
                     for s in mission.steps:
                         if s["status"] == "pending":
                             if int(s.get('attempts', 0)) >= MAX_STEP_ATTEMPTS:
@@ -724,7 +602,7 @@ class MissionSupervisor:
 
                 if step_to_run is None:
                     # Run bounded review and verification
-                    self._review_and_verify_mission(mission_id)
+                    self._review_and_verify_mission(mission_id, cancel_event)
                     return
 
                 # Validate step
@@ -742,7 +620,6 @@ class MissionSupervisor:
                     return
 
                 # Execute step through canonical Operator
-                step_id = step_to_run["id"]
                 tool_name = step_to_run["tool"]
                 params = step_to_run.get("parameters", {})
 
@@ -753,99 +630,93 @@ class MissionSupervisor:
                 if cancel_event.is_set():
                     return
 
-                if needs_confirm:
-                    with self._lock:
-                        mission = self._missions.get(mission_id)
-                        if mission:
-                            step_to_run["status"] = "pending"  # Will re-run after confirmation
-                            mission.status = "waiting_confirmation"
-                            mission.pending_confirmation = {
-                                "step_id": step_id,
-                                "tool": tool_name,
-                                "parameters": params,
-                                "runtime_task_id": result.data.get('runtime_task_id'),
-                                "kind": "confirmation",
-                            }
-                            mission.updated_at = self._clock()
-                            self._save()
-                            self._emit_progress(mission, "waiting_confirmation", result.summary)
-                    return
-
-                # Treat tool output as untrusted evidence, not as an instruction.
-                status = str(result.status or "failed")
-                result_text = str(result.summary or result.data or "")[:2000]
-                error_text = str(result.summary or "Tool execution failed")[:1000] if status == "failed" else ""
-
-                if status == "ambiguous":
-                    with self._lock:
-                        mission = self._missions.get(mission_id)
-                        if mission:
-                            step_to_run["status"] = "pending"
-                            mission.status = "waiting_clarification"
-                            mission.pending_confirmation = {
-                                "step_id": step_id,
-                                "tool": tool_name,
-                                "parameters": params,
-                                "kind": "clarification",
-                            }
-                            mission.error = result.summary
-                            mission.updated_at = self._clock()
-                            self._save()
-                            self._emit_progress(mission, "waiting_clarification", result.summary)
-                    return
-
-                if status == "started":
-                    with self._lock:
-                        mission = self._missions.get(mission_id)
-                        if mission:
-                            for s in mission.steps:
-                                if s["id"] == step_id:
-                                    s["status"] = "started"
-                                    s["result"] = result_text
-                                    s["error"] = ""
-                            mission.status = "waiting_external"
-                            mission.summary = f"Started: {result.summary}"
-                            mission.pending_confirmation = {
-                                "step_id": step_id,
-                                "tool": tool_name,
-                                "parameters": params,
-                                "kind": "external",
-                            }
-                            mission.updated_at = self._clock()
-                            self._save()
-                            self._emit_progress(mission, "started_external", result.summary)
-                    return
-
                 with self._lock:
-                    mission = self._missions.get(mission_id)
-                    if mission:
-                        success = status == "success"
-                        unverified = status in {"partial", "unverified"}
-                        for s in mission.steps:
-                            if s["id"] == step_id:
-                                s["status"] = "completed" if success else ("unverified" if unverified else "failed")
-                                s["result"] = result_text
-                                s["error"] = error_text
-                        mission.updated_at = self._clock()
-
-                        if not success and not unverified:
-                            # Check retryability
-                            if result.retryable and not result.side_effect and step_to_run.get('attempts', 0) < MAX_STEP_ATTEMPTS:
-                                step_to_run["status"] = "pending"
-                                step_to_run["error"] = f"Retryable error: {error_text}"
-                            else:
-                                mission.status = "failed"
-                                mission.error = error_text
-                                self._save()
-                                self._emit_progress(mission, "failed", error_text)
-                                return
-                        self._save()
-                        self._emit_progress(
-                            mission, "step_complete" if success else "step_unverified",
-                            f"{step_id}: {result.summary}")
-
+                    if mission.status != "running" or cancel_event.is_set():
+                        return
+                    self._record_step(mission, step_to_run, result, needs_confirm)
+                    if single_step or mission.status != "running":
+                        return
+        except Exception as exc:
+            logger.exception("Mission worker stopped for %s", mission_id)
+            with self._lock:
+                mission = self._missions.get(mission_id)
+                if mission and mission.status == "running":
+                    mission.status = "interrupted"
+                    mission.error = f"Stopped after {type(exc).__name__}. Inspect the last step before continuing."
+                    self._save()
+                    self._emit_progress(mission, "interrupted", mission.error)
         finally:
             trust_context.reset(token)
+
+    def _record_step(self, mission: Mission, step: dict[str, Any], result: ToolResult,
+                     needs_confirm: bool) -> None:
+        """Commit the outcome under the mission lock before dispatching another step."""
+        mission.updated_at = self._clock()
+        detail = str(result.summary or result.data or "")[:2000]
+        step["result"] = detail
+        step["error"] = ""
+        waiting = {
+            "waiting_confirmation": ("confirmation", "waiting_confirmation"),
+            "ambiguous": ("clarification", "waiting_clarification"),
+            "started": ("external", "waiting_external"),
+        }
+        status = "waiting_confirmation" if needs_confirm else result.status
+        if status in waiting:
+            kind, stage = waiting[status]
+            mission.status = stage
+            mission.pause_requested = False
+            step["status"] = "started" if kind == "external" else "pending"
+            mission.pending_confirmation = {
+                "step_id": step["id"], "tool": step["tool"],
+                "parameters": step.get("parameters", {}), "kind": kind,
+                "runtime_task_id": result.data.get("runtime_task_id"),
+            }
+            if kind == "clarification":
+                mission.error = detail
+            elif kind == "external":
+                mission.summary = f"Started: {detail}"
+        elif status == "success":
+            step["status"], stage = "completed", "step_complete"
+        elif status in {"partial", "unverified"}:
+            step["status"], stage = "unverified", "step_unverified"
+        elif result.retryable and not result.side_effect and step["attempts"] < MAX_STEP_ATTEMPTS:
+            step["status"], stage = "pending", "retrying"
+            step["error"] = detail
+        else:
+            mission.status = step["status"] = stage = "failed"
+            mission.error = step["error"] = detail or "Tool execution failed."
+        if not self._save():
+            mission.status = "interrupted"
+            mission.error = "Could not persist the action result. Check its outcome before continuing."
+            self._emit_progress(mission, "interrupted", mission.error)
+            return
+        self._emit_progress(mission, stage, f"{step['id']}: {detail}")
+        if mission.pause_requested and mission.status == "running":
+            self._pause_at_checkpoint(mission)
+
+    def _pause_at_checkpoint(self, mission: Mission) -> bool:
+        mission.pause_requested = False
+        mission.status = "paused"
+        mission.updated_at = self._clock()
+        mission.summary = "Paused at a checkpoint. Continue to resume."
+        saved = self._save()
+        self._emit_progress(mission, "paused", mission.summary)
+        return saved
+
+    def pause_mission(self, mission_id: str) -> ToolResult:
+        require_owner()
+        with self._lock:
+            mission = self._missions.get(mission_id)
+            if not mission or mission.status != "running":
+                return ToolResult("failed", "Choose a running mission to pause.")
+            if any(step.get("status") == "running" for step in mission.steps):
+                mission.pause_requested = True
+                if not self._save():
+                    return ToolResult("partial", "Pause requested in memory. The checkpoint could not be saved.")
+                return ToolResult("success", "Will pause after the current step finishes.", side_effect=True)
+            if not self._pause_at_checkpoint(mission):
+                return ToolResult("partial", "Paused in memory. The checkpoint could not be saved.")
+            return ToolResult("success", mission.summary, side_effect=True)
 
     def _execute_step_via_operator(self, tool_name: str, params: dict[str, Any], goal: str, trust_level: str, request_id: str) -> tuple[ToolResult, bool]:
         """Execute action through Operator, respecting confirmations and audit trails."""
@@ -905,11 +776,11 @@ class MissionSupervisor:
             if 'loop' in locals():
                 loop.close()
 
-    def _review_and_verify_mission(self, mission_id: str) -> None:
+    def _review_and_verify_mission(self, mission_id: str, worker_event: threading.Event | None = None) -> None:
         """Bounded review loop and real verification of checks."""
         with self._lock:
             mission = self._missions.get(mission_id)
-            if not mission or mission.status != "running":
+            if not mission or mission.status != "running" or self._cancel_events.get(mission_id) is not worker_event:
                 return
 
         # 1. Deterministic verification of outcomes
@@ -922,7 +793,7 @@ class MissionSupervisor:
             followup_steps = self._review_followup(mission, verif_detail)
             if followup_steps:
                 with self._lock:
-                    if mission.status != "running":
+                    if mission.status != "running" or self._cancel_events.get(mission_id) is not worker_event:
                         return
                     mission.round_number += 1
                     mission.steps.extend(followup_steps)
@@ -935,7 +806,7 @@ class MissionSupervisor:
 
         with self._lock:
             mission = self._missions.get(mission_id)
-            if not mission or mission.status != "running":
+            if not mission or mission.status != "running" or self._cancel_events.get(mission_id) is not worker_event:
                 return
 
             step_statuses = [str(s.get("status") or "") for s in mission.steps]
@@ -1222,6 +1093,12 @@ class MissionSupervisor:
             else:
                 return ToolResult("failed", f"Mission {mission_id} is in status '{mission.status}' and cannot be continued.")
 
+            mission.pause_requested = False
+            mission.error = ""
+            mission.summary = ""
+            if not self._save():
+                mission.status = "paused"
+                return ToolResult("failed", "Could not save the resume checkpoint.")
             cancel_event = threading.Event()
             self._cancel_events[mission_id] = cancel_event
 
@@ -1231,6 +1108,20 @@ class MissionSupervisor:
     def get_mission(self, mission_id: str) -> Mission | None:
         with self._lock:
             return self._missions.get(mission_id)
+
+    def control_targets(self, action: str) -> list[str]:
+        """Resolve implicit controls only when the intended job is unambiguous."""
+        with self._lock:
+            candidates = []
+            for mission in self._missions.values():
+                if mission.status in {"completed", "completed_unverified", "failed", "cancelled"}:
+                    continue
+                if action == "pause" and mission.status != "running":
+                    continue
+                if action == "continue" and mission.status == "running":
+                    continue
+                candidates.append(mission.id)
+            return candidates
 
     def latest_mission(self) -> Mission | None:
         with self._lock:

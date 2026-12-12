@@ -247,3 +247,15 @@ def test_coordinated_interests_and_ambiguous_date_ranges():
         assert svc.retrieve("What did I study 999999999999999999 days ago?", reference_dt=ref)["abstain"]
     finally:
         svc.close()
+
+
+def test_nepali_event_recall_respects_date_and_language():
+    service = UnifiedMemoryService(":memory:")
+    ref = datetime(2026, 12, 6, 10, tzinfo=timezone.utc)
+    try:
+        assert _learn(service, "मैले हिजो मोमो खाएँ।", reference_dt=ref, trust_level=TRUST_LOCAL_OWNER)
+        assert "मोमो" in service.retrieve("मैले हिजो के खाएँ?", reference_dt=ref)["context"]
+        assert "मोमो" in service.retrieve("What did I eat yesterday?", reference_dt=ref)["context"]
+        assert service.retrieve("मैले आज के खाएँ?", reference_dt=ref)["abstain"]
+    finally:
+        service.close()
