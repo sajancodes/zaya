@@ -3414,6 +3414,11 @@ class ZayaLive:
                 # Delivery to the live session is an acknowledgement, not proof
                 # that the requested action has executed or completed.
                 get_gate().acknowledge(request_id)
+            except asyncio.CancelledError:
+                # Shutdown mid-command: fail this envelope too, then propagate
+                # so the outer finally drains whatever is still queued.
+                get_gate().complete(request_id, ok=False, error="Zaya is shutting down.")
+                raise
             except Exception as e:
                 print(f"[Dashboard] Command error: {e}")
                 get_gate().complete(request_id, ok=False, error=str(e))

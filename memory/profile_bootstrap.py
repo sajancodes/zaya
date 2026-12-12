@@ -33,5 +33,7 @@ def bootstrap(source: Path, destination: Path = PROFILE_PATH) -> dict:
     # the implementation plan or previous unrelated conversations.
     update_memory(records)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps({'imported_at': datetime.now(timezone.utc).isoformat(), 'facts': records}, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp = destination.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'imported_at': datetime.now(timezone.utc).isoformat(), 'facts': records}, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(destination)
     return {'categories': list(records), 'fact_count': sum(len(v) for v in records.values())}
