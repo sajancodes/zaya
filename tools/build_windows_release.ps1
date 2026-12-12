@@ -80,6 +80,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "ZayaHandWorker.exe build failed." }
     } else {
         Write-Host "`n[2/5] Skipping hand worker build (-SkipWorkerBuild)" -ForegroundColor DarkGray
+        if (Test-Path $workerExe) {
+            Write-Warning "Reusing prebuilt hand worker at $workerExe; verify it is current before shipping."
+        } else {
+            throw "-SkipWorkerBuild requires a prebuilt ZayaHandWorker.exe at $workerExe. Build without -SkipWorkerBuild or place a current one there."
+        }
     }
 
     # 3. Build main application onedir with PyInstaller

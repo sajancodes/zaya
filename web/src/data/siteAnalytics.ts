@@ -1,3 +1,5 @@
+import { canonicalPath } from './seo';
+
 const consentKey = 'zaya-site-analytics';
 const visitorKey = 'zaya-site-visitor';
 const sessionKey = 'zaya-site-session';
@@ -45,8 +47,9 @@ function send(path: string, kind: 'view' | 'download', platform = 'none') {
   } catch { /* Tracking must never break navigation or downloads. */ }
 }
 
-export function trackPage(path: string) {
-  if (path.startsWith('/admin')) { lastPage = ''; return; }
+export function trackPage(rawPath: string) {
+  if (rawPath.startsWith('/admin')) { lastPage = ''; return; }
+  const path = canonicalPath(rawPath);
   if (preference() !== 'yes' || privacySignal() || lastPage === path) return;
   lastPage = path;
   send(path, 'view');

@@ -89,6 +89,7 @@ object Protocol {
         const val WHATSAPP_MODE = "whatsapp.mode"
 
         const val WARNING = "system.warning"
+        const val SYSTEM_OUTPUT = "system.output"
         const val NOTIFY = "system.notify"
         const val NOTIFICATION = "notification"
 
@@ -214,7 +215,8 @@ data class Envelope(
                     type = type,
                     payload = payload,
                     timestamp = raw.optDouble("timestamp", 0.0),
-                    version = raw.optInt("protocol_version", Protocol.VERSION),
+                    // Missing version is NOT compatible: -1 never equals VERSION.
+                    version = raw.optInt("protocol_version", -1),
                 )
             } catch (_: Exception) {
                 null

@@ -15,11 +15,10 @@ export class Connection {
    if(event.code===1008){
     this.stopped=true;
     sessionStorage.removeItem(Connection.TOKEN_KEY);
-    if(!sessionStorage.getItem(Connection.REFRESH_KEY)){
-     sessionStorage.setItem(Connection.REFRESH_KEY,'1');
-     this.status('Session expired · refreshing token');
-     location.reload();
-    }else this.status('Session expired · reopen the spatial workspace to reconnect');
+    // No reload: the hash token was stripped at construction and the stored
+    // token is the very one just rejected, so a reload could only fail
+    // again with ''. Tell the owner to reopen the workspace for a fresh one.
+    this.status('Session expired · reopen the spatial workspace to reconnect');
     return;
    }
    this.status('Disconnected · scene preserved · retrying');

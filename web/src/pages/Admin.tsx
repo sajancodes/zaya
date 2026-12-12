@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnalyticsMetrics } from '../types';
 import { SiteTraffic } from '../components/SiteTraffic';
 
@@ -12,28 +12,43 @@ export const Admin: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [releases, setReleases] = useState<any[]>([]);
+  const [togglingKey, setTogglingKey] = useState<string>('');
+  const metricsSeq = useRef(0);
   useEffect(() => {
-    if (isAuthenticated) fetch('/api/admin/releases').then(r => r.ok ? r.json() : []).then(setReleases).catch(() => setReleases([]));
+    if (!isAuthenticated) return;
+    fetch('/api/admin/releases')
+      .then((r) => {
+        if (r.status === 401) { setIsAuthenticated(false); throw new Error('Unauthorized'); }
+        if (!r.ok) throw new Error('releases unavailable');
+        return r.json();
+      })
+      .then(setReleases)
+      .catch((err) => {
+        if (err.message !== 'Unauthorized') setServiceError('Could not load the release list. Refresh to retry.');
+      });
   }, [isAuthenticated]);
 
   const fetchMetrics = () => {
+    const seq = ++metricsSeq.current;
     setIsLoading(true);
     setServiceError('');
     fetch('/api/admin/metrics')
       .then((res) => {
         if (res.status === 401) {
-          setIsAuthenticated(false);
+          if (seq === metricsSeq.current) setIsAuthenticated(false);
           throw new Error('Unauthorized');
         }
         if (!res.ok) throw new Error('Admin service unavailable');
         return res.json();
       })
       .then((data) => {
+        if (seq !== metricsSeq.current) return; // superseded by logout/newer request
         setMetrics(data);
         setIsAuthenticated(true);
         setIsLoading(false);
       })
       .catch((err) => {
+        if (seq !== metricsSeq.current) return;
         if (err.message !== 'Unauthorized') setServiceError('Unable to refresh dashboard. Check the connection and try again.');
         setIsLoading(false);
       });
@@ -54,10 +69,11 @@ export const Admin: React.FC = () => {
         body: JSON.stringify({ username, password }),
       });
       if (res.ok) {
+        setPassword('');
         setIsAuthenticated(true);
         fetchMetrics();
       } else {
-        setLoginError(res.status === 429 ? 'Too many attempts. Wait 5 minutes before trying again.' : res.status === 503 ? 'Admin access is not configured. Set a Production ADMIN_PASSWORD of at least 12 characters and redeploy.' : 'Username or password is incorrect.');
+        setLoginError(res.status === 429 ? 'Too many attempts. Wait 5 minutes before trying again.' : res.status === 503 ? 'Admin access is not configured. Set a Production ADMIN_PASSWORD of at least 12 characters and redeploy.' : res.status === 403 ? 'Sign-in was blocked by the server origin check. Open the deployed site, or (local dev) make sure the page origin is allowlisted by the backend.' : 'Username or password is incorrect.');
       }
     } catch {
       setLoginError('Could not reach backend.');
@@ -65,11 +81,19 @@ export const Admin: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    metricsSeq.current++; // invalidate any in-flight metrics fetch
+    let reached = false;
     try {
-      await fetch('/api/admin/logout', { method: 'POST' });
+      const res = await fetch('/api/admin/logout', { method: 'POST' });
+      reached = res.ok;
+    } catch {
+      reached = false;
     } finally {
       setIsAuthenticated(false);
       setMetrics(null);
+      setReleases([]);
+      setPassword('');
+      setServiceError(reached ? '' : 'Logout may not have reached the server; the session could still be valid on this browser.');
     }
   };
 
@@ -134,6 +158,12 @@ export const Admin: React.FC = () => {
                 </div>
               )}
 
+              {serviceError && (
+                <div role="alert" style={{ color: 'var(--accent-red)', fontSize: '13px' }}>
+                  {serviceError}
+                </div>
+              )}
+
               <button disabled={isSubmitting} type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: '8px' }}>
                 {isSubmitting ? 'Signing in…' : 'Sign in'}
               </button>
@@ -168,7 +198,7 @@ export const Admin: React.FC = () => {
           </div>
         </div>
 
-        <SiteTraffic />
+        <SiteTraffic onUnauthorized={() => setIsAuthenticated(false)} />
         {metrics && <section className="card admin-releases"><h2>Daily app activity (UTC)</h2>
           <p>Each anonymous installation counts once per day. Opt-in only; reporting starts with version 0.5.1. Earlier versions can also contribute through their existing heartbeats. No historical backfill.</p>
           {metrics.daily_actives?.length ? <table><thead><tr><th>Date</th><th>Active installations</th></tr></thead><tbody>{metrics.daily_actives.map(row => <tr key={row.day}><td>{row.day}</td><td>{row.count}</td></tr>)}</tbody></table> : <p>No daily reports received yet.</p>}
@@ -177,11 +207,20 @@ export const Admin: React.FC = () => {
         <p>Deactivate a broken version to stop advertising it. Published binaries remain immutable and are not deleted.</p>
         {releases.map(release => <div className="admin-release-row" key={release.platform + release.version}>
           {release.platform} · {release.version} · {release.channel || 'stable'} · {release.active === false ? 'Pulled' : 'Active'}{' '}
-          <button onClick={async () => {
+          <button disabled={togglingKey === release.platform + release.version} onClick={async () => {
+            const key = release.platform + release.version;
             const active = release.active === false;
-            const result = await fetch(`/api/admin/releases/${release.platform}/${release.version}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active})});
-            if (result.ok) setReleases(rows => rows.map(r => r === release ? {...r,active} : r));
-          }}>{release.active === false ? 'Reactivate' : 'Stop advertising'}</button>
+            setTogglingKey(key);
+            setServiceError('');
+            try {
+              const result = await fetch(`/api/admin/releases/${release.platform}/${release.version}`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active})});
+              if (result.status === 401) { setIsAuthenticated(false); return; }
+              if (result.ok) setReleases(rows => rows.map(r => r === release ? {...r,active} : r));
+              else setServiceError(`Could not ${active ? 'reactivate' : 'stop advertising'} ${release.platform} ${release.version} (server said ${result.status}).`);
+            } catch {
+              setServiceError(`Could not ${active ? 'reactivate' : 'stop advertising'} ${release.platform} ${release.version}. Check the connection and retry.`);
+            } finally { setTogglingKey(''); }
+          }}>{togglingKey === release.platform + release.version ? 'Working…' : release.active === false ? 'Reactivate' : 'Stop advertising'}</button>
         </div>)}
         </section>
         {serviceError && <p role="alert" className="admin-error">{serviceError}</p>}

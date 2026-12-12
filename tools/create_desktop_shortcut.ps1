@@ -1,7 +1,7 @@
 $desktopPath = [System.Environment]::GetFolderPath('Desktop')
 $shortcutPath = Join-Path $desktopPath "Zaya.lnk"
 
-$repoRoot = (Get-Item -Path ".").FullName
+$repoRoot = Split-Path -Parent $PSScriptRoot
 $targetPath = Join-Path $repoRoot ".venv\Scripts\pythonw.exe"
 $iconPath = Join-Path $repoRoot "config\zaya.ico"
 

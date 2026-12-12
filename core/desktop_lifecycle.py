@@ -27,7 +27,7 @@ def spawn_fixed(arguments, *, windowless=True):
     log = get_log_dir() / 'desktop-launcher.log'
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('ab') as output:
-        executable = python_windowless() if windowless else str(Path(sys.executable).with_name('python.exe'))
+        executable = python_windowless() if windowless or getattr(sys, "frozen", False) else str(Path(sys.executable).with_name('python.exe'))
         return subprocess.Popen([executable, *arguments], cwd=ROOT,
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)

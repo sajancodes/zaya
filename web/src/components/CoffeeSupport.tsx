@@ -4,8 +4,11 @@ export const CoffeeSupport: React.FC<{onClose: () => void}> = ({onClose}) => {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const previousFocus = document.activeElement as HTMLElement | null;
-    dialog.current?.showModal();
-    return () => { if (previousFocus?.isConnected) previousFocus.focus(); };
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+    return () => {
+      if (dialog.current?.open) dialog.current.close();
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
   }, []);
 
   return <dialog className="coffee-dialog" ref={dialog} aria-labelledby="coffee-title" aria-describedby="coffee-description" onCancel={onClose}

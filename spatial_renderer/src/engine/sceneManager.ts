@@ -53,8 +53,13 @@ export class SceneManager {
    // Generated part transforms are absolute (world) positions. Babylon treats mesh.position
    // as parent-local once a parent is assigned, so subtract the parent's position and derive
    // the explode direction from the absolute position to avoid applying the parent offset twice.
-   const absolute=Vector3.FromArray(part.transform.position);const parentAbsolute=part.parent_id&&this.parts.has(part.parent_id)?Vector3.FromArray(this.parts.get(part.parent_id)!.transform.position):Vector3.Zero();const direction=absolute.length()>.01?Vector3.Normalize(absolute):new Vector3(1,1,0).normalize();
-   mesh.position=absolute.subtract(parentAbsolute).add(direction.scale(state.view.explode_parts?.[id]??state.view.explode));
+   const absolute=Vector3.FromArray(part.transform.position);const parentAbsolute=part.parent_id&&this.parts.has(part.parent_id)?Vector3.FromArray(this.parts.get(part.parent_id)!.transform.position):Vector3.Zero();
+   // Asset parts store glTF node-LOCAL transforms (see asset_import), so only
+   // generated parts get the parent subtraction; assets keep their local offset.
+   const isAsset=part.geometry.primitive==='asset';
+   const world=isAsset?parentAbsolute.add(absolute):absolute;
+   const direction=world.length()>.01?Vector3.Normalize(world):new Vector3(1,1,0).normalize();
+   mesh.position=(isAsset?absolute:absolute.subtract(parentAbsolute)).add(direction.scale(state.view.explode_parts?.[id]??state.view.explode));
    const transparent=state.view.xray==='outer_transparent'&&part.layer==='outer'||state.view.xray==='selected_transparent'&&selected.has(id);
    material.alpha=transparent?.16:part.material.alpha;material.wireframe=state.view.xray==='wireframe'||part.material.wireframe;
    if(part.geometry.primitive==='asset')this.assets.style(part,transparent,material.wireframe,selected.has(id));
@@ -69,5 +74,6 @@ export class SceneManager {
  revision(){return this.snapshot?.scene.revision??0;}
  building(){return this.snapshot?.building??false;}
  restore(id:string){const part=this.parts.get(id);if(part&&this.meshes.has(id)){this.update(part);this.view();}}
+ explodeOffset(id:string){const state=this.snapshot;const part=this.parts.get(id);if(!state||!part)return Vector3.Zero();const absolute=Vector3.FromArray(part.transform.position);const parentAbsolute=part.parent_id&&this.parts.has(part.parent_id)?Vector3.FromArray(this.parts.get(part.parent_id)!.transform.position):Vector3.Zero();const world=part.geometry.primitive==='asset'?parentAbsolute.add(absolute):absolute;const direction=world.length()>.01?Vector3.Normalize(world):new Vector3(1,1,0).normalize();return direction.scale(state.view.explode_parts?.[id]??state.view.explode);}
  hover(id:string){if(id!==this.hovered){this.hovered=id;this.view();}return this.parts.get(id);}
 }

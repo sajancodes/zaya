@@ -70,18 +70,21 @@ def prepare_windows_release(
 
     worker_exe = app_dir / "ZayaHandWorker.exe"
     if not worker_exe.is_file():
-        print(f"[Warning] ZayaHandWorker.exe not found in {app_dir}; hand features will rely on runtime fallback.")
+        # Fail closed (like the Linux preparer): a signed installer without
+        # the hand worker ships silently broken hand features.
+        raise FileNotFoundError(f"Missing packaged hand worker: {worker_exe}")
 
     if unsigned_beta and (channel != 'beta' or cert_path):
         raise ValueError('Unsigned installers require the beta channel and no signing certificate.')
-    if unsigned_beta:
-        private_files = [path for path in app_dir.rglob('*') if path.is_file() and
-                         (path.suffix.lower() in {'.log', '.jsonl', '.db', '.sqlite', '.sqlite3', '.pfx', '.p12'}
-                          or path.name in {'api_keys.json', 'installation.json', 'desktop-process.json'})]
-        if private_files:
-            raise ValueError('Runtime or private files found in the beta payload. Use a clean staging folder.')
-        if (output_dir / 'desktop-update.json').exists():
-            raise ValueError('Use a fresh beta output folder without automatic-update metadata.')
+    # Clean-payload assert for EVERY channel: Inno recursively ships
+    # whatever is in --app-dir, stable included.
+    private_files = [path for path in app_dir.rglob('*') if path.is_file() and
+                     (path.suffix.lower() in {'.log', '.jsonl', '.db', '.sqlite', '.sqlite3', '.pfx', '.p12'}
+                      or path.name in {'api_keys.json', 'installation.json', 'desktop-process.json'})]
+    if private_files:
+        raise ValueError('Runtime or private files found in the payload. Use a clean staging folder.')
+    if unsigned_beta and (output_dir / 'desktop-update.json').exists():
+        raise ValueError('Use a fresh beta output folder without automatic-update metadata.')
     # Stable and automatic-update releases continue to require Authenticode.
     if not unsigned_beta and (not cert_path or not Path(cert_path).is_file()):
         raise RuntimeError('A production Authenticode certificate is required; no unsigned installer will be published.')

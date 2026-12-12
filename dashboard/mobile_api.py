@@ -65,6 +65,7 @@ MAX_WS_FRAME = protocol.MAX_FRAME_BYTES
 EVENT_QUEUE = 200
 MAX_UPLOAD_MB = 500
 TOKEN_TTL = 7 * 24 * 3600
+TOKEN_ABSOLUTE_TTL = 30 * 24 * 3600  # hard cap even with continual use
 MAX_TRACKED_TOKENS = 500
 
 
@@ -95,6 +96,19 @@ class RateLimiter:
             for stale in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window]:
                 self._hits.pop(stale, None)
         return True
+
+    def retry_after(self, key: str) -> int:
+        """Seconds until the oldest hit leaves the window (always >= 1)."""
+        import math
+        hits = self._hits.get(key)
+        if not hits:
+            return 1
+        now = self._clock()
+        while hits and now - hits[0] > self.window:
+            hits.popleft()
+        if not hits:
+            return 1
+        return max(1, math.ceil(self.window - (now - hits[0])))
 
 
 class MobileSession:
@@ -211,6 +225,7 @@ class MobileApi:
             'device_name': device.get('device_name', ''),
             'created_at': now,
             'seen_at': now,
+            'expires_at': now + TOKEN_ABSOLUTE_TTL,
         }
         self._prune_tokens(now)
         return token
@@ -218,6 +233,8 @@ class MobileApi:
     def _prune_tokens(self, now: float) -> None:
         for token, entry in list(self.tokens.items()):
             if now - float(entry.get('seen_at', 0)) > TOKEN_TTL:
+                self.tokens.pop(token, None)
+            elif now > float(entry.get('expires_at', entry.get('created_at', 0) + TOKEN_ABSOLUTE_TTL)):
                 self.tokens.pop(token, None)
         while len(self.tokens) > MAX_TRACKED_TOKENS:
             oldest = min(self.tokens.items(), key=lambda item: item[1].get('seen_at', 0))
@@ -230,6 +247,9 @@ class MobileApi:
             return None
         now = time.time()
         if now - float(entry.get('seen_at', 0)) > TOKEN_TTL:
+            self.tokens.pop(token, None)
+            return None
+        if now > float(entry.get('expires_at', entry.get('created_at', 0) + TOKEN_ABSOLUTE_TTL)):
             self.tokens.pop(token, None)
             return None
         entry['seen_at'] = now
@@ -268,13 +288,25 @@ class MobileApi:
     def register(self, app) -> None:
         @app.post('/api/mobile/pair')
         async def mobile_pair(request: Request):
-            if not self.limiter.allow(f'pair:{self._client_ip(request)}'):
-                return JSONResponse({'ok': False, 'error': 'Too many attempts. Wait a minute.'},
+            ip = self._client_ip(request)
+            if not self.limiter.allow(f'pair:{ip}'):
+                return JSONResponse({'ok': False, 'error': 'Too many attempts. Wait a minute.',
+                                     'retry_after': self.limiter.retry_after(f'pair:{ip}')},
                                     status_code=429)
             try:
                 body = await request.json()
             except Exception:
                 return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            _cl = request.headers.get('content-length', '')
+            if _cl.isdigit() and int(_cl) > 65536:
+                return JSONResponse({'ok': False, 'error': 'Request too large'}, status_code=413)
+            # Storage check BEFORE consuming the one-time PIN: a transient
+            # registry outage must not burn the owner's pairing key.
+            if not self._registry_ready or self.devices is None:
+                return JSONResponse({'ok': False, 'error': 'Device storage unavailable'},
+                                    status_code=503)
             key = str(body.get('key') or '').strip().upper()
             now = time.time()
             if hasattr(self.server, '_consume_key'):
@@ -287,14 +319,13 @@ class MobileApi:
             if not consumed:
                 return JSONResponse({'ok': False, 'error': 'Invalid or expired pairing key'},
                                     status_code=401)
-            if not self._registry_ready or self.devices is None:
-                return JSONResponse({'ok': False, 'error': 'Device storage unavailable'},
-                                    status_code=503)
-            record, secret = self.devices.pair(
+            import functools
+            record, secret = await asyncio.to_thread(functools.partial(
+                self.devices.pair,
                 str(body.get('device_name') or 'Android device')[:80],
                 app_version=str(body.get('app_version') or '')[:40],
                 platform=str(body.get('platform') or 'android')[:40],
-                ip=self._client_ip(request))
+                ip=self._client_ip(request)))
             token = self.issue_token(record)
             self.server.note_remote_connection('Android companion paired.')
             return JSONResponse({
@@ -310,13 +341,20 @@ class MobileApi:
 
         @app.post('/api/mobile/login')
         async def mobile_login(request: Request):
-            if not self.limiter.allow(f'login:{self._client_ip(request)}'):
-                return JSONResponse({'ok': False, 'error': 'Too many attempts. Wait a minute.'},
+            ip = self._client_ip(request)
+            if not self.limiter.allow(f'login:{ip}'):
+                return JSONResponse({'ok': False, 'error': 'Too many attempts. Wait a minute.',
+                                     'retry_after': self.limiter.retry_after(f'login:{ip}')},
                                     status_code=429)
             try:
                 body = await request.json()
             except Exception:
                 return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            _cl = request.headers.get('content-length', '')
+            if _cl.isdigit() and int(_cl) > 65536:
+                return JSONResponse({'ok': False, 'error': 'Request too large'}, status_code=413)
             device_id = str(body.get('device_id') or '').strip()
             secret = str(body.get('device_secret') or '')
             if not self._registry_ready or self.devices is None:
@@ -326,7 +364,7 @@ class MobileApi:
             if locked > 0:
                 return JSONResponse({'ok': False, 'error': 'Device temporarily locked',
                                      'retry_after': int(locked)}, status_code=429)
-            record = self.devices.authenticate(device_id, secret)
+            record = await asyncio.to_thread(self.devices.authenticate, device_id, secret)
             if record is None:
                 return JSONResponse({'ok': False, 'error': 'Authentication failed'},
                                     status_code=401)
@@ -359,6 +397,8 @@ class MobileApi:
             try:
                 body = await request.json()
             except Exception:
+                body = {}
+            if not isinstance(body, dict):
                 body = {}
             target = str(body.get('device_id') or '').strip()
             if not self._registry_ready or self.devices is None:
@@ -401,6 +441,8 @@ class MobileApi:
                 body = await request.json()
             except Exception:
                 return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
             try:
                 target = self.bridge.set_output_target(str(body.get('target') or ''))
             except ValueError as error:
@@ -434,6 +476,8 @@ class MobileApi:
             try:
                 body = await request.json()
             except Exception:
+                return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
+            if not isinstance(body, dict):
                 return JSONResponse({'ok': False, 'error': 'Invalid request'}, status_code=400)
             chat_id = str(body.get('chat_id') or '').strip()
             mode = str(body.get('mode') or '').strip().lower()
@@ -547,7 +591,7 @@ class MobileApi:
             device = self._device_from_request(request)
             if device is None:
                 return JSONResponse({'error': 'Unauthorized'}, status_code=401)
-            result = self.pc.execute(device['device_id'], 'system_status')
+            result = await asyncio.to_thread(self.pc.execute, device['device_id'], 'system_status')
             return JSONResponse(result)
 
         @app.get('/api/mobile/pc/allowed-commands')
@@ -594,6 +638,8 @@ class MobileApi:
                 body = await request.json()
             except Exception:
                 return JSONResponse({'ok': False, 'error': 'Invalid request JSON'}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({'ok': False, 'error': 'Invalid request JSON'}, status_code=400)
             approval_id = str(body.get('approval_id') or '').strip()
             if not approval_id:
                 return JSONResponse({'ok': False, 'error': 'approval_id is required'}, status_code=400)
@@ -620,6 +666,8 @@ class MobileApi:
             try:
                 body = await request.json()
             except Exception:
+                return JSONResponse({'ok': False, 'error': 'Invalid request JSON'}, status_code=400)
+            if not isinstance(body, dict):
                 return JSONResponse({'ok': False, 'error': 'Invalid request JSON'}, status_code=400)
             approval_id = str(body.get('approval_id') or '').strip()
             if not approval_id:
@@ -825,11 +873,14 @@ class MobileApi:
         kind = str(data.get('type') or '')
 
         if kind in {'call.video.toggle', 'call.video.frame'}:
-            self._call_video(session, data)
+            await self._call_video(session, data)
             return
 
         if kind == 'command.status.request':
-            for request_id in (data.get('request_ids') or [])[:200]:
+            _ids = data.get('request_ids')
+            if not isinstance(_ids, list):
+                _ids = []
+            for request_id in _ids[:200]:
                 command = self.gate.get(str(request_id))
                 if command and command.device_id == session.device['device_id']:
                     session.enqueue(command.envelope())
@@ -862,9 +913,14 @@ class MobileApi:
             return
 
         if kind == 'pc.command':
-            cmd = str(data.get('command') or '')
-            params = data.get('parameters') or {}
-            approval_id = str(data.get('approval_id') or '') or None
+            # Accept both the top-level shape and the legacy nested
+            # {payload: {command, parameters}} shape from older apps.
+            _payload = data.get('payload') if isinstance(data.get('payload'), dict) else {}
+            cmd = str(data.get('command') or _payload.get('command') or '')
+            params = data.get('parameters') or _payload.get('parameters') or {}
+            if not isinstance(params, dict):
+                params = {}
+            approval_id = str(data.get('approval_id') or _payload.get('approval_id') or '') or None
             res = await asyncio.to_thread(
                 self.pc.execute,
                 session.device['device_id'],
@@ -873,7 +929,7 @@ class MobileApi:
                 approval_id=approval_id,
             )
             session.enqueue(protocol.envelope('pc.command.result', {
-                'request_id': str(data.get('request_id') or ''),
+                'request_id': str(data.get('request_id') or _payload.get('request_id') or ''),
                 'command': cmd,
                 'result': res,
             }))
@@ -920,14 +976,30 @@ class MobileApi:
             req_id = str(data.get('request_id') or '')
             payload = data.get('payload')
             if isinstance(payload, dict):
-                result = dict(payload.get('data') or {})
+                _inner = payload.get('data')
+                result = dict(_inner) if isinstance(_inner, dict) else {}
                 result.update({key: value for key, value in payload.items() if key != 'data'})
                 self.bridge.register_response(req_id, result, device_id=session.device['device_id'])
             return
 
         if kind == 'screen.frame':
             req_id = str(data.get('request_id') or '')
-            self.bridge.register_response(req_id, data, device_id=session.device['device_id'])
+            if req_id:
+                self.bridge.register_response(req_id, data, device_id=session.device['device_id'])
+            else:
+                # No pending request to answer (unsolicited capture): publish
+                # for bus consumers instead of discarding via register_response('').
+                from core.event_bus import bus
+                bus.publish('mobile.screen_frame', device_id=session.device['device_id'],
+                            request_id='', **{k: v for k, v in data.items() if k != 'type'})
+            return
+
+        if kind == 'double_clap.detected':
+            from core.event_bus import bus
+            _payload = data.get('payload') if isinstance(data.get('payload'), dict) else {}
+            merged = {**_payload}
+            merged['device_id'] = session.device['device_id']
+            bus.publish('mobile.double_clap', **merged)
             return
 
         if kind == 'capabilities.report':
@@ -1002,7 +1074,7 @@ class MobileApi:
             'source': 'phone',
         }))
 
-    def _call_video(self, session: MobileSession, data: dict) -> None:
+    async def _call_video(self, session: MobileSession, data: dict) -> None:
         """A single bounded camera frame, only from the answering phone's opt-in."""
         if data.get('type') not in {'call.video.toggle', 'call.video.frame'}:
             return
@@ -1031,15 +1103,23 @@ class MobileApi:
         encoded = data.get('jpeg')
         if not isinstance(encoded, str) or len(encoded) > 240000:
             return
-        try:
-            jpeg = base64.b64decode(encoded, validate=True)
-            if not jpeg.startswith(b'\xff\xd8') or len(jpeg) > 180000:
-                return
-            with Image.open(io.BytesIO(jpeg)) as image:
-                if image.format != 'JPEG' or image.width * image.height > 1024 * 1024:
-                    return
-                image.verify()
-        except (ValueError, OSError, binascii.Error, Image.DecompressionBombError):
+
+        def _decode() -> bytes | None:
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+                if not raw.startswith(b'\xff\xd8') or len(raw) > 180000:
+                    return None
+                with Image.open(io.BytesIO(raw)) as image:
+                    if image.format != 'JPEG' or image.width * image.height > 1024 * 1024:
+                        return None
+                    image.verify()
+                return raw
+            except (ValueError, OSError, binascii.Error, Image.DecompressionBombError):
+                return None
+
+        # PIL decode/verify is CPU work: keep it off the event loop.
+        jpeg = await asyncio.to_thread(_decode)
+        if jpeg is None:
             return
         # The camera decoder can run while another thread ends the call.
         active = self.calls.active()

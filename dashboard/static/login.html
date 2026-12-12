@@ -182,10 +182,16 @@
           location.replace('/');
           return;
         }
+        // Only a definitive 401 means the pairing is gone. A 429 (rate
+        // limit), 5xx, or network failure is transient: keep the stored
+        // device token so the next visit can reconnect without re-pairing.
+        if (r.status === 401) {
+          localStorage.removeItem('zaya_device_token');
+          localStorage.removeItem('jarvis_device_token');
+          localStorage.removeItem('zaya_device_id');
+          localStorage.removeItem('jarvis_device_id');
+        }
       } catch (_) {}
-      // Device token rejected (server restarted) — clear it and show normal form
-      localStorage.removeItem('zaya_device_token');
-      localStorage.removeItem('jarvis_device_token');
       document.getElementById('reconnecting').style.display = 'none';
     })();
 

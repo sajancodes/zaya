@@ -82,11 +82,12 @@ def _dir_writable(directory: Path) -> bool:
 
 
 def mutable_path(legacy_path: Path) -> Path:
-    """Keep legacy locations except in frozen installs that cannot write there.
+    """Redirect mutable state to the per-user data dir in frozen installs.
 
-    Redirects on Linux as before, and on any platform when the legacy parent
-    directory is not writable (e.g. a root-owned frozen Windows install
-    under Program Files) — mutable state must never live in the install tree.
+    Frozen Windows installs per-user under a writable tree, so a writability
+    probe kept state in the install dir while config/keyring code used
+    %LOCALAPPDATA%\\Zaya — split-brain stores that upgrades/uninstalls lost.
+    Frozen always redirects; non-frozen keeps the legacy repo path.
     """
     path = Path(legacy_path)
     if is_frozen():
@@ -95,9 +96,8 @@ def mutable_path(legacy_path: Path) -> Path:
                 relative = path.resolve().relative_to(Path(root).resolve())
             except ValueError:
                 continue
-            if relative.parts and relative.parts[0] in {'memory', 'config', 'logs', 'models'}:
-                if sys.platform == 'linux' or not _dir_writable(path.parent):
-                    return get_user_data_dir() / relative
+            if relative.parts and relative.parts[0] in {'memory', 'config', 'logs', 'models', 'zayabar.json'}:
+                return get_user_data_dir() / relative
     return path
 
 
@@ -141,6 +141,13 @@ def ensure_user_directories() -> None:
                         shutil.copy2(item, target_config / item.name)
                     except Exception:
                         pass
+        bundled_bar = get_resource_dir() / "zayabar.json"
+        target_bar = get_user_data_dir() / "zayabar.json"
+        if bundled_bar.is_file() and not target_bar.exists():
+            try:
+                shutil.copy2(bundled_bar, target_bar)
+            except Exception:
+                pass
 
 
 def find_hand_worker() -> Optional[Path]:

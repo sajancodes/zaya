@@ -29,6 +29,7 @@ const includeBeta = (rows: ReleaseItem[]) => {
 export function useReleases() {
   const [releases, setReleases] = useState<ReleaseItem[]>(includeBeta([]));
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     fetch('/api/releases', {signal: controller.signal})
@@ -42,8 +43,13 @@ export function useReleases() {
         highlights: [r.release_notes || 'See official release notes.'], fullChangelog: [r.release_notes || ''],
         requirements: r.platform === 'windows' ? ['Windows 10/11 x64', 'Microphone and internet for cloud providers'] : r.platform === 'android' ? ['Android companion; pairs with Zaya desktop'] : ['See Linux release notes for supported features']
       })))))
-      .catch(() => setReleases(includeBeta([]))).finally(() => setLoading(false));
+      .catch((err) => {
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        setError(true);
+        setReleases(includeBeta([]));
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, []);
-  return {releases, loading};
+  return {releases, loading, error};
 }

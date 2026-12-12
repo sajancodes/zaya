@@ -3,6 +3,12 @@ import { windowsBeta } from '../data/useReleases';
 import { EnterpriseTeaser } from './Enterprise';
 const DestinyPath3D = lazy(() => import('../components/DestinyPath3D').then(m => ({default:m.DestinyPath3D})));
 
+class DestinyBoundary extends React.Component<{children: React.ReactNode}, {failed: boolean}> {
+  state = {failed: false};
+  static getDerivedStateFromError() { return {failed: true}; }
+  render() { return this.state.failed ? null : this.props.children; }
+}
+
 const DownloadPlatforms = () => <span aria-hidden="true" style={{display:'inline-flex', alignItems:'center', gap:10}}>
   <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M2 3h9v9H2zm11 0h9v9h-9zM2 14h9v9H2zm11 0h9v9h-9z"/></svg>
   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M8 9V6a4 4 0 0 1 8 0v3c0 2 3 5 3 8s-3 4-7 4-7-1-7-4 3-6 3-8Z"/><ellipse cx="12" cy="15" rx="4" ry="5"/><path d="m9 8 3 2 3-2-3-1-3 1ZM6 18l-3 3 5 1 2-2m8-2 3 3-5 1-2-2"/><path d="M10 5.5v.5m4-.5v.5"/></svg>
@@ -15,7 +21,7 @@ const examples = [
 ];
 
 export const Home: React.FC<{navigate:(path:string)=>void; latestVersion?:string}> = () => <div className="home-experience">
-  <div className="home-universe" aria-hidden="true">{typeof window !== 'undefined' && <Suspense fallback={null}><DestinyPath3D /></Suspense>}</div>
+  <div className="home-universe" aria-hidden="true">{typeof window !== 'undefined' && <DestinyBoundary><Suspense fallback={null}><DestinyPath3D /></Suspense></DestinyBoundary>}</div>
   <div className="home-content">
     <section className="home-hero wrap">
       <div className="hero-copy">

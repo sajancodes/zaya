@@ -16,14 +16,6 @@ on:
           - windows
           - android
           - catalog
-      channel:
-        description: 'Release channel (stable, beta)'
-        required: true
-        default: 'stable'
-        type: choice
-        options:
-          - stable
-          - beta
 
 permissions:
   contents: read
@@ -52,9 +44,8 @@ jobs:
           import os
           from core.version import VERSION, BUILD, CHANNEL
           code, name = BUILD, VERSION
-          requested = '${{ github.event.inputs.channel }}'
-          if requested and requested != CHANNEL:
-              raise SystemExit('Channel differs from version.json')
+          # Channel is derived solely from version.json (canonical), never
+          # from a dispatch input that can disagree with it.
           tag = f"v{name}"
           if os.environ.get('GITHUB_REF_TYPE') == 'tag' and os.environ['GITHUB_REF_NAME'] != tag:
               raise SystemExit('Tag differs from version.json')
@@ -83,13 +74,13 @@ jobs:
       - name: Install Inno Setup
         shell: powershell
         run: |
-          choco install innosetup --no-progress -y
+          choco install innosetup --version 6.7.1 --exact --no-progress -y
 
       - name: Install Python dependencies
         shell: powershell
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt "pyinstaller==6.22.3"
 
       - name: Build spatial renderer frontend
         shell: powershell
@@ -121,10 +112,17 @@ jobs:
           ZAYA_CHANNEL: ${{ needs.version.outputs.channel }}
         run: |
           python -m venv .venv-hands
-          .venv-hands\Scripts\python.exe -m pip install -r requirements-hands.txt pyinstaller
+          .venv-hands\Scripts\python.exe -m pip install -r requirements-hands.txt "pyinstaller==6.22.3"
           .venv-hands\Scripts\python.exe -m PyInstaller packaging/windows/zaya-hand-worker.spec --noconfirm --distpath dist/windows/worker
           python -m PyInstaller packaging/windows/zaya.spec --noconfirm --distpath dist/windows
           Copy-Item dist/windows/worker/ZayaHandWorker.exe dist/windows/Zaya/ -Force
+
+      - name: Add Windows SDK signing tools to PATH
+        shell: powershell
+        run: |
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in Windows SDK; install the Windows 10/11 SDK on the runner.' }
+          Split-Path $signtool.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Compile Inno Setup installer and generate desktop-update.json
         shell: powershell

@@ -86,6 +86,7 @@ def test_staged_installer_tampering_blocks_execution(tmp_path):
 def test_missing_signing_certificate_blocks_public_packaging(tmp_path):
     from tools.prepare_windows_release import prepare_windows_release
     (tmp_path / 'Zaya.exe').write_bytes(b'MZ')
+    (tmp_path / 'ZayaHandWorker.exe').write_bytes(b'MZ')
     with pytest.raises(RuntimeError, match='certificate'):
         prepare_windows_release(tmp_path, tmp_path / 'out', '1.0.0', 10008)
 
@@ -93,6 +94,7 @@ def test_missing_signing_certificate_blocks_public_packaging(tmp_path):
 def test_unsigned_beta_is_manual_only_and_cannot_use_stable_channel(tmp_path, monkeypatch):
     from tools.prepare_windows_release import prepare_windows_release
     (tmp_path / 'Zaya.exe').write_bytes(b'MZ')
+    (tmp_path / 'ZayaHandWorker.exe').write_bytes(b'MZ')
     compiler = tmp_path / 'iscc.exe'
     compiler.write_bytes(b'test compiler')
     output = tmp_path / 'out'

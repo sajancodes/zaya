@@ -3,7 +3,7 @@
 cd /d "%~dp0"
 if not exist ".venv\Scripts\pythonw.exe" (
     echo Zaya's virtual environment is missing.
-    echo Please create it using: python -m venv .venv
+    echo Please run setup.bat first - it creates .venv and installs all dependencies.
     pause
     exit /b 1
 )

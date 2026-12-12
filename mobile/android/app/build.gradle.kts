@@ -4,6 +4,14 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Defaults derive from canonical repo-root version.json so direct Gradle
+// builds stamp the current release instead of stale hardcoded values.
+// Release workflows still override via ZAYA_VERSION_CODE/NAME env vars.
+val canonicalVersionFile = rootProject.file("../../version.json")
+val canonicalVersionText = if (canonicalVersionFile.exists()) canonicalVersionFile.readText() else ""
+val canonicalVersionName = Regex("\"version\"\\s*:\\s*\"([^\"]+)\"").find(canonicalVersionText)?.groupValues?.get(1) ?: "0.5.1"
+val canonicalVersionCode = Regex("\"build\"\\s*:\\s*(\\d+)").find(canonicalVersionText)?.groupValues?.get(1) ?: "10008"
+
 android {
     namespace = "com.zaya.companion"
     compileSdk = 36
@@ -12,8 +20,8 @@ android {
         applicationId = "com.zaya.companion"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.environmentVariable("ZAYA_VERSION_CODE").orElse("4").get().toInt()
-        versionName = providers.environmentVariable("ZAYA_VERSION_NAME").orElse("0.4.0").get()
+        versionCode = providers.environmentVariable("ZAYA_VERSION_CODE").orElse(canonicalVersionCode).get().toInt()
+        versionName = providers.environmentVariable("ZAYA_VERSION_NAME").orElse(canonicalVersionName).get()
     }
 
     sourceSets {

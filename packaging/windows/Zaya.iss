@@ -1,12 +1,14 @@
 ; Inno Setup script for Zaya Windows installer
 ; Created and developed by Sajan Rai for Zaya.
 
+; Defaults mirror canonical version.json for direct ISCC builds; supported
+; release paths always pass /DMyAppVersion and /DMyAppBuild explicitly.
 #ifndef MyAppVersion
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.5.1"
 #endif
 
 #ifndef MyAppBuild
-#define MyAppBuild "10007"
+#define MyAppBuild "10008"
 #endif
 
 #define MyAppName "Zaya"

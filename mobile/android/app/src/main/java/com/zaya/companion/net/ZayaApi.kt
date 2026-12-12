@@ -117,7 +117,7 @@ class ZayaApi(
                             deviceId = json.optString("device_id", ""),
                             deviceSecret = json.optString("device_secret", ""),
                             serverName = json.optString("server_name", "Zaya"),
-                            protocolVersion = json.optInt("protocol_version", Protocol.VERSION),
+                            protocolVersion = json.optInt("protocol_version", -1),
                             uplinkRate = audio?.optInt("uplink_rate", Protocol.UPLINK_RATE)
                                 ?: Protocol.UPLINK_RATE,
                             downlinkRate = audio?.optInt("downlink_rate", Protocol.DOWNLINK_RATE)
@@ -128,12 +128,19 @@ class ZayaApi(
                             "The laptop refused that (HTTP ${response.code})"
                         }
                         when {
+                            // A 429 is always transient rate limiting, never a
+                            // dead pairing: default to a conservative wait so
+                            // credentials survive even if retry_after is absent.
                             response.code == 429 -> AuthResult.Denied(
                                 message,
-                                json?.optInt("retry_after", 0) ?: 0,
+                                json?.optInt("retry_after", 60) ?: 60,
                             )
                             response.code in 500..599 -> AuthResult.Unavailable(message, response.code)
-                            else -> AuthResult.Denied(message)
+                            // Only a definitive auth refusal kills the pairing.
+                            // Other 4xx (wrong address, moved endpoint, ...)
+                            // are retryable misconfiguration, not revocation.
+                            response.code == 401 || response.code == 403 -> AuthResult.Denied(message)
+                            else -> AuthResult.Unavailable(message, response.code)
                         }
                     }
                 }

@@ -220,6 +220,11 @@ def prepare(
         if aab_path.is_file() and 0 < aab_path.stat().st_size <= 150 * 1024 * 1024:
             shutil.copyfile(aab_path, destination / "Zaya-Companion.aab")
             print(f"Included Google Play bundle: Zaya-Companion.aab ({aab_path.stat().st_size} bytes)")
+        else:
+            # Never drop an explicitly supplied bundle silently: the release
+            # workflow uploads it as a named artifact.
+            print(f"WARNING: --aab was supplied ({aab_path}) but is missing or oversized; "
+                  "Zaya-Companion.aab will NOT be in the output.")
 
     (destination / "update.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (destination / "notes.md").write_text(

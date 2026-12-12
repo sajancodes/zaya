@@ -478,25 +478,23 @@ def _slot(slot: str) -> str:
 
 
 def _build(pid: str):
-    """The provider instance the app itself would use.
+    """The local TTS provider (current core.providers.speech stack).
 
-    registry.build caches by provider AND config, so this normally hands back
-    the very object the live engine already holds — model loaded, kernels warm,
-    no second copy of a speech model in memory. The fallback builds a private
-    one, because a shared instance that cannot be reached is worse than a slow
-    one that can.
+    The legacy top-level ``providers`` package is gone; PiperTTS is the
+    shipped local voice and raises SpeechError with an owner-actionable
+    sentence when no voice is configured or piper-tts is not installed.
     """
-    from memory.config_manager import get_provider_config
-    from providers import registry
-    cfg = get_provider_config(pid)
+    from core.providers.speech.piper import PiperTTS
+
+    model = ""
     try:
-        return registry.build(pid, cfg)
+        from memory.config_manager import get_provider_config
+        cfg = get_provider_config(pid) or {}
+        if isinstance(cfg, dict):
+            model = str(cfg.get("voice") or cfg.get("model") or "").strip()
     except Exception:
-        decl = registry.get_declaration(pid) or {}
-        factory = decl.get("factory")
-        if not callable(factory):
-            raise
-        return factory(cfg)
+        pass
+    return PiperTTS(model=model)
 
 
 def stt_ready() -> tuple[bool, str]:
@@ -603,35 +601,35 @@ def synthesize(text: str) -> dict:
     instead: a bigger download and a duller bubble, but it plays with one tap,
     which is the part that matters. Nothing is installed either way.
     """
-    import asyncio
+    import io
     import shutil
     import subprocess
-
-    from providers import audio as pa
+    import wave
 
     _, pid = tts_ready()
     tts = _build(pid)
 
-    async def _collect() -> bytes:
-        out: list[bytes] = []
-        # `language` is accepted by the voice that can act on it and ignored by
-        # the ones that cannot. Empty means "use whatever was chosen in the
-        # panel", which is the right answer whenever nothing was detected.
-        try:
-            stream = tts.speak(text, language=_spoken_language)
-        except TypeError:
-            stream = tts.speak(text)
-        async for piece in stream:
-            out.append(piece)
-        return b"".join(out)
-
-    pcm = asyncio.run(_collect())
+    # `language` is accepted by the voice that can act on it and ignored by
+    # the ones that cannot. Empty means "use whatever was chosen in the
+    # panel", which is the right answer whenever nothing was detected.
+    try:
+        chunk = tts.synthesize(text, language=_spoken_language)
+    except TypeError:
+        chunk = tts.synthesize(text)
+    pcm = bytes(chunk.pcm or b"")
+    rate = int(getattr(chunk, "sample_rate", 0) or 24000)
     if not pcm:
         raise RuntimeError("The voice produced no sound. Check the voice in "
-                           "ENGINE & PROVIDERS — some system voices return "
+                           "ENGINE & PROVIDERS — some voices return "
                            "silence for a language they do not have.")
-    seconds = max(1, int(pa.duration_s(pcm, pa.SPEAKER_RATE)))
-    wav = pa.to_wav(pcm, pa.SPEAKER_RATE)
+    seconds = max(1, len(pcm) // (2 * rate)) if rate else 1
+    _buf = io.BytesIO()
+    with wave.open(_buf, "wb") as _wav:
+        _wav.setnchannels(1)
+        _wav.setsampwidth(2)
+        _wav.setframerate(rate)
+        _wav.writeframes(pcm)
+    wav = _buf.getvalue()
 
     if shutil.which("ffmpeg"):
         try:

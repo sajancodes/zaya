@@ -5,6 +5,17 @@ param(
     [string]$Stage = 'Preflight',
     [string]$BuildPython = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe')
 )
+# Resolve a missing default interpreter via the py launcher (3.11 preferred,
+# then the other tested versions) instead of failing on a hardcoded path.
+if (-not (Test-Path $BuildPython)) {
+    foreach ($tag in '3.11', '3.12', '3.13') {
+        $resolved = & py "-$tag" -c 'import sys; print(sys.executable)' 2>$null
+        if ($resolved -and (Test-Path ($resolved | Select-Object -First 1).Trim())) {
+            $BuildPython = ($resolved | Select-Object -First 1).Trim()
+            break
+        }
+    }
+}
 # Windows PowerShell cannot load modules inherited from a PowerShell 7 host.
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
     $env:PSModulePath = @(
@@ -53,14 +64,23 @@ try {
     }
     if ($Stage -eq 'Prepare') {
         if (-not (Test-Path $BuildPython)) { throw 'Install Python 3.11 or specify -BuildPython with its absolute path.' }
-        Invoke-Checked $BuildPython @('-c', 'import sys; assert sys.version_info[:2] == (3,11), "Use Python 3.11 for release builds"')
+        Invoke-Checked $BuildPython @('-c', 'import sys; assert (3,11) <= sys.version_info[:2] <= (3,13), "Use a tested Python (3.11-3.13) for release builds"')
         foreach ($environment in @('.venv-local-release', '.venv-local-hands')) {
             $environmentPath = Join-Path $projectRoot $environment
-            if (-not (Test-Path $environmentPath)) { Invoke-Checked $BuildPython @('-m','venv',$environmentPath) }
+            $venvPythonPath = Join-Path $environmentPath 'Scripts\python.exe'
+            $venvUsable = $false
+            if (Test-Path $venvPythonPath) {
+                & $venvPythonPath -c 'import sys' 2>$null | Out-Null
+                $venvUsable = ($LASTEXITCODE -eq 0)
+            }
+            if (-not $venvUsable) {
+                if (Test-Path $environmentPath) { Remove-Item -Recurse -Force $environmentPath }
+                Invoke-Checked $BuildPython @('-m','venv',$environmentPath)
+            }
             Invoke-Checked (Join-Path $environmentPath 'Scripts\python.exe') @('-m','pip','install','--upgrade','pip','setuptools','wheel','--quiet')
         }
-        Invoke-Checked $mainPython @('-m','pip','install','--quiet','-r','requirements.txt','-r','web/requirements.txt','pyinstaller','ruff','pytest','httpx','pip-audit')
-        Invoke-Checked $workerPython @('-m','pip','install','--quiet','-r','requirements-hands.txt','pyinstaller','pip-audit')
+        Invoke-Checked $mainPython @('-m','pip','install','--quiet','-r','requirements.txt','-r','web/requirements.txt','pyinstaller==6.22.3','ruff','pytest','httpx','pip-audit')
+        Invoke-Checked $workerPython @('-m','pip','install','--quiet','-r','requirements-hands.txt','pyinstaller==6.22.3','pip-audit')
         Get-InputHash | Set-Content (Join-Path $projectRoot '.venv-local-release\prepared-inputs.sha256')
         Write-Host 'Dedicated local build environments prepared. Existing Zaya environments were not changed.'
         return

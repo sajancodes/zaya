@@ -91,13 +91,23 @@ class GestureEngine:
         self._two_hands(hands,timestamp,events)
         return events
 
+    def _exit_two(self,hands,timestamp,events):
+        if self.two and self.two.get('active'):
+            confidence=min((h.confidence for h in hands),default=0.0)
+            delta=0.0
+            if len(hands)==2:
+                delta=hands[0].palm_center.distance(hands[1].palm_center)-self.two['distance']
+            events.append(GestureEvent(self.two['candidate'],'both',confidence,timestamp,(0,0,0),(delta,0,0),{'phase':'exit'}))
+
     def _two_hands(self,hands,timestamp,events):
         if len(hands)!=2 or not all(self.states.get(h.hand_id,(None,None,False))[2] for h in hands):
+            self._exit_two(hands,timestamp,events)
             self.two=None;return
         identity=tuple(sorted(h.hand_id for h in hands))
         distance=hands[0].palm_center.distance(hands[1].palm_center)
         poses=[self.states[h.hand_id][0] for h in hands]
         if self.two is None or self.two['identity']!=identity:
+            self._exit_two(hands,timestamp,events)
             self.two={'identity':identity,'distance':distance,'candidate':'','since':timestamp,'active':False}
         delta=distance-self.two['distance']
         pulling=all(p in ('PINCH','GRAB','FIST') for p in poses)

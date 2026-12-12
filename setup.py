@@ -19,6 +19,15 @@ from pathlib import Path
 from typing import List
 
 OS = platform.system()  # "Windows" | "Darwin" | "Linux"
+
+# Emoji status lines must not die on non-UTF-8 consoles (cp1252 etc.).
+for _stream in ("stdout", "stderr"):
+    try:
+        _s = getattr(sys, _stream, None)
+        if _s is not None and hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 HERE = Path(__file__).resolve().parent
 
 MIN_PY = (3, 11)  # Minimum Python version required for Zaya
@@ -341,7 +350,14 @@ Examples:
         return
 
     # 1. Core Python Dependencies
-    _install_core_requirements()
+    core_ok = _install_core_requirements()
+    if not core_ok:
+        print("\n==================================================")
+        print("Zaya setup FAILED: core dependencies did not install.")
+        print("Zaya will not start until this succeeds. Re-run setup")
+        print("and check the pip output above (network/proxy/Python version).")
+        print("==================================================")
+        sys.exit(1)
 
     # 2. Playwright Browser Binaries
     if not args.skip_browsers:

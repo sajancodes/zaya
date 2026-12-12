@@ -1,11 +1,11 @@
-import {Scene,ArcRotateCamera,Vector3,Matrix,Plane,Mesh} from '@babylonjs/core';
+import {Scene,ArcRotateCamera,Vector3,Matrix,Plane,Mesh,Quaternion} from '@babylonjs/core';
 import {HandFrame,HandSample} from './protocol';
 import {SceneManager} from './sceneManager';
 import {Connection} from './connection';
 
 export class HandController {
  private previous?:HandFrame;private at=0;private twoDistance=0;private pullDistance=0;private lastExplode=0;private lastHover=0;
- private grab?:{id:string;hand:string;mesh:Mesh;plane:Plane;offset:Vector3;wrist:number;rotation:Vector3;revision:number};
+ private grab?:{id:string;hand:string;mesh:Mesh;plane:Plane;offset:Vector3;wrist:number;rotation:Vector3;revision:number;explode:Vector3};
  constructor(private scene:Scene,private camera:ArcRotateCamera,private manager:SceneManager,private connection:Connection,private label:(text:string)=>void){}
  private ray(hand:HandSample){const engine=this.scene.getEngine();const canvas=engine.getRenderingCanvas();return this.scene.createPickingRay(hand.x*(canvas?.clientWidth??engine.getRenderWidth()),hand.y*(canvas?.clientHeight??engine.getRenderHeight()),Matrix.Identity(),this.camera,false);}
  private pick(hand:HandSample){const pick=this.scene.pickWithRay(this.ray(hand),mesh=>typeof mesh.metadata?.part_id==='string'&&mesh.isPickable);return pick?.pickedMesh?.metadata?.part_id as string|undefined;}
@@ -28,11 +28,16 @@ export class HandController {
     this.grab.mesh.rotation=this.grab.rotation.add(new Vector3(0,0,delta));
    }else if(hand.pose!=='NONE'){
     const grab=this.grab;this.grab=undefined;
-    this.connection.send('part.manipulated',{part_id:grab.id,position:grab.mesh.position.asArray(),rotation:grab.mesh.rotation.asArray(),revision:grab.revision});
+    // Commit WORLD-ABSOLUTE transform with the view-only explode offset
+    // removed: mesh.position is parent-local and includes explode, which
+    // the server would otherwise persist and re-apply on the next snapshot.
+    const worldPosition=grab.mesh.getAbsolutePosition().subtract(grab.explode);
+    const worldRotation=Quaternion.FromRotationMatrix(grab.mesh.computeWorldMatrix(true)).toEulerAngles();
+    this.connection.send('part.manipulated',{part_id:grab.id,position:worldPosition.asArray(),rotation:worldRotation.asArray(),revision:grab.revision});
    }
   }else if((hand.pose==='PINCH'||hand.pose==='GRAB')&&frame.hands.length===1&&!this.manager.building()){
    const id=this.manager.selected();const mesh=id?this.manager.meshes.get(id):undefined;
-   if(id&&mesh){if(mesh.rotationQuaternion){mesh.rotation=mesh.rotationQuaternion.toEulerAngles();mesh.rotationQuaternion=null;}const plane=Plane.FromPositionAndNormal(mesh.getAbsolutePosition(),this.camera.getForwardRay().direction);const ray=this.ray(hand),distance=ray.intersectsPlane(plane);if(distance!==null)this.grab={id,hand:hand.id,mesh,plane,offset:mesh.getAbsolutePosition().subtract(ray.origin.add(ray.direction.scale(distance))),wrist:hand.wrist,rotation:mesh.rotation.clone(),revision:this.manager.revision()};}
+   if(id&&mesh){if(mesh.rotationQuaternion){mesh.rotation=mesh.rotationQuaternion.toEulerAngles();mesh.rotationQuaternion=null;}const plane=Plane.FromPositionAndNormal(mesh.getAbsolutePosition(),this.camera.getForwardRay().direction);const ray=this.ray(hand),distance=ray.intersectsPlane(plane);if(distance!==null)this.grab={id,hand:hand.id,mesh,plane,offset:mesh.getAbsolutePosition().subtract(ray.origin.add(ray.direction.scale(distance))),wrist:hand.wrist,rotation:mesh.rotation.clone(),explode:this.manager.explodeOffset(id),revision:this.manager.revision()};}
   }
   const previous=this.previous?.hands.find(old=>old.id===hand.id);
   if(frame.hands.length===2){

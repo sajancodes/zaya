@@ -3,7 +3,11 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = ROOT / 'zayabar.json'
+try:
+    from core.runtime_paths import mutable_path as _mutable_path
+    CONFIG_PATH = _mutable_path(ROOT / 'zayabar.json')
+except Exception:
+    CONFIG_PATH = ROOT / 'zayabar.json'
 EMOTIONS = ('neutral', 'happy', 'sad', 'angry', 'surprised')
 DEFAULT_TONES = {
     'neutral': 'Warm, relaxed and conversational. Clear natural pacing, not a formal robotic announcer.',

@@ -29,6 +29,13 @@ jobs:
         shell: python
         run: |
           import json, os, urllib.request, urllib.error
+          # version.json is the single source of truth (same as the combined
+          # release workflow). The standalone formula used to invent
+          # 0.5.{code-10000} names that collided with canonical builds.
+          with open('version.json', encoding='utf-8') as fh:
+              canonical = json.load(fh)
+          code = int(canonical['build'])
+          name = str(canonical['version'])
           url = 'https://github.com/sajancodes/zaya-companion-releases/releases/latest/download/update.json'
           try:
               with urllib.request.urlopen(url, timeout=30) as response:
@@ -40,8 +47,9 @@ jobs:
                   raise RuntimeError(f"Failed to query public releases: HTTP {error.code}") from error
           except Exception as error:
               raise RuntimeError(f"Network error verifying release version: {error}") from error
-          code = max(10001, int(previous) + 1)
-          name = f"0.5.{code - 10000}"
+          if code <= int(previous):
+              raise SystemExit(
+                  f"Canonical build {code} is not newer than public {previous}; bump version.json first.")
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write(f'ZAYA_VERSION_CODE={code}\nZAYA_VERSION_NAME={name}\n')
       - name: Restore the existing app signing identity
@@ -55,7 +63,12 @@ jobs:
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - name: Check and build the signed app
         working-directory: mobile/android
+        env:
+          ZAYA_STORE_PASSWORD: ${{ secrets.ZAYA_STORE_PASSWORD }}
+          ZAYA_KEY_ALIAS: ${{ secrets.ZAYA_KEY_ALIAS }}
+          ZAYA_KEY_PASSWORD: ${{ secrets.ZAYA_KEY_PASSWORD }}
         run: |
+          test -n "$ZAYA_STORE_PASSWORD" && test -n "$ZAYA_KEY_ALIAS" && test -n "$ZAYA_KEY_PASSWORD" || { echo 'Missing Android signing secrets (ZAYA_STORE_PASSWORD/ZAYA_KEY_ALIAS/ZAYA_KEY_PASSWORD)'; exit 1; }
           chmod +x gradlew
           ./gradlew :app:testReleaseUnitTest --console=plain --max-workers=2
           ./gradlew :app:lintRelease --console=plain --max-workers=2
@@ -69,9 +82,11 @@ jobs:
       - name: Publish APK-only public release
         env:
           GH_TOKEN: ${{ secrets.ZAYA_RELEASE_TOKEN }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
+          if [ "$CHANNEL" = "beta" ]; then RELEASE_FLAGS="--prerelease"; else RELEASE_FLAGS="--latest"; fi
           gh release create "android-$ZAYA_VERSION_NAME" --repo sajancodes/zaya-companion-releases \
-            --title "Zaya Companion $ZAYA_VERSION_NAME" --notes-file dist/android-release/notes.md --latest \
+            --title "Zaya Companion $ZAYA_VERSION_NAME" --notes-file dist/android-release/notes.md $RELEASE_FLAGS \
             dist/android-release/Zaya-Companion.apk dist/android-release/update.json
       - name: Remove temporary signing material
         if: always()

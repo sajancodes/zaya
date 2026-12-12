@@ -14,6 +14,7 @@ from pathlib import Path
 from core.runtime_paths import mutable_path
 import queue
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -51,7 +52,12 @@ def _launch_visible_terminal(job_id: str, project: str) -> None:
         return
     viewer_py = Path(__file__).resolve().parent.parent / 'tools' / 'opencode_live_terminal.py'
     title = f"Zaya OpenCode Live - {Path(project).name}"
-    cmd = f'title {title} & python "{viewer_py}" --job "{job_id}"'
+    if getattr(sys, 'frozen', False):
+        # Frozen Zaya.exe cannot run a .py path; the main.py bootstrap
+        # handles --coding-viewer and runpy's the bundled script.
+        cmd = f'title {title} & "{sys.executable}" --coding-viewer --job "{job_id}"'
+    else:
+        cmd = f'title {title} & python "{viewer_py}" --job "{job_id}"'
     try:
         subprocess.Popen(
             ['cmd.exe', '/c', 'start', title, 'cmd.exe', '/k', cmd],

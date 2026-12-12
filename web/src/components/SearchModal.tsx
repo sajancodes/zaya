@@ -109,7 +109,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({ isOpen, onClose, navig
       category: 'Documentation',
       type: 'Doc' as const,
       description: 'Requirements, installer paths, and local credential encryption.',
-      path: '/docs/install/windows'
+      path: '/docs/install-windows'
     },
     {
       id: 'doc-voice',

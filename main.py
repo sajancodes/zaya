@@ -21,6 +21,20 @@ if '--install-coding-skill' in _bootstrap_sys.argv:
         raise SystemExit(1)
     raise SystemExit(0)
 
+if '--phone-wake' in _bootstrap_sys.argv:
+    from core.phone_wake import serve as _phone_wake_serve
+    _phone_wake_serve()
+    raise SystemExit(0)
+
+if '--coding-viewer' in _bootstrap_sys.argv:
+    import runpy as _bootstrap_runpy
+    from core.runtime_paths import get_resource_dir as _bootstrap_resource_dir
+    _viewer_script = _bootstrap_resource_dir() / 'tools' / 'opencode_live_terminal.py'
+    _bootstrap_sys.argv = [str(_viewer_script)] + [
+        _a for _a in _bootstrap_sys.argv[1:] if _a != '--coding-viewer']
+    _bootstrap_runpy.run_path(str(_viewer_script), run_name='__main__')
+    raise SystemExit(0)
+
 # ── Nuclear: force CREATE_NO_WINDOW on EVERY subprocess call on Windows ───────
 # This patches Popen itself, so no per-file flag is needed anywhere.
 if _platform.system() == "Windows":
@@ -2895,6 +2909,18 @@ class ZayaLive:
                                 self._visemes.reset()
                                 continue
 
+                            # The Live turn finished generating: settle any
+                            # remote command bound to this owner scope so the
+                            # phone/dashboard tracker reaches a terminal state
+                            # instead of sitting at "acknowledged" until TTL.
+                            _scope = getattr(self, '_operator_scope', '')
+                            if _scope:
+                                try:
+                                    from core.remote_commands import get_gate as _get_gate
+                                    _get_gate().complete_scope(_scope, ok=True)
+                                except Exception:
+                                    pass
+
                             full_in = " ".join(in_buf).strip()
                             if full_in and not turn_gate_accepted:
                                 turn_gate_rejected = True
@@ -3451,9 +3477,12 @@ class ZayaLive:
                 self.ui.write_log(f"[{item.get('source', 'Web')}]: {text}")
                 from core.event_bus import bus
                 bus.publish('owner.message', text=text, source=item.get('source', 'remote'), request_id=request_id)
+                get_gate().begin(request_id)
                 await self._send_owner_text(text)
                 # Delivery to the live session is an acknowledgement, not proof
-                # that the requested action has executed or completed.
+                # that the requested action has executed or completed. The
+                # terminal COMPLETED arrives via complete_scope() when the
+                # Live turn finishes (see the turn_complete handler).
                 get_gate().acknowledge(request_id)
             except asyncio.CancelledError:
                 # Shutdown mid-command: fail this envelope too, then propagate

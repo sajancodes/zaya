@@ -37,7 +37,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -109,7 +112,9 @@ class ZayaRuntime(
     fun sendControl(message: String): Boolean = control?.send(message) == true
 
     @Volatile
-    private var voice: ZayaSocket? = null
+    private var voice: ZayaSocket? = null
+    private var voiceFailures = 0
+    private val pcCommandWaiters = mutableMapOf<String, kotlinx.coroutines.CompletableDeferred<JSONObject>>()
 
     @Volatile
     private var lastMessageAt: Long = 0L
@@ -250,12 +255,25 @@ class ZayaRuntime(
 
     // ── lifecycle ────────────────────────────────────────────────────────────
 
-    fun start() {
-        if (supervisor != null) return
-        supervisor = scope.launch {
-            combine(store.pairing, reconnectSignal.onStart { emit(Unit) }) { pair, _ -> pair }
-                .collectLatest { pair -> runConnection(pair) }
-        }
+    fun start() {
+        if (supervisor != null) return
+        val job = scope.launch {
+            combine(store.pairing, reconnectSignal.onStart { emit(Unit) }) { pair, _ -> pair }
+                .collectLatest { pair ->
+                    try {
+                        runConnection(pair)
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        // One bad iteration (IO error, malformed stored
+                        // URL, ...) must not kill reconnects forever.
+                        status(ConnectionPhase.OFFLINE, "Connection error. Retrying…")
+                        delay(2_000L)
+                    }
+                }
+        }
+        supervisor = job
+        job.invokeOnCompletion { if (supervisor === job) supervisor = null }
         updateChecks = scope.launch {
             while (isActive) {
                 updates.check()
@@ -357,8 +375,12 @@ class ZayaRuntime(
                     api.token = auth.token
                     this.api = api
                     adoptAudio(auth.uplinkRate, auth.downlinkRate)
-                    val outcome = session(base, api, auth.token, backoff)
-                    if (backoff.attempts == 0) unauthorizedStreak = 0
+                    val outcome = session(base, api, auth.token, backoff)
+                    // Reset the streak on any outcome that is not an
+                    // unauthorized rejection. (The old attempts==0 test
+                    // reset it before every increment, so it could never
+                    // reach MAX_UNAUTHORIZED_STREAK.)
+                    if (outcome != SessionOutcome.Unauthorized) unauthorizedStreak = 0
                     when (outcome) {
                         SessionOutcome.Unauthorized -> {
                             // The socket refused the token even though the sign-in
@@ -443,15 +465,18 @@ class ZayaRuntime(
         token: String,
         backoff: Backoff,
     ): SessionOutcome {
-        val finished = kotlinx.coroutines.CompletableDeferred<SessionOutcome>()
-        var openedAt = 0L
+        val finished = kotlinx.coroutines.CompletableDeferred<SessionOutcome>()
+        var openedAt = System.currentTimeMillis()
+        var opened = false
         lastMessageAt = System.currentTimeMillis()
         val socket = ZayaSocket(
             socketClient,
             "${Pairing.wsBase(base)}/ws/mobile?token=$token",
             object : SocketEvents {
-                override fun onOpen(socket: ZayaSocket) {
-                    openedAt = System.currentTimeMillis()
+                override fun onOpen(socket: ZayaSocket) {
+                    if (socket !== control) return
+                    opened = true
+                    openedAt = System.currentTimeMillis()
                     lastMessageAt = openedAt
                     _connection.value = ConnectionStatus(ConnectionPhase.ONLINE, "Connected")
                     sendHello(socket)
@@ -461,10 +486,24 @@ class ZayaRuntime(
                     // Wait for authenticated HELLO; old text is never replayed.
                 }
 
-                override fun onText(socket: ZayaSocket, text: String) {
-                    lastMessageAt = System.currentTimeMillis()
-                    val envelope = Envelope.parse(text) ?: return
-                    if (envelope.type == Protocol.Type.PONG) return
+                override fun onText(socket: ZayaSocket, text: String) {
+                    if (socket !== control) return
+                    lastMessageAt = System.currentTimeMillis()
+                    val envelope = Envelope.parse(text) ?: return
+                    if (envelope.type == Protocol.Type.PONG) return
+                    if (envelope.type == "pc.command.result") {
+                        val rid = envelope.payload.str("request_id", 200)
+                        synchronized(pcCommandWaiters) { pcCommandWaiters.remove(rid)?.complete(envelope.payload) }
+                        return
+                    }
+                    if (envelope.version != Protocol.VERSION) {
+                        _connection.value = ConnectionStatus(
+                            ConnectionPhase.INCOMPATIBLE,
+                            "That laptop speaks protocol ${envelope.version}; this app speaks ${Protocol.VERSION}",
+                        )
+                        socket.close(1000, "protocol version")
+                        return
+                    }
                     if (envelope.type == Protocol.Type.HELLO) {
                         serverInstance = envelope.payload.str("server_instance", 80)
                         deviceId = envelope.payload.str("device_id", 128)
@@ -536,16 +575,18 @@ class ZayaRuntime(
             }
         }
 
-        val outcome = try {
-            finished.await()
-        } finally {
-            watchdog.cancel()
+        val outcome = try {
+            finished.await()
+        } finally {
+            watchdog.cancel()
+            // Teardown must run even when collectLatest cancels this session
+            // (Reconnect / re-pair): otherwise the old socket leaks forever.
+            withContext(NonCancellable) { teardownSession() }
+        }
+        val lived = System.currentTimeMillis() - openedAt
+        if (opened && lived >= HEALTHY_SESSION_MILLIS && outcome !is SessionOutcome.Unauthorized) {
+            backoff.reset()
         }
-        val lived = System.currentTimeMillis() - openedAt
-        if (lived >= HEALTHY_SESSION_MILLIS && outcome !is SessionOutcome.Unauthorized) {
-            backoff.reset()
-        }
-        teardownSession()
         model.connectionLost(outcome.reasonForOwner())
         return outcome
     }
@@ -575,19 +616,35 @@ class ZayaRuntime(
                     // audio.start / audio.ping: liveness only, nothing to show.
                 }
 
-                override fun onFailure(socket: ZayaSocket, error: Throwable) {
-                    // Voice is best-effort: the control socket stays up and the
-                    // owner sees a mic/speaker note instead of a dead screen.
-                    model.setVoice(speakerActive = false, note = "Voice link is down")
-                }
-
-                override fun onClosed(socket: ZayaSocket, code: Int, reason: String) {
-                    model.setVoice(speakerActive = false)
+                override fun onOpen(socket: ZayaSocket) {
+                    voiceFailures = 0
+                }
+
+                override fun onFailure(socket: ZayaSocket, error: Throwable) {
+                    // Voice is best-effort: the control socket stays up and the
+                    // owner sees a mic/speaker note instead of a dead screen.
+                    model.setVoice(speakerActive = false, note = "Voice link is down")
+                    reopenVoiceIfCurrent(socket, base, token)
+                }
+
+                override fun onClosed(socket: ZayaSocket, code: Int, reason: String) {
+                    model.setVoice(speakerActive = false)
+                    reopenVoiceIfCurrent(socket, base, token)
                 }
             },
         )
-        voice = socket
-        socket.open()
+        voice = socket
+        socket.open()
+    }
+
+    /** A dropped voice socket reopens while its control generation lives. */
+    private fun reopenVoiceIfCurrent(old: ZayaSocket, base: String, token: String) {
+        if (voice !== old || control?.isOpen != true || voiceFailures >= 5) return
+        voiceFailures++
+        scope.launch {
+            delay(2_000L)
+            if (voice === old && control?.isOpen == true) openVoiceSocket(base, token)
+        }
     }
 
     val taskCoordinator: com.zaya.companion.action.TaskCoordinator get() = actionExecutor.taskCoordinator
@@ -1472,9 +1529,15 @@ class ZayaRuntime(
             "set_ringer_mode" -> com.zaya.companion.action.AndroidAction.SetRingerMode(
                 mode = args.optString("mode", "normal")
             )
-            "execute_pc_command" -> com.zaya.companion.action.AndroidAction.ExecutePcCommand(
-                command = args.optString("command", ""),
-                confirmed = false
+            "execute_pc_command" -> com.zaya.companion.action.AndroidAction.ExecutePcCommand(
+                command = args.optString("command", ""),
+                parameters = args.optJSONObject("parameters")?.let { obj ->
+                    buildMap {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) { val k = keys.next(); put(k, obj.opt(k)) }
+                    }
+                } ?: emptyMap(),
+                confirmed = args.optBoolean("confirmed", false)
             )
             "convert_currency" -> com.zaya.companion.action.AndroidAction.ConvertCurrency(
                 amount = args.optDouble("amount", 1.0),
@@ -1529,20 +1592,41 @@ class ZayaRuntime(
                             is com.zaya.companion.action.AndroidAction.ReplyToNotification -> pending.copy(confirmed = true,
                                 notificationKey = result.data["notification_key"]?.toString() ?: pending.notificationKey)
                             is com.zaya.companion.action.AndroidAction.SendWhatsAppMessage -> pending.copy(confirmed = true)
-                            is com.zaya.companion.action.AndroidAction.ExecutePcCommand -> pending.copy(confirmed = true)
-                            is com.zaya.companion.action.AndroidAction.WriteFile -> pending.copy(confirmed = true)
+                            is com.zaya.companion.action.AndroidAction.ExecutePcCommand -> pending.copy(confirmed = true)
+                            is com.zaya.companion.action.AndroidAction.WriteFile -> pending.copy(confirmed = true)
+                            is com.zaya.companion.action.AndroidAction.RememberMemory -> pending.copy(confirmed = true)
                             else -> pending
                         }
                         currentAction = confirmed
                         actionExecutor.execute(confirmed)
                     } else com.zaya.companion.action.ActionResult.cancelled("Phone action was declined or expired.")
                 }
-                if (action is com.zaya.companion.action.AndroidAction.ExecutePcCommand && result.status == com.zaya.companion.action.ActionResultStatus.SUCCESS) {
-                    val pcCmdMsg = JSONObject()
-                        .put("type", "pc.command")
-                        .put("payload", JSONObject().put("command", action.command).put("parameters", JSONObject(action.parameters)))
-                        .put("timestamp", System.currentTimeMillis() / 1000.0)
-                    socket.send(pcCmdMsg.toString())
+                if (action is com.zaya.companion.action.AndroidAction.ExecutePcCommand && result.status == com.zaya.companion.action.ActionResultStatus.SUCCESS) {
+                    // Relay to the laptop in the shape its handler reads
+                    // (top-level fields) and WAIT for pc.command.result:
+                    // success upstream must mean the PC actually ran it.
+                    val waiter = kotlinx.coroutines.CompletableDeferred<JSONObject>()
+                    synchronized(pcCommandWaiters) { pcCommandWaiters[requestId] = waiter }
+                    val sent = socket.send(JSONObject()
+                        .put("type", "pc.command")
+                        .put("command", action.command)
+                        .put("parameters", JSONObject(action.parameters))
+                        .put("request_id", requestId)
+                        .put("timestamp", System.currentTimeMillis() / 1000.0)
+                        .toString())
+                    val pcResult = if (sent) withTimeoutOrNull(30_000L) { waiter.await() } else null
+                    synchronized(pcCommandWaiters) { pcCommandWaiters.remove(requestId) }
+                    result = when {
+                        pcResult == null -> com.zaya.companion.action.ActionResult.failure(
+                            "PC command '${action.command}' was not confirmed by the laptop.",
+                            error = "pc_command_unconfirmed")
+                        pcResult.optBoolean("ok", false) -> com.zaya.companion.action.ActionResult.success(
+                            spoken = "PC ran '${action.command}'.",
+                            data = mapOf("command" to action.command, "relayed" to true))
+                        else -> com.zaya.companion.action.ActionResult.failure(
+                            "Laptop refused PC command '${action.command}'.",
+                            error = "pc_command_failed")
+                    }
                 }
                 if (System.currentTimeMillis() < expires * 1000 && control === socket) {
                     val report = JSONObject().put("type", Protocol.Control.ACTION_RESULT)

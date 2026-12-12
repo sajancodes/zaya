@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ReleaseItem } from '../data/releases';
 import { useReleases } from '../data/useReleases';
 
@@ -6,6 +6,8 @@ export const Releases: React.FC = () => {
   const {releases: RELEASES_DATA, loading} = useReleases();
   const [selectedPlatform, setSelectedPlatform] = useState<'ALL' | 'windows' | 'android' | 'linux'>('ALL');
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
+  const [failedSha, setFailedSha] = useState<string | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   if (loading && !RELEASES_DATA.length) return <section className="section container"><h1>Releases</h1><p>Loading published releases…</p></section>;
   if (!RELEASES_DATA.length) return <section className="section container"><h1>Releases</h1><p>No verified releases are available from the release service right now. Please try again later.</p></section>;
@@ -14,10 +16,17 @@ export const Releases: React.FC = () => {
     return r.platform === selectedPlatform;
   });
 
-  const handleCopy = (sha: string) => {
-    navigator.clipboard.writeText(sha);
-    setCopiedSha(sha);
-    setTimeout(() => setCopiedSha(null), 2000);
+  const handleCopy = async (sha: string) => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+    setFailedSha(null);
+    try {
+      await navigator.clipboard.writeText(sha);
+      setCopiedSha(sha);
+      copyTimer.current = setTimeout(() => setCopiedSha(null), 2000);
+    } catch {
+      setCopiedSha(null);
+      setFailedSha(sha);
+    }
   };
 
   return (
@@ -187,7 +196,7 @@ export const Releases: React.FC = () => {
                     fontWeight: 600
                   }}
                 >
-                  {copiedSha === rel.sha256 ? '✓ Copied' : 'Copy Hash'}
+                  {copiedSha === rel.sha256 ? '✓ Copied' : failedSha === rel.sha256 ? 'Copy failed — select manually' : 'Copy Hash'}
                 </button>
               </div>
             </article>

@@ -509,7 +509,12 @@ class HandSettingsPanel(QDialog):
         self.preview_thread = None
         if thread is not None:
             thread.stop()
-            thread.deleteLater()
+            # deleteLater on a still-running QThread aborts the process;
+            # defer deletion until the thread actually finishes.
+            if thread.isRunning():
+                thread.finished.connect(thread.deleteLater)
+            else:
+                thread.deleteLater()
 
     def showEvent(self, event):
         self._ensure_preview_thread()

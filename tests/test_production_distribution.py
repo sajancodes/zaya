@@ -486,6 +486,7 @@ def test_beta_windows_release_update_url(tmp_path, monkeypatch):
     app_dir = tmp_path / "app"
     app_dir.mkdir()
     (app_dir / "Zaya.exe").write_bytes(b"MZfakeexe")
+    (app_dir / "ZayaHandWorker.exe").write_bytes(b"MZfakeexe")
 
     out_dir = tmp_path / "out"
     out_dir.mkdir()

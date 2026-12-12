@@ -91,9 +91,11 @@ class ZayaSocket(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             isOpen = false
-            // A close code can also arrive as a failure with a response.
+            // A pre-accept close(4001) never arrives as a close code: the
+            // handshake fails with an HTTP status (403) instead. An HTTP
+            // status can never equal 4001, so map 401/403 to unauthorized.
             val code = response?.code ?: 0
-            if (code == SocketEvents.CLOSE_UNAUTHORIZED) {
+            if (code == 401 || code == 403) {
                 events.onClosed(this@ZayaSocket, SocketEvents.CLOSE_UNAUTHORIZED, "unauthorized")
             } else {
                 events.onFailure(this@ZayaSocket, t)

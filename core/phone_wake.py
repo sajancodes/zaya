@@ -49,13 +49,19 @@ def make_server(registry, launch=launch_desktop, address=('0.0.0.0', PORT)):
             if self.path != '/wake' or not allowed_peer(self.client_address[0]):
                 self.reply(403, {'ok': False, 'error': 'Paired tailnet phone required.'})
                 return
+            # Per-peer bucket: one noisy tailnet peer must not lock out the
+            # paired phone (this limiter runs pre-auth by necessity).
             now = time.monotonic()
-            while self.server.hits and now - self.server.hits[0] > 60:
-                self.server.hits.popleft()
-            if len(self.server.hits) >= 20:
+            hits = self.server.hits.setdefault(self.client_address[0], deque())
+            while hits and now - hits[0] > 60:
+                hits.popleft()
+            if len(hits) >= 20:
                 self.reply(429, {'ok': False, 'error': 'Please wait before calling again.'})
                 return
-            self.server.hits.append(now)
+            hits.append(now)
+            if len(self.server.hits) > 512:
+                for stale_ip in [ip for ip, dq in self.server.hits.items() if not dq]:
+                    self.server.hits.pop(stale_ip, None)
             try:
                 size = int(self.headers.get('Content-Length', '0'))
                 if not 0 < size <= 1024 or self.headers.get('Transfer-Encoding'):
@@ -80,7 +86,7 @@ def make_server(registry, launch=launch_desktop, address=('0.0.0.0', PORT)):
             self.reply(202, {'ok': True, 'state': outcome})
 
     server = HTTPServer(address, Handler)
-    server.hits = deque()
+    server.hits = {}
     return server
 
 
@@ -97,12 +103,20 @@ def install():
     if os.name != 'nt':
         raise OSError('Phone wake launcher currently requires Windows.')
     import subprocess
+    import sys as _sys
     import winreg
-    command = subprocess.list2cmdline([python_windowless(), str(ROOT / 'tools' / 'phone_wake.py')])
+    frozen = getattr(_sys, 'frozen', False)
+    if frozen:
+        # Frozen: Zaya.exe handles --phone-wake in its bootstrap; a .py path
+        # (and a sibling python.exe) does not exist in the install tree.
+        command = subprocess.list2cmdline([_sys.executable, '--phone-wake'])
+    else:
+        command = subprocess.list2cmdline([python_windowless(), str(ROOT / 'tools' / 'phone_wake.py')])
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Run') as key:
         winreg.SetValueEx(key, 'ZayaPhoneWake', 0, winreg.REG_SZ, command)
     if not healthy():
-        spawn_fixed([str(ROOT / 'tools' / 'phone_wake.py')], windowless=False)
+        spawn_fixed(['--phone-wake'] if frozen else [str(ROOT / 'tools' / 'phone_wake.py')],
+                    windowless=frozen)
         for _ in range(20):
             if healthy():
                 return

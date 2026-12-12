@@ -10,7 +10,7 @@ export class AssetManager {
   const id=part.geometry.asset_id!;
   if(!this.bundles.has(id)){
    const file=part.metadata.asset_file;if(file!=='model.glb'&&file!=='model.gltf')throw Error('Invalid asset manifest');
-   this.bundles.set(id,SceneLoader.LoadAssetContainerAsync(`/assets/${id}/`,file,this.scene).then(container=>{
+   const loading=SceneLoader.LoadAssetContainerAsync(`/assets/${id}/`,file,this.scene).then(container=>{
     container.addAllToScene();const result=new Map<string,Mesh>();
     const nodes=[...container.transformNodes,...container.meshes];
     for(const mesh of container.meshes){
@@ -26,7 +26,11 @@ export class AssetManager {
      wrapper.metadata={part_id:owner,zaya_node:node};result.set(owner,wrapper);
     }
     return result;
-   }));
+   });
+   // Evict a failed load so the next snapshot retries instead of re-awaiting
+   // the same rejected promise forever.
+   loading.catch(()=>{if(this.bundles.get(id)===loading)this.bundles.delete(id);});
+   this.bundles.set(id,loading);
   }
   const map=await this.bundles.get(id)!;const mesh=map.get(part.id);if(!mesh)throw Error('Asset semantic node was not loaded');return mesh;
  }

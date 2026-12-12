@@ -43,4 +43,6 @@ def test_linux_state_paths_leave_bundled_resources_read_only(tmp_path, monkeypat
     assert runtime_paths.mutable_path(asset) == asset
     monkeypatch.setattr(sys, 'platform', 'win32')
     legacy = resources / 'memory' / 'conversation.db'
-    assert runtime_paths.mutable_path(legacy) == legacy
+    # Frozen always redirects mutable state to the user-data dir (no
+    # writable-install-tree split-brain on Windows either).
+    assert runtime_paths.mutable_path(legacy) == tmp_path / 'userdata' / 'memory' / 'conversation.db'

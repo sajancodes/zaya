@@ -24,6 +24,7 @@ from .desktop_controller import DesktopController, get_foreground_info
 class HandController:
     def __init__(self):
         self.lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
         self.mode = InteractionMode.DISABLED
         self.engine = GestureEngine()
         self.keyboard = VirtualKeyboard(self._inject)
@@ -212,6 +213,7 @@ class HandController:
     def stop(self):
         with self.lock:
             self.mode = InteractionMode.DISABLED
+            self.keyboard_visible = False
             self.modifiers.clear()
             self.keyboard.reset()
             self.desktop.on_tracking_lost()
@@ -231,8 +233,19 @@ class HandController:
         requested = InteractionMode(mode)
         if requested not in (InteractionMode.NAVIGATION, InteractionMode.KEYBOARD, InteractionMode.SPATIAL, InteractionMode.SELECTION):
             raise ValueError("Choose a supported interaction mode.")
+        # Validate + compute BEFORE any mutation (and before the same-mode
+        # early return, so re-setting KEYBOARD with new sensitivity applies).
+        new_calibration = None
+        if sensitivity is not None:
+            if not (sensitivity > 0):
+                raise ValueError("Sensitivity must be positive.")
+            if requested == InteractionMode.KEYBOARD:
+                from .calibration import Calibration
+                new_calibration = Calibration(press=0.2 / sensitivity, release=0.07 / sensitivity, min_velocity=0.8 / sensitivity)
         with self.lock:
             old_mode = self.mode
+            if new_calibration is not None:
+                self.keyboard.config = new_calibration
             if old_mode == requested:
                 return
             self.desktop.on_tracking_lost()
@@ -244,9 +257,6 @@ class HandController:
                 update_passive_overlay({"visible": False, "mode": "virtual_keyboard"})
             if requested == InteractionMode.KEYBOARD:
                 self.keyboard_visible = True
-                if sensitivity is not None:
-                    from .calibration import Calibration
-                    self.keyboard.config = Calibration(press=0.2 / sensitivity, release=0.07 / sensitivity, min_velocity=0.8 / sensitivity)
                 from core.ghost_overlay import update_passive_overlay
                 update_passive_overlay({"visible": True, "mode": "virtual_keyboard"})
             self.mode = requested
@@ -259,21 +269,31 @@ class HandController:
         requested = InteractionMode(mode)
         if requested not in (InteractionMode.NAVIGATION, InteractionMode.KEYBOARD, InteractionMode.SPATIAL, InteractionMode.SELECTION):
             raise ValueError("Choose a supported interaction mode.")
-        with self.lock:
-            if self.tracker.state == "ACTIVE" and self.last_start and self.last_start[2] == int(device):
-                self.set_mode(requested, sensitivity)
-                return
-        self.stop()
-        with self.lock:
-            self.mode = requested
-            from .calibration import Calibration
-            self.keyboard.config = Calibration(press=0.2 / sensitivity, release=0.07 / sensitivity, min_velocity=0.8 / sensitivity)
-            try:
-                self.tracker.start(model_path, device, fps, mirror, confidence)
-                self.last_start = (model_path, mode, device, fps, mirror, confidence, sensitivity)
-            except Exception:
-                self.mode = InteractionMode.DISABLED
-                raise
+        if not (sensitivity > 0):
+            raise ValueError("Sensitivity must be positive.")
+        from .calibration import Calibration
+        calibration = Calibration(press=0.2 / sensitivity, release=0.07 / sensitivity, min_velocity=0.8 / sensitivity)
+        # Serialize the whole check -> stop -> start sequence: two racing
+        # start() calls must not interleave into (winner ACTIVE, mode DISABLED).
+        with self._lifecycle_lock:
+            with self.lock:
+                ls = self.last_start
+                if (self.tracker.state == "ACTIVE" and ls and ls[0] == model_path
+                        and ls[2] == int(device) and ls[3] == fps and ls[4] == mirror
+                        and ls[5] == confidence):
+                    # Tracker params unchanged: mode/sensitivity apply in place.
+                    self.set_mode(requested, sensitivity)
+                    return
+            self.stop()
+            with self.lock:
+                self.mode = requested
+                self.keyboard.config = calibration
+                try:
+                    self.tracker.start(model_path, device, fps, mirror, confidence)
+                    self.last_start = (model_path, mode, device, fps, mirror, confidence, sensitivity)
+                except Exception:
+                    self.mode = InteractionMode.DISABLED
+                    raise
         if timeout:
             self.tracker.wait_active(timeout)
 

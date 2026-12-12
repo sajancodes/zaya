@@ -44,6 +44,16 @@ except Exception:
 BASE_DIR    = Path(__file__).resolve().parent.parent
 STATIC_DIR  = Path(__file__).parent / "static"
 PORT        = 8000
+
+
+def _mutable_config_dir() -> Path:
+    """Config dir that follows frozen installs to %LOCALAPPDATA%\\Zaya
+    (dev keeps the repo config dir via mutable_path's non-frozen path)."""
+    try:
+        from core.runtime_paths import mutable_path
+        return mutable_path(BASE_DIR / "config")
+    except Exception:
+        return BASE_DIR / "config"
 MAX_UPLOAD_MB = 500
 
 
@@ -67,7 +77,7 @@ UPLOADS_DIR = _make_uploads_dir()
 def _get_gemini_key() -> str | None:
     try:
         import json as _json
-        with open(BASE_DIR / "config" / "api_keys.json", "r", encoding="utf-8") as f:
+        with open(_mutable_config_dir() / "api_keys.json", "r", encoding="utf-8") as f:
             return _json.load(f).get("gemini_api_key")
     except Exception:
         return None
@@ -86,7 +96,7 @@ def _dashboard_https_setting() -> str:
     """
     try:
         import json as _json
-        with open(BASE_DIR / "config" / "api_keys.json", "r", encoding="utf-8") as f:
+        with open(_mutable_config_dir() / "api_keys.json", "r", encoding="utf-8") as f:
             value = _json.load(f).get("dashboard_https", "auto")
     except Exception:
         return "auto"
@@ -362,7 +372,7 @@ def _ensure_certs() -> bool:
     Returns True when a usable pair exists afterwards; False leaves the caller on
     plain HTTP, which still works — the QR code simply encodes http:// instead.
     """
-    certs = BASE_DIR / "config" / "certs"
+    certs = _mutable_config_dir() / "certs"
     key_p = certs / "zaya.key"
     crt_p = certs / "zaya.crt"
     if key_p.exists() and crt_p.exists():
@@ -453,6 +463,7 @@ class DashboardServer:
         self._token_aes_keys: dict[str, bytes] = {} # auth_token → derived AES key
         self._aes_cache:  dict[str, bytes]= {}   # cache_key → AES bytes
         self._clients: set[WebSocket]     = set()
+        self._phone_audio_clients: set[WebSocket] = set()
         self._history: list[dict]         = []
         self._command_queue               = asyncio.Queue(maxsize=64)
         self._wake_callback               = None
@@ -503,9 +514,12 @@ class DashboardServer:
 
     def new_pairing_keys(self, expiry_secs: int = 600) -> tuple[str, str]:
         """Generate a short typed PIN (for manual/Android entry) and a >=128-bit secret (for QR auto-login)."""
+        # Supersede every previously minted pair: only the newest QR/PIN the
+        # owner is looking at stays valid, so repeated presses of Remote
+        # Control cannot accumulate live guessing surface.
+        self._pending_keys.clear()
+        self._key_links.clear()
         now = time.time()
-        self._pending_keys = {k: v for k, v in self._pending_keys.items() if v > now}
-        self._key_links = {k: v for k, v in self._key_links.items() if k in self._pending_keys}
         pin = ''.join(secrets.choice(_KEY_CHARS) for _ in range(6))
         # 32 urlsafe bytes = 256 bits entropy (>=128 bits required)
         qr_secret = secrets.token_urlsafe(32)
@@ -535,7 +549,7 @@ class DashboardServer:
     def _ssl_enabled() -> bool:
         if _dashboard_https_setting() == "off":
             return False
-        certs = BASE_DIR / "config" / "certs"
+        certs = _mutable_config_dir() / "certs"
         return (certs / "zaya.key").exists() and (certs / "zaya.crt").exists()
 
     def get_url(self) -> str:
@@ -640,9 +654,18 @@ class DashboardServer:
         async def login(req: Request):
             client_ip = req.client.host if req.client else "unknown"
             if not self._login_limiter.allow(client_ip):
-                return JSONResponse({"ok": False, "error": "Too many login attempts. Please wait a minute."},
+                return JSONResponse({"ok": False, "error": "Too many login attempts. Please wait a minute.",
+                                     "retry_after": self._login_limiter.retry_after(client_ip)},
                                     status_code=429)
-            body    = await req.json()
+            _cl = req.headers.get("content-length", "")
+            if _cl.isdigit() and int(_cl) > 65536:
+                return JSONResponse({"ok": False, "error": "Request too large"}, status_code=413)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "Invalid request"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "error": "Invalid request"}, status_code=400)
             entered = str(body.get("pin", "")).strip().upper()
             now     = time.time()
             if self._consume_key(entered):
@@ -651,7 +674,7 @@ class DashboardServer:
                 self._tokens[tok] = now + 86400.0
                 self._token_keys[tok] = entered
                 self._token_salts[tok] = salt
-                self._token_aes_keys[tok] = _derive_key(entered, salt)
+                self._token_aes_keys[tok] = await asyncio.to_thread(_derive_key, entered, salt)
                 if self._connect_callback:
                     self._connect_callback()
                 asyncio.create_task(self.broadcast(
@@ -697,7 +720,7 @@ class DashboardServer:
             self._tokens[tok] = now + 86400.0
             self._token_keys[tok] = key
             self._token_salts[tok] = salt
-            self._token_aes_keys[tok] = _derive_key(key, salt)
+            self._token_aes_keys[tok] = await asyncio.to_thread(_derive_key, key, salt)
             dev_tok, device_id = self._pair_browser_device(key)
 
             if self._connect_callback:
@@ -739,13 +762,19 @@ class DashboardServer:
             trusted yesterday reconnects by itself after the laptop reboots."""
             client_ip = req.client.host if req.client else "unknown"
             if not self._login_limiter.allow(client_ip):
-                return JSONResponse({"ok": False, "error": "Too many attempts. Please wait a minute."}, status_code=429)
+                return JSONResponse({"ok": False, "error": "Too many attempts. Please wait a minute.",
+                                     "retry_after": self._login_limiter.retry_after(client_ip)}, status_code=429)
+            _cl = req.headers.get("content-length", "")
+            if _cl.isdigit() and int(_cl) > 65536:
+                return JSONResponse({"ok": False}, status_code=413)
             try:
                 body = await req.json()
             except Exception:
                 return JSONResponse({"ok": False}, status_code=400)
-            dev_tok  = (body.get("device_token") or "").strip()
-            device_id = (body.get("device_id") or "").strip()
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False}, status_code=400)
+            dev_tok  = str(body.get("device_token") or "").strip()
+            device_id = str(body.get("device_id") or "").strip()
             if not dev_tok:
                 return JSONResponse({"ok": False}, status_code=401)
 
@@ -763,7 +792,7 @@ class DashboardServer:
             self._tokens[tok] = time.time() + 86400.0
             self._token_keys[tok] = session_key
             self._token_salts[tok] = salt
-            self._token_aes_keys[tok] = _derive_key(session_key, salt)
+            self._token_aes_keys[tok] = await asyncio.to_thread(_derive_key, session_key, salt)
             if self._connect_callback:
                 self._connect_callback()
             asyncio.create_task(self.broadcast(
@@ -809,13 +838,27 @@ class DashboardServer:
                 logger.warning("Device registry revoke_all failed: %s", error)
             if self._mobile:
                 await self._mobile.revoke_all()
+            # Established sockets must die with their tokens: close every
+            # authenticated dashboard/phone-audio socket now.
+            for ws in list(self._clients) + list(self._phone_audio_clients):
+                try:
+                    await ws.close(code=4001)
+                except Exception:
+                    pass
+            self._clients.clear()
+            self._phone_audio_clients.clear()
             return JSONResponse({"ok": True, "revoked": count})
 
         @app.post("/api/command")
         async def command(req: Request):
             if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            body  = await req.json()
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"error": "Malformed JSON body"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object body required"}, status_code=400)
             token = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
             enc   = body.get("enc", "")
             if enc:
@@ -825,13 +868,18 @@ class DashboardServer:
             else:
                 if token in self._token_keys:
                     return JSONResponse({"error": "Encrypted command required for secure session"}, status_code=400)
-                text = (body.get("text") or "").strip()
-            if text:
-                self.submit_remote_command(text, source="dashboard",
-                                           request_id=str(body.get("request_id") or ""))
-                if self._wake_callback:
-                    self._wake_callback()
-            return JSONResponse({"ok": True})
+                text = str(body.get("text") or "").strip()
+            if not text:
+                return JSONResponse({"error": "Empty command"}, status_code=400)
+            cmd, outcome = self.submit_remote_command(
+                text, source="dashboard", request_id=str(body.get("request_id") or ""))
+            if outcome == "rejected":
+                return JSONResponse({"error": "Command rejected: duplicate request id or Zaya busy",
+                                     "request_id": getattr(cmd, "request_id", "")}, status_code=409)
+            if self._wake_callback:
+                self._wake_callback()
+            return JSONResponse({"ok": True, "status": outcome, "duplicate": outcome == "duplicate",
+                                 "request_id": getattr(cmd, "request_id", "")})
 
         @app.post("/api/wake")
         async def wake_ep(req: Request):
@@ -850,12 +898,22 @@ class DashboardServer:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
+            self._phone_audio_clients.add(websocket)
             asyncio.create_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
             try:
                 while True:
                     data = await websocket.receive_bytes()
+                    if not _valid_token(tok):
+                        try:
+                            await websocket.close(code=4001)
+                        except Exception:
+                            pass
+                        break
+                    if len(data) > 1_000_000:
+                        self._phone_audio_dropped += 1
+                        continue
                     try:
                         self._phone_audio_queue.put_nowait(
                             {"data": data, "mime_type": "audio/pcm"}
@@ -866,7 +924,10 @@ class DashboardServer:
                         self._phone_audio_dropped += 1
             except WebSocketDisconnect:
                 pass
+            except Exception:
+                pass
             finally:
+                self._phone_audio_clients.discard(websocket)
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
@@ -975,9 +1036,29 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_json()
+                    if not _valid_token(tok):
+                        try:
+                            await websocket.close(code=4001)
+                        except Exception:
+                            pass
+                        break
+                    if not isinstance(data, dict):
+                        continue
                     if data.get("type") == "command":
                         enc = data.get("enc", "")
-                        t   = self._decrypt(tok, enc) if enc else (data.get("text") or "").strip()
+                        if enc:
+                            t = self._decrypt(tok, enc)
+                        elif tok in self._token_keys:
+                            # Same policy as POST /api/command: secure
+                            # sessions must send encrypted commands.
+                            try:
+                                await websocket.send_json(
+                                    {"type": "error", "text": "Encrypted command required for secure session"})
+                            except Exception:
+                                pass
+                            continue
+                        else:
+                            t = str(data.get("text") or "").strip()
                         if t:
                             self.submit_remote_command(
                                 t, source="dashboard",
@@ -1015,6 +1096,8 @@ class DashboardServer:
         the Android app. Returns (command, 'accepted' | 'duplicate' | 'rejected').
         """
         from core.remote_commands import get_gate
+        # Same text bound the mobile protocol enforces (LIMITS['text']).
+        text = str(text or "")[:4000]
         command, outcome = get_gate().submit(text, request_id=request_id, source=source,
                                             trust="authenticated_remote_owner")
         if outcome != 'accepted' or command is None:
@@ -1035,12 +1118,13 @@ class DashboardServer:
         """Second HTTPS server on PORT+1 sharing the same app and in-memory state.
         Chrome HTTPS-upgrades any bare IP:PORT the user types, so this port also needs TLS.
         User types IP:8001 → Chrome tries https → self-signed cert warning → accept once → done."""
-        ssl_key  = BASE_DIR / "config" / "certs" / "zaya.key"
-        ssl_cert = BASE_DIR / "config" / "certs" / "zaya.crt"
+        ssl_key  = _mutable_config_dir() / "certs" / "zaya.key"
+        ssl_cert = _mutable_config_dir() / "certs" / "zaya.crt"
         asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT + 1)
         cfg = uvicorn.Config(
             self.app, host="0.0.0.0", port=PORT + 1, log_level="warning",
             ssl_keyfile=str(ssl_key), ssl_certfile=str(ssl_cert),
+            ws_max_size=8_388_608,
         )
         print(f"[Dashboard] Manual entry:  {self._ip}:{PORT + 1}  (type in browser, accept cert once)")
         try:
@@ -1073,14 +1157,15 @@ class DashboardServer:
             _ensure_certs()
 
         use_ssl  = self._ssl_enabled()
-        ssl_key  = BASE_DIR / "config" / "certs" / "zaya.key"
-        ssl_cert = BASE_DIR / "config" / "certs" / "zaya.crt"
+        ssl_key  = _mutable_config_dir() / "certs" / "zaya.key"
+        ssl_cert = _mutable_config_dir() / "certs" / "zaya.crt"
 
         if use_ssl:
-            asyncio.create_task(self._serve_alias())
+            self._alias_task = asyncio.create_task(self._serve_alias())
 
         cfg = uvicorn.Config(
             self.app, host="0.0.0.0", port=PORT, log_level="warning",
+            ws_max_size=8_388_608,
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)} if use_ssl else {}),
         )
 
@@ -1088,4 +1173,14 @@ class DashboardServer:
         print(f"[Dashboard] {proto}://{self._ip}:{PORT}")
         print("[Dashboard] Press 'Remote Control' in Zaya UI to get the QR code.")
         print("[Dashboard] Android companion: enter this address and the same pairing key.")
-        await uvicorn.Server(cfg).serve()
+        try:
+            await uvicorn.Server(cfg).serve()
+        finally:
+            task = getattr(self, "_alias_task", None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self._alias_task = None

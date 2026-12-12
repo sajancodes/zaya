@@ -167,9 +167,14 @@ class HandTracker:
             if camera is not None:
                 camera.release()
             self.latest_frame=None
-            self.callback(())
+            # Terminal state BEFORE the final callback, and never let a
+            # callback exception strand the tracker at ACTIVE.
             if self.state != 'ERROR':
                 self.state = 'OFF'
+            try:
+                self.callback(())
+            except Exception:
+                pass
 
     def _run_isolated(self,runtime,model_path,device,fps,mirror,confidence):
         previous={}
@@ -238,16 +243,25 @@ class HandTracker:
             if self.child:
                 if self.child.poll() is None:
                     self.child.terminate()
-                self.child.wait(timeout=5)
+                try:
+                    self.child.wait(timeout=5)
+                except Exception:
+                    try:
+                        self.child.kill()
+                    except Exception:
+                        pass
                 for stream in (self.child.stdin,self.child.stdout,self.child.stderr):
                     if stream:
                         try:
                             stream.close()
                         except Exception:
                             pass
-            self.callback(())
             if self.state!='ERROR' and not self.stop_event.is_set():
                 self.state='OFF'
+            try:
+                self.callback(())
+            except Exception:
+                pass
 
     def jpeg_snapshot(self):
         """Explicit one-shot only; no image leaves the worker by default."""
@@ -267,13 +281,17 @@ class HandTracker:
             return None
         if not self.child:
             return self.jpeg_snapshot()
-        with self.frame_lock:
-            self.pending_frame=uuid.uuid4().hex;self.frame_result=None;self.frame_event.clear()
-            try:
-                self.child.stdin.write('capture '+self.pending_frame+'\n');self.child.stdin.flush()
-                self.frame_event.wait(timeout)
-                return self.frame_result
-            except (OSError,ValueError):
-                return None
-            finally:
-                self.pending_frame='';self.frame_result=None
+        # Lock acquisition is timeout-bounded too: a preview caller with a
+        # short timeout must not block behind another capture indefinitely.
+        if not self.frame_lock.acquire(timeout=timeout):
+            return None
+        self.pending_frame=uuid.uuid4().hex;self.frame_result=None;self.frame_event.clear()
+        try:
+            self.child.stdin.write('capture '+self.pending_frame+'\n');self.child.stdin.flush()
+            self.frame_event.wait(timeout)
+            return self.frame_result
+        except (OSError,ValueError):
+            return None
+        finally:
+            self.pending_frame='';self.frame_result=None
+            self.frame_lock.release()

@@ -96,6 +96,18 @@ assets_dir = REPO_ROOT / 'assets'
 if assets_dir.is_dir():
     datas.append((str(assets_dir), 'assets'))
 
+# The phone dashboard is part of the shipped app: without its static pages
+# the frozen DashboardServer dies on _read("login.html") and remote access
+# is silently disabled. Tools scripts are launched as files by the
+# phone-wake installer and the coding live viewer (see main.py bootstrap).
+dashboard_static = REPO_ROOT / 'dashboard' / 'static'
+if dashboard_static.is_dir():
+    datas.append((str(dashboard_static), 'dashboard/static'))
+for tool_script in ('phone_wake.py', 'opencode_live_terminal.py'):
+    tool_path = REPO_ROOT / 'tools' / tool_script
+    if tool_path.is_file():
+        datas.append((str(tool_path), 'tools'))
+
 version_json = REPO_ROOT / 'version.json'
 if version_json.is_file():
     datas.append((str(version_json), '.'))

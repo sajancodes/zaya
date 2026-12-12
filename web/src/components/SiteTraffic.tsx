@@ -24,7 +24,7 @@ function Breakdown({title,rows,label}:{title:string; rows:Row[]; label:string}) 
   return <article className="card"><h3>{title}</h3>{rows.length ? <table className="data-table"><thead><tr><th>{label}</th><th>Count</th></tr></thead><tbody>{rows.slice(0,10).map(row=><tr key={row.label}><td>{row.label}</td><td>{number(row.count)}</td></tr>)}</tbody></table> : <p>No consented activity recorded yet.</p>}{rows.length>10 && <p>Top 10 shown. Export CSV for all rows.</p>}</article>;
 }
 
-export const SiteTraffic:React.FC = () => {
+export const SiteTraffic:React.FC<{onUnauthorized?:()=>void}> = ({onUnauthorized}) => {
   const [days,setDays] = useState(30);
   const [revision,setRevision] = useState(0);
   const [data,setData] = useState<Report|null>(null);
@@ -34,7 +34,7 @@ export const SiteTraffic:React.FC = () => {
     const controller = new AbortController();
     setLoading(true);setError('');setData(null);
     fetch(`/api/admin/site-analytics?days=${days}`,{signal:controller.signal})
-      .then(response=>{if(!response.ok) throw new Error(response.status===401 ? 'Your session expired. Sign out and sign in again.' : 'Website reports are unavailable. Retry in a moment.'); return response.json();})
+      .then(response=>{if(response.status===401) onUnauthorized?.(); if(!response.ok) throw new Error(response.status===401 ? 'Your session expired. Sign out and sign in again.' : 'Website reports are unavailable. Retry in a moment.'); return response.json();})
       .then(setData).catch(err=>{if(err.name!=='AbortError')setError(err.message);})
       .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     return ()=>controller.abort();

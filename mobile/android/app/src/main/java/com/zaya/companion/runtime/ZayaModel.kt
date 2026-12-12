@@ -167,6 +167,12 @@ class ZayaModel(
                 emptyList()
             }
 
+            Protocol.Type.SYSTEM_OUTPUT -> {
+                val target = payload.str("target", 40)
+                if (target in Protocol.Output.TARGETS) _outputTarget.value = target
+                emptyList()
+            }
+
             Protocol.Type.WARNING -> {
                 val text = payload.str("text", Protocol.MAX_DETAIL)
                 if (text.isEmpty()) return emptyList()

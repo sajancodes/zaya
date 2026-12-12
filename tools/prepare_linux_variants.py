@@ -58,9 +58,14 @@ def prepare(app: Path, output: Path):
     assert_clean_payload(app)
     if any(char in str(output) for char in '\n\r%'):
         raise ValueError('RPM build paths cannot contain newlines or percent signs.')
-    version = json.loads((ROOT / 'version.json').read_text(encoding="utf-8"))['version']
-    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-        raise ValueError('RPM variants require a numeric canonical version.')
+    _canonical = json.loads((ROOT / 'version.json').read_text(encoding="utf-8"))
+    version = _canonical['version']
+    channel = str(_canonical.get('channel') or 'beta')
+    if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
+        raise ValueError('Invalid canonical Linux version.')
+    # RPM Version cannot contain '-'; '~' is the prerelease separator (same
+    # de-hyphenation the deb builder applies).
+    rpm_version = version.replace('-', '~', 1)
     output.mkdir(parents=True, exist_ok=True)
     artifacts = [output / 'Zaya.rpm', output / 'Zaya-linux-x86_64.tar.gz']
     if any(path.exists() for path in [*artifacts, output / 'linux-variants.json']):
@@ -90,10 +95,10 @@ def prepare(app: Path, output: Path):
 %global debug_package %{{nil}}
 %global _binary_payload w3.zstdio
 Name: zaya
-Version: {version}
-Release: 0.beta.2
+Version: {rpm_version}
+Release: 0.{channel}.2
 Summary: Zaya desktop AI assistant (experimental Linux beta)
-License: CC-BY-NC-4.0
+License: MIT
 URL: https://zayaxyz.vercel.app
 Packager: Sajan Rai <ab4290025@gmail.com>
 BuildArch: x86_64
@@ -131,7 +136,7 @@ cp -a {shlex.quote(str(payload))}/. "%{{buildroot}}/"
         info = clean_metadata(tarfile.TarInfo('Zaya/LINUX-PORTABLE-README.txt'))
         info.size, info.mode = len(data), 0o644
         archive.addfile(info, io.BytesIO(data))
-    manifest = {'version': version, 'channel': 'beta', 'architecture': 'x86_64',
+    manifest = {'version': version, 'channel': channel, 'architecture': 'x86_64',
                 'minimum_glibc': '2.35', 'public_release_verified': False, 'artifacts': []}
     for artifact in artifacts:
         with artifact.open('rb') as stream:
