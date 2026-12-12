@@ -286,6 +286,7 @@ class MissionSupervisor:
         self._lock = threading.RLock()
         self._missions: dict[str, Mission] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._recovering: set[str] = set()
         self._load()
 
     @staticmethod
@@ -331,7 +332,73 @@ class MissionSupervisor:
                 logger.error("Corrupt or invalid missions.json at %s: %s", self._path, e)
                 # Keep existing in-memory state or fresh store if unreadable
 
-    def _save(self) -> None:
+    @staticmethod
+    def _restart_safe(step: dict[str, Any]) -> bool:
+        params = step.get("parameters", {})
+        if not isinstance(params, dict) or set(params) - {"action"}:
+            return False
+        if step.get("tool") == "runtime_status":
+            return params.get("action", "summary") in (
+                "summary", "active_tasks", "recent_tasks", "failures", "waiting",
+            )
+        return step.get("tool") == "system_diagnostics" and params.get("action") in (
+            "battery", "hardware", "bottleneck",
+        )
+
+    def recover_interrupted(self) -> int:
+        """Resume only local, read-only work. Never infer approval from the journal."""
+        from core.task_runtime import get_runtime
+        resumed = 0
+        with self._lock:
+            for mission in list(self._missions.values()):
+                if (mission.status != "interrupted" or mission.pending_confirmation
+                        or mission.trust_level != TRUST_LOCAL_OWNER or not mission.steps):
+                    continue
+                for step in mission.steps:
+                    if step.get("status") != "running":
+                        continue
+                    request_id = step.get("request_id")
+                    cached = get_runtime().cached(request_id) if request_id else None
+                    if cached and cached.status == "success":
+                        step.update(status="completed", result=cached.summary[:2000], error="")
+                    elif self._restart_safe(step):
+                        step["status"] = "pending"
+                    else:
+                        mission.error = "Action outcome unknown after restart. Check the result before starting a new mission."
+                if not all(step.get("status") == "completed" or (
+                        step.get("status") == "pending" and self._restart_safe(step)
+                        and self.validate_step(step, mission.goal)[0]
+                ) for step in mission.steps):
+                    self._save()
+                    continue
+                mission.status = "running"
+                mission.error = ""
+                mission.updated_at = self._clock()
+                self._recovering.add(mission.id)
+                if not self._save():
+                    mission.status = "interrupted"
+                    self._recovering.discard(mission.id)
+                    continue
+                event = threading.Event()
+                self._cancel_events[mission.id] = event
+                self._spawn_worker(mission.id, event, mission.trust_level)
+                resumed += 1
+        return resumed
+
+    def _checkpoint_step(self, mission: Mission, step: dict[str, Any]) -> bool:
+        step["request_id"] = f"mission-{uuid.uuid4().hex}"
+        step["status"] = "running"
+        mission.current_step = step["id"]
+        mission.updated_at = self._clock()
+        if self._save():
+            return True
+        step["status"] = "pending"
+        mission.status = "paused"
+        mission.error = "Could not save the checkpoint. No action was dispatched."
+        self._emit_progress(mission, "paused", mission.error)
+        return False
+
+    def _save(self) -> bool:
         with self._lock:
             try:
                 self._prune_history()
@@ -340,10 +407,15 @@ class MissionSupervisor:
                 payload = {
                     "missions": [asdict(m) for m in self._missions.values()]
                 }
-                tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                with tmp_path.open("w", encoding="utf-8") as stream:
+                    json.dump(payload, stream, indent=2, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 tmp_path.replace(self._path)
+                return True
             except Exception as e:
-                logger.debug("Failed to save missions to %s: %s", self._path, e)
+                logger.error("Failed to save missions to %s: %s", self._path, e)
+                return False
 
     def _prune_history(self, keep: int = MAX_HISTORY_MISSIONS) -> None:
         """Keep 100-200 missions, preserving unfinished/interrupted missions."""
@@ -363,6 +435,11 @@ class MissionSupervisor:
 
     def plan_mission(self, goal: str) -> tuple[list[dict[str, Any]], list[str]]:
         """Decompose an owner request into bounded steps and verification checks."""
+        if goal.casefold().strip(" .!?") == "check system health":
+            return [
+                asdict(MissionStep(1, "Measure CPU and memory", "system_diagnostics", {"action": "hardware"})),
+                asdict(MissionStep(2, "Check failed tasks", "runtime_status", {"action": "failures"})),
+            ], ["health readings collected"]
         allowed_scopes = classify_goal_scope(goal)
         allowed_tool_list = sorted([t for t in MISSION_ALLOWED_TOOLS if TOOL_OPERATION_CLASSES.get(t, set()) & allowed_scopes])
 
@@ -371,6 +448,8 @@ class MissionSupervisor:
             "Decompose the given user goal into a concise, ordered execution plan. "
             f"You may ONLY choose tools from this exact allowed list: {allowed_tool_list}. "
             f"Provide at most {MAX_STEPS} concrete steps and at most {MAX_CHECKS} verification checks. "
+            "Use only observable checks in these forms: file exists: <path>, file nonempty: <path>, "
+            "directory exists: <path>, process <name> running. Return an empty checks list when none apply. "
             "Never invent tools outside the allowed list. Every step must have a non-empty tool. "
             "For each step specify: id (1-based integer), description, tool (must be from allowed list), parameters (dict). "
             "Return JSON only: {\"steps\": [{\"id\": 1, \"description\": \"...\", \"tool\": \"...\", \"parameters\": {}}], "
@@ -402,9 +481,6 @@ class MissionSupervisor:
                 for c in raw_checks[:MAX_CHECKS]:
                     if isinstance(c, str) and c.strip():
                         checks.append(c.strip()[:300])
-
-        if not checks:
-            checks = ["Verify primary goal execution outcome."]
 
         return steps, checks
 
@@ -457,7 +533,10 @@ class MissionSupervisor:
                 raise RuntimeError("Mission request ended before dispatch.")
             self._missions[mission_id] = mission
             self._cancel_events[mission_id] = cancel_event
-            self._save()
+            if not self._save():
+                self._missions.pop(mission_id)
+                self._cancel_events.pop(mission_id)
+                raise RuntimeError("Mission checkpoint unavailable. No steps dispatched.")
 
         self._emit_progress(mission, "started", f"{len(mission.steps)} planned steps")
         self._spawn_worker(mission_id, cancel_event, caller_trust)
@@ -474,6 +553,8 @@ class MissionSupervisor:
                                                  "waiting_external", "interrupted", "failed", "cancelled",
                                                  "completed", "completed_unverified"):
                 return
+            if any(step.get("status") == "running" for step in mission.steps):
+                return
             step_to_run = None
             for s in mission.steps:
                 if s["status"] == "pending":
@@ -483,10 +564,8 @@ class MissionSupervisor:
                         return
                     s['attempts'] = int(s.get('attempts', 0)) + 1
                     step_to_run = s
-                    s["status"] = "running"
-                    mission.current_step = s["id"]
-                    mission.updated_at = self._clock()
-                    self._save()
+                    if not self._checkpoint_step(mission, s):
+                        return
                     break
 
         if step_to_run is None:
@@ -510,7 +589,12 @@ class MissionSupervisor:
         tool_name = step_to_run["tool"]
         params = step_to_run.get("parameters", {})
 
-        result, needs_confirm = self._execute_step_via_operator(tool_name, params, mission.goal, caller_trust)
+        if cancel_event.is_set():
+            return
+        result, needs_confirm = self._execute_step_via_operator(
+            tool_name, params, mission.goal, caller_trust, step_to_run["request_id"])
+        if cancel_event.is_set():
+            return
 
         if needs_confirm:
             with self._lock:
@@ -574,7 +658,7 @@ class MissionSupervisor:
             mission = self._missions.get(mission_id)
             if mission:
                 success = status == "success"
-                unverified = status == "partial"
+                unverified = status in {"partial", "unverified"}
                 for s in mission.steps:
                     if s["id"] == step_id:
                         s["status"] = "completed" if success else ("unverified" if unverified else "failed")
@@ -622,6 +706,10 @@ class MissionSupervisor:
 
                 step_to_run = None
                 with self._lock:
+                    if mission.status != "running" or cancel_event.is_set():
+                        return
+                    if any(step.get("status") == "running" for step in mission.steps):
+                        return
                     for s in mission.steps:
                         if s["status"] == "pending":
                             if int(s.get('attempts', 0)) >= MAX_STEP_ATTEMPTS:
@@ -630,10 +718,8 @@ class MissionSupervisor:
                                 return
                             s['attempts'] = int(s.get('attempts', 0)) + 1
                             step_to_run = s
-                            s["status"] = "running"
-                            mission.current_step = s["id"]
-                            mission.updated_at = self._clock()
-                            self._save()
+                            if not self._checkpoint_step(mission, s):
+                                return
                             break
 
                 if step_to_run is None:
@@ -660,7 +746,12 @@ class MissionSupervisor:
                 tool_name = step_to_run["tool"]
                 params = step_to_run.get("parameters", {})
 
-                result, needs_confirm = self._execute_step_via_operator(tool_name, params, mission.goal, caller_trust)
+                if cancel_event.is_set():
+                    return
+                result, needs_confirm = self._execute_step_via_operator(
+                    tool_name, params, mission.goal, caller_trust, step_to_run["request_id"])
+                if cancel_event.is_set():
+                    return
 
                 if needs_confirm:
                     with self._lock:
@@ -729,7 +820,7 @@ class MissionSupervisor:
                     mission = self._missions.get(mission_id)
                     if mission:
                         success = status == "success"
-                        unverified = status == "partial"
+                        unverified = status in {"partial", "unverified"}
                         for s in mission.steps:
                             if s["id"] == step_id:
                                 s["status"] = "completed" if success else ("unverified" if unverified else "failed")
@@ -756,7 +847,7 @@ class MissionSupervisor:
         finally:
             trust_context.reset(token)
 
-    def _execute_step_via_operator(self, tool_name: str, params: dict[str, Any], goal: str, trust_level: str) -> tuple[ToolResult, bool]:
+    def _execute_step_via_operator(self, tool_name: str, params: dict[str, Any], goal: str, trust_level: str, request_id: str) -> tuple[ToolResult, bool]:
         """Execute action through Operator, respecting confirmations and audit trails."""
         from core.action_loader import get_action_registry
         from core.operator import Operator
@@ -801,7 +892,7 @@ class MissionSupervisor:
                 operator.execute(
                     name=tool_name,
                     invoke=_invoke,
-                    request_id=f"mission-{uuid.uuid4().hex[:10]}",
+                    request_id=request_id,
                     goal=goal,
                     arguments=dict(params or {}),
                     trust_level=trust_level,
@@ -818,17 +909,21 @@ class MissionSupervisor:
         """Bounded review loop and real verification of checks."""
         with self._lock:
             mission = self._missions.get(mission_id)
-            if not mission:
+            if not mission or mission.status != "running":
                 return
 
         # 1. Deterministic verification of outcomes
         verification_passed, verif_detail = self._verify_checks(mission)
 
         # 2. Review loop if incomplete and rounds remain
-        if not verification_passed and mission.round_number < MAX_ROUNDS:
+        if (not verification_passed and mission.checks and mission.round_number < MAX_ROUNDS
+                and mission_id not in self._recovering and "Unverifiable check" not in verif_detail
+                and all(step.get("status") == "completed" for step in mission.steps)):
             followup_steps = self._review_followup(mission, verif_detail)
             if followup_steps:
                 with self._lock:
+                    if mission.status != "running":
+                        return
                     mission.round_number += 1
                     mission.steps.extend(followup_steps)
                     mission.updated_at = self._clock()
@@ -840,7 +935,7 @@ class MissionSupervisor:
 
         with self._lock:
             mission = self._missions.get(mission_id)
-            if not mission:
+            if not mission or mission.status != "running":
                 return
 
             step_statuses = [str(s.get("status") or "") for s in mission.steps]
@@ -860,6 +955,7 @@ class MissionSupervisor:
 
             mission.updated_at = self._clock()
             self._save()
+            self._recovering.discard(mission_id)
             self._emit_progress(mission, "finished", mission.summary)
 
     def _verify_checks(self, mission: Mission) -> tuple[bool, str]:
@@ -873,15 +969,28 @@ class MissionSupervisor:
 
         for check in checks:
             c_lower = check.lower()
-            # File existence check
-            m = re.fullmatch(r"\s*file\s+exists\s*:\s*(.+?)\s*", check, re.IGNORECASE)
-            if m:
-                target_path = Path(m.group(1).strip().strip('\"\''))
-                if target_path.is_file():
-                    verifications.append(f"Verified: {target_path} exists")
+            if c_lower == "health readings collected" and mission.goal.casefold().strip(" .!?") == "check system health":
+                readings = [step.get("result", "") for step in mission.steps]
+                if len(readings) == 2 and all(readings):
+                    verifications.append(" ".join(readings))
                 else:
                     all_passed = False
-                    verifications.append(f"Failed check: {target_path} does not exist")
+                    verifications.append("Health readings incomplete.")
+                continue
+
+            match = re.fullmatch(r"\s*(file exists|file nonempty|directory exists)\s*:\s*(.+?)\s*", check, re.I)
+            if match:
+                kind = match.group(1).lower()
+                target = Path(match.group(2).strip().strip("'\""))
+                try:
+                    if kind == "directory exists":
+                        passed = target.is_dir()
+                    else:
+                        passed = target.is_file() and (kind == "file exists" or target.stat().st_size > 0)
+                except (OSError, ValueError):
+                    passed = False
+                all_passed &= passed
+                verifications.append(f"{'Verified' if passed else 'Failed check'}: {kind}: {target}")
                 continue
 
             # Process / window running check
@@ -930,7 +1039,13 @@ class MissionSupervisor:
             for s in raw_steps[:2]:
                 if isinstance(s, dict):
                     tool = str(s.get("tool", "")).strip().lower()
-                    if tool in allowed_tools:
+                    params = s.get("parameters", {})
+                    if not isinstance(params, dict) or any(
+                        previous.get("tool") == tool and previous.get("parameters", {}) == params
+                        for previous in mission.steps + valid_steps
+                    ):
+                        continue
+                    if tool in allowed_tools and not validate_step(tool, params, allowed_scopes):
                         valid_steps.append({
                             "id": curr_id,
                             "description": str(s.get("description", "Follow-up step"))[:300],
@@ -1024,6 +1139,8 @@ class MissionSupervisor:
                 self._save()
 
             elif mission.status in ("interrupted", "paused"):
+                if any(step.get("status") == "running" for step in mission.steps):
+                    return ToolResult("failed", "An interrupted action has an unknown outcome. Verify it before starting a new mission.")
                 pending = mission.pending_confirmation or {}
                 kind = str(pending.get("kind") or "")
                 if kind == "confirmation":
@@ -1130,7 +1247,7 @@ class MissionSupervisor:
         require_owner()
         with self._lock:
             mission = self._missions.get(mission_id)
-            if not mission:
+            if not mission or mission.status in {"completed", "completed_unverified", "failed", "cancelled"}:
                 return False
             event = self._cancel_events.get(mission_id)
             if event:
@@ -1142,6 +1259,8 @@ class MissionSupervisor:
             mission.status = "cancelled"
             mission.updated_at = self._clock()
             self._save()
+            self._recovering.discard(mission_id)
+            self._emit_progress(mission, "cancelled", "Further steps stopped.")
             return True
 
     def cancel_active_missions(self) -> int:
@@ -1170,8 +1289,12 @@ class MissionSupervisor:
 _supervisor: MissionSupervisor | None = None
 
 
+_supervisor_lock = threading.Lock()
+
+
 def get_supervisor() -> MissionSupervisor:
     global _supervisor
-    if _supervisor is None:
-        _supervisor = MissionSupervisor()
-    return _supervisor
+    with _supervisor_lock:
+        if _supervisor is None:
+            _supervisor = MissionSupervisor()
+        return _supervisor

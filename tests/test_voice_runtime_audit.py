@@ -95,3 +95,40 @@ def test_desktop_microphone_forwards_audio_only_while_push_to_talk_is_held():
     host._ptt_held = True
     host._microphone_input(audio, loop)
     loop.call_soon_threadsafe.assert_called_once_with(host._process_microphone_block, b"voice", host.out_queue)
+
+
+def test_ui_interrupt_runs_on_the_audio_loop():
+    async def check():
+        host = object.__new__(ZayaLive)
+        host._loop = asyncio.get_running_loop()
+        host.audio_in_queue = asyncio.Queue()
+        host.audio_in_queue.put_nowait(b"old audio")
+        host._turn_done_event = asyncio.Event()
+        host._turn_done_event.set()
+        host._visemes = Mock()
+        host.ui = Mock()
+        calls = []
+        host.set_speaking = lambda state: calls.append((asyncio.get_running_loop(), state))
+        await asyncio.to_thread(host.interrupt, "keyboard")
+        await asyncio.sleep(0)
+        assert calls == [(host._loop, False)]
+        assert host.audio_in_queue.empty()
+        assert not host._turn_done_event.is_set()
+
+    asyncio.run(check())
+
+
+def test_provider_change_interrupts_offline_retry_and_clears_old_handle():
+    async def check():
+        host = object.__new__(ZayaLive)
+        host._loop = asyncio.get_running_loop()
+        host._reconnect_event = asyncio.Event()
+        host._resume_handle = "old"
+        host._conversation_write = AsyncMock()
+        host.request_reconnect(keep_context=False, reason="engine settings")
+        await asyncio.wait_for(host._wait_for_retry(60), timeout=1)
+        assert host._resume_handle is None
+        assert not host._reconnect_event.is_set()
+        host._conversation_write.assert_awaited_once_with("clear_handle")
+
+    asyncio.run(check())

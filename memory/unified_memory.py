@@ -292,7 +292,7 @@ def extract_facts_deterministic(
 
         matched = False
         for pat in _EPISODIC_PATTERNS:
-            if pat.pattern.startswith("^(") and idx == 0:
+            if pat is _EPISODIC_PATTERNS[1] and idx == 0:
                 continue
             m = pat.search(clean)
             if m:

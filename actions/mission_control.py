@@ -1,9 +1,29 @@
 """Owner tool for managing multi-step autonomous background missions."""
 from __future__ import annotations
 
+import re
+
 from core.execution_policy import require_owner
 from core.mission_supervisor import get_supervisor
 from core.tool_result import ToolResult
+
+
+def parse_mission_command(text: str) -> dict | None:
+    """Recognize explicit desktop commands without consulting a provider."""
+    command = " ".join(text.casefold().strip(" .!?").split())
+    if command in {"run health check", "check system health", "start system health check"}:
+        return {"action": "start", "goal": "check system health"}
+    if command in {"list missions", "show missions", "show my missions"}:
+        return {"action": "list", "limit": 5}
+    match = re.fullmatch(
+        r"(mission status|status of mission|cancel mission|continue mission|resume mission)"
+        r"(?: (m-[a-f0-9]{8}))?", command)
+    if not match:
+        return None
+    verb, mission_id = match.groups()
+    action = {"cancel mission": "cancel", "continue mission": "continue",
+              "resume mission": "continue"}.get(verb, "status")
+    return {"action": action, "mission_id": mission_id or ""}
 
 
 def mission_control(parameters: dict, *, owner_request: str | None = None, **_kwargs) -> ToolResult:
@@ -57,14 +77,15 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
             ok = supervisor.cancel_mission(mission_id)
             if ok:
                 return ToolResult("success", f"Mission {mission_id} cancelled.", {"cancelled": True}, side_effect=True)
-            return ToolResult("failed", f"Mission {mission_id} not found.", {"cancelled": False})
+            return ToolResult("failed", f"Mission {mission_id} is missing or already finished.", {"cancelled": False})
 
         elif action == "list":
-            limit = int(parameters.get("limit", 10))
+            limit = max(1, min(50, int(parameters.get("limit", 10))))
             missions = supervisor.list_missions(limit=limit)
             return ToolResult(
                 "success",
-                f"Retrieved {len(missions)} missions.",
+                "\n".join(f"{m['id']} · {m['status']} · {m['goal'][:80]}" for m in missions)
+                or "No missions found.",
                 {"missions": missions},
             )
 
@@ -76,7 +97,7 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
             if not mission_id:
                 return ToolResult("failed", "No mission specified or found to continue.")
 
-            approved = bool(parameters.get("approved", True))
+            approved = parameters.get("approved", True) is True
             return supervisor.continue_mission(mission_id, approved=approved)
 
         else:
