@@ -138,7 +138,7 @@ _LADDERS = {
     # leads FAST: those callers are latency-critical (screen grounding, short
     # classifications) and hydrogen is a deliberate, slower thinker. Keeping
     # the two ladders separate is what lets the conversation stay on
-    # gemini-3.8-live while background processing uses hydrogen.
+    # gemini-4-live while background processing uses hydrogen.
     SMART: (PROCESS, LIVE,
             "gemini-2.5-flash", "gemini-3.5-flash",
             "gemini-2.5-flash-lite", "gemini-3.5-flash-lite",
@@ -166,6 +166,7 @@ _LADDERS = {
 # survivable — the connect loop drops the tuning and proactive-audio fields and
 # reconnects when the server rejects them.
 LIVE_MODELS = (
+    "models/gemini-4-live",
     "models/gemini-3.8-live",
     "models/gemini-3.1-flash-live-preview",
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
@@ -173,7 +174,7 @@ LIVE_MODELS = (
 
 # The model that does the reasoning work behind the assistant, through the
 # interactions endpoint. It is intentionally NOT in LIVE_MODELS: the realtime
-# conversation stays on gemini-3.8-live, and only the one-shot SMART ladder
+# conversation uses gemini-4-live, and only the one-shot SMART ladder
 # reaches this. A failure here falls through to the existing Live/REST rungs,
 # so processing can degrade without ever touching the live session.
 PROCESS_MODEL = "gemini-4-hydrogen"
@@ -185,7 +186,7 @@ PROCESS_MIN_TIMEOUT_MS = 20_000
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
 # only the fallback for when this module is imported without it (tests).
-_LIVE_FALLBACK = "models/gemini-3.8-live"
+_LIVE_FALLBACK = LIVE_MODELS[0]
 
 # How many one-shot Live sessions may exist at once.
 #
@@ -280,7 +281,7 @@ def live_model() -> str:
     resting. If every one is resting the ladder is used from the top anyway —
     refusing to connect at all is never the better answer."""
     from memory.config_manager import get_voice
-    candidates = LIVE_MODELS[:1] if get_voice() == "Nika" else LIVE_MODELS
+    candidates = LIVE_MODELS[:2] if get_voice() == "Nika" else LIVE_MODELS
     for m in candidates:
         if not _cooling(m):
             return m
@@ -690,6 +691,8 @@ def call(contents, tier: str = FAST, config=None,
     _STREAMING_ONLY = {
         "models/gemini-robotics-er-2-streaming-preview",
         "gemini-robotics-er-2-streaming-preview",
+        "models/gemini-4-live",
+        "gemini-4-live",
         "models/gemini-3.8-live",
         "gemini-3.8-live",
     }

@@ -1,6 +1,6 @@
 """Tests for the hydrogen processing rung.
 
-The realtime conversation stays on gemini-3.8-live. SMART one-shot work may
+The realtime conversation stays on gemini-4-live. SMART one-shot work may
 lead with the processing model, but it must always be able to fall back to the
 existing Live/REST ladder without touching the live session.
 """
@@ -49,7 +49,7 @@ def fake_pool(monkeypatch):
 
 
 def test_realtime_model_is_unchanged():
-    assert gemini.LIVE_MODELS[0] == "models/gemini-3.8-live"
+    assert gemini.LIVE_MODELS[0] == "models/gemini-4-live"
     assert gemini.PROCESS_MODEL == "gemini-4-hydrogen"
 
 
