@@ -68,6 +68,17 @@ class ReminderStore:
             rows = self.db.execute('SELECT * FROM reminders ORDER BY created_at DESC LIMIT ?', (min(max(int(limit), 1), 50),)).fetchall()
         return [self._public(row) for row in rows]
 
+    def upcoming(self, limit=5):
+        """Return undelivered reminders in due order, including overdue ones."""
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT * FROM reminders WHERE cancelled_at IS NULL
+                   AND voice_queued_at IS NULL AND call_requested_at IS NULL
+                   AND desktop_notified_at IS NULL ORDER BY due_at, created_at LIMIT ?""",
+                (max(1, min(int(limit), 50)),),
+            ).fetchall()
+        return [self._public(row) for row in rows]
+
     def next_due(self):
         with self.lock:
             row = self.db.execute('''SELECT * FROM reminders WHERE due_at<=? AND cancelled_at IS NULL

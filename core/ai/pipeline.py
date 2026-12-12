@@ -57,6 +57,7 @@ class PipelineCallbacks:
     is_speaking: Optional[Callable[[], bool]] = None
     on_barge_in: Optional[Callable[[], None]] = None
     on_speakable: Optional[Callable[[str], None]] = None
+    local_answer: Optional[Callable[[str], str]] = None
 
 
 class LocalConversationPipeline:
@@ -184,7 +185,7 @@ class LocalConversationPipeline:
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
         try:
-            response = requests.get(probe, headers=headers, timeout=3.0)
+            response = requests.get(probe, headers=headers, timeout=3.0, allow_redirects=False)
             if response.status_code in (200, 204):
                 return True, ""
             if response.status_code in (404, 405):
@@ -476,10 +477,17 @@ class LocalConversationPipeline:
                 self.callbacks.on_user_text(text, language, utterance.source)
             except Exception as error:
                 logger.debug("on_user_text callback failed: %s", error)
-        if self.callbacks.on_display_final:
-            # The owner's words are not model display text; the UI uses the
-            # dedicated callback above. No-op keeps callbacks simple.
-            pass
+        if authorized and self.callbacks.local_answer:
+            try:
+                answer = await asyncio.to_thread(self.callbacks.local_answer, text)
+            except Exception as error:
+                self._error(f"Local answer unavailable ({type(error).__name__}).")
+                self._set_state("LISTENING")
+                return
+            if answer:
+                await self.speak_text(answer, language=language)
+                self._set_state("LISTENING")
+                return
         messages: list[LLMMessage] = [LLMMessage.system(self._system_text())]
         if authorized:
             messages.extend(self._history)
@@ -517,6 +525,8 @@ class LocalConversationPipeline:
                 ]
                 chunks, calls = await self._stream_llm(
                     messages, tools, final_round=final_round, original_text=text)
+                if not self._readiness.get("LLM_READY"):
+                    self._set_readiness(LLM_READY=True, LLM_ERROR="")
                 if chunks and not first_text_ms:
                     first_text_ms = (time.monotonic() - llm_started) * 1000.0
                 assistant_text += chunks
@@ -570,6 +580,7 @@ class LocalConversationPipeline:
             label = str(getattr(self.provider, "label", "") or "")
             if label and label not in detail:
                 detail = f"{label}: {detail}"
+            self._set_readiness(LLM_READY=False, LLM_ERROR=detail)
             self._error(f"LLM failed: {detail}")
             self._set_state("LISTENING")
             return

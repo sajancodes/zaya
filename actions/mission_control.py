@@ -11,17 +11,19 @@ from core.tool_result import ToolResult
 def parse_mission_command(text: str) -> dict | None:
     """Recognize explicit desktop commands without consulting a provider."""
     command = " ".join(text.casefold().strip(" .!?").split())
+    command = re.sub(r"^(?:hey )?zaya[, ]+", "", command).removeprefix("please ")
+    command = re.sub(r"^(pause|cancel|resume|continue) (?:the|my) mission", r"\1 mission", command)
     if command in {"run health check", "check system health", "start system health check"}:
         return {"action": "start", "goal": "check system health"}
     if command in {"list missions", "show missions", "show my missions"}:
         return {"action": "list", "limit": 5}
     match = re.fullmatch(
-        r"(mission status|status of mission|cancel mission|continue mission|resume mission)"
+        r"(mission status|status of mission|cancel mission|pause mission|continue mission|resume mission)"
         r"(?: (m-[a-f0-9]{8}))?", command)
     if not match:
         return None
     verb, mission_id = match.groups()
-    action = {"cancel mission": "cancel", "continue mission": "continue",
+    action = {"cancel mission": "cancel", "pause mission": "pause", "continue mission": "continue",
               "resume mission": "continue"}.get(verb, "status")
     return {"action": action, "mission_id": mission_id or ""}
 
@@ -38,6 +40,14 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
     mission_id = str(parameters.get("mission_id") or "").strip()
 
     try:
+        if action in {"cancel", "pause", "continue"} and not mission_id:
+            targets = supervisor.control_targets(action)
+            if not targets:
+                return ToolResult("failed", f"No mission available to {action}.")
+            if len(targets) > 1:
+                return ToolResult("ambiguous", f"Which mission should I {action}? " + ", ".join(targets[:5]),
+                                  {"mission_ids": targets})
+            mission_id = targets[0]
         if action == "start":
             if not goal:
                 return ToolResult("failed", "Missing required 'goal' parameter to start a mission.")
@@ -59,6 +69,8 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
                 return ToolResult("success", "No active or recent missions found.", {"mission": None})
 
             summary = f"Mission {m.id} ({m.goal[:60]}): {m.status} (step {m.current_step}/{len(m.steps)})."
+            if m.pause_requested:
+                summary += " Pause pending after this step."
             if m.error:
                 summary += f" Error: {m.error}"
             elif m.summary:
@@ -66,14 +78,9 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
 
             return ToolResult("success", summary, {"mission": m.public()})
 
-        elif action == "cancel":
-            if not mission_id:
-                m = supervisor.latest_mission()
-                mission_id = m.id if m else ""
-
-            if not mission_id:
-                return ToolResult("failed", "No mission specified or found to cancel.")
-
+        elif action in {"cancel", "pause"}:
+            if action == "pause":
+                return supervisor.pause_mission(mission_id)
             ok = supervisor.cancel_mission(mission_id)
             if ok:
                 return ToolResult("success", f"Mission {mission_id} cancelled.", {"cancelled": True}, side_effect=True)
@@ -90,18 +97,11 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
             )
 
         elif action == "continue":
-            if not mission_id:
-                m = supervisor.latest_mission()
-                mission_id = m.id if m else ""
-
-            if not mission_id:
-                return ToolResult("failed", "No mission specified or found to continue.")
-
             approved = parameters.get("approved", True) is True
             return supervisor.continue_mission(mission_id, approved=approved)
 
         else:
-            return ToolResult("failed", f"Unknown mission action: '{action}'. Use start, status, cancel, list, or continue.")
+            return ToolResult("failed", f"Unknown mission action: '{action}'. Use start, status, pause, cancel, list, or continue.")
 
     except Exception as e:
         return ToolResult("failed", f"Mission control error: {e}")
@@ -109,11 +109,11 @@ def mission_control(parameters: dict, *, owner_request: str | None = None, **_kw
 
 TOOL = {
     "name": "mission_control",
-    "description": "Plan, supervise, inspect, continue, and cancel bounded multi-step autonomous background missions with verification checks.",
+    "description": "Plan, supervise, inspect, pause, continue, and cancel bounded multi-step autonomous background missions with verification checks.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "enum": ["start", "status", "cancel", "list", "continue"]},
+            "action": {"type": "STRING", "enum": ["start", "status", "pause", "cancel", "list", "continue"]},
             "goal": {"type": "STRING", "description": "The objective to plan and execute when action='start'."},
             "mission_id": {"type": "STRING", "description": "Optional specific mission ID for status, cancellation, or continue."},
             "approved": {"type": "BOOLEAN", "description": "Whether to approve pending confirmation when action='continue' (default True)."},

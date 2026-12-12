@@ -13,7 +13,7 @@ import sqlite3
 from core.execution_policy import get_trust, require_owner
 from core.tool_result import ToolResult
 from memory.vector_memory import get_vector_memory
-from memory.unified_memory import get_unified_memory, is_live_telemetry_query
+from memory.unified_memory import get_unified_memory, is_live_telemetry_query, resolve_date_range
 
 
 def semantic_recall(parameters: dict[str, Any], **_kwargs) -> ToolResult:
@@ -35,13 +35,16 @@ def semantic_recall(parameters: dict[str, Any], **_kwargs) -> ToolResult:
             return ToolResult("success", "Check live telemetry for the current value.", {"matches": []})
         top_k = min(5, max(1, top_k))
         try:
-            unified = memory.retrieve(query, limit=top_k, category=category)["items"]
+            retrieval = memory.retrieve(query, limit=top_k, category=category)
+            unified = retrieval["items"]
         except (OSError, sqlite3.Error):
             return ToolResult("failed", "Personal memory is unavailable.", {"matches": []})
         if unified:
             matches = [dict(item, id=item["memory_id"]) for item in unified]
             return ToolResult("success", f"Found {len(matches)} saved facts.", {"matches": matches},
                               evidence=[{"source": "unified_memory", "id": item["id"]} for item in matches])
+        if retrieval.get("reason") == "invalid_date" or resolve_date_range(query):
+            return ToolResult("success", "No matching facts for the requested date.", {"matches": []})
         # Keep existing vector notes readable while new writes use the unified store.
         matches = get_vector_memory().search(query=query, category=category, top_k=top_k, min_score=min_score)
         if not matches:

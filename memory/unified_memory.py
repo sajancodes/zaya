@@ -39,6 +39,10 @@ _RELATIVE_DAY_OFFSETS = {
     "tonight": 0,
     "this morning": 0,
     "aaja": 0,
+    "आज": 0,
+    "हिजो": -1,
+    "अस्ति": -2,
+    "भोलि": 1,
     "yesterday": -1,
     "last night": -1,
     "previous day": -1,
@@ -74,6 +78,7 @@ _EPISODIC_PATTERNS = [
         r"^(ate|had|drank|ordered|cooked|studied|learned|practiced|worked on|coded|built|wrote|played|ran|walked|visited|went to|watched|read|finished|bought|met|started|fixed)\s+(.+?)(?:\s+(yesterday|today|last night|this morning|day before yesterday))?[.!?]*$",
         re.IGNORECASE,
     ),
+    re.compile(r"^मैले\s+(?:(हिजो|आज|अस्ति)\s+)?(.+?)\s+(खाएँ|खाए|खाएको|गरेँ|गएँ|किनेँ|भेटेँ)[।.!?]*$"),
     # Romanized Nepali episodic: "maile hijo momo khaye"
     re.compile(
         r"^maile\s+(?:(hijo|aaja|asti)\s+)?(.+?)\s+(khaye|khayeko|gare|gaye|kinde|bhete)[.!?]*$",
@@ -117,7 +122,7 @@ def resolve_date_range(text: str, reference_dt: Optional[datetime] = None) -> Op
         end = (ref - timedelta(days=1)).date().isoformat()
         return start, end
     for phrase, offset in sorted(_RELATIVE_DAY_OFFSETS.items(), key=lambda kv: -len(kv[0])):
-        if re.search(rf"\b{re.escape(phrase)}\b", low):
+        if re.search(rf"(?<![\w\u0900-\u097F]){re.escape(phrase)}(?![\w\u0900-\u097F])", low):
             d = (ref + timedelta(days=offset)).date().isoformat()
             return d, d
     weekday = re.search(r"\b(last|next|this)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", low)
@@ -155,8 +160,8 @@ def resolve_relative_date(text: str, reference_dt: Optional[datetime] = None) ->
 
 
 _SEMANTIC_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "ate": ("eat", "had", "meal", "food", "lunch", "dinner", "breakfast", "snack"),
-    "eat": ("ate", "had", "meal", "food", "lunch", "dinner", "breakfast", "sandwich"),
+    "ate": ("eat", "khaye", "खाएँ", "खाएको", "had", "meal", "food", "lunch", "dinner", "breakfast", "snack"),
+    "eat": ("ate", "khaye", "खाएँ", "खाएको", "had", "meal", "food", "lunch", "dinner", "breakfast", "sandwich"),
     "had": ("ate", "eat", "meal", "food", "lunch", "dinner", "breakfast"),
     "lunch": ("eat", "ate", "had", "meal", "food", "sandwich"),
     "sandwich": ("food", "meal", "lunch", "bread", "eat"),
@@ -169,7 +174,10 @@ _SEMANTIC_SYNONYMS: dict[str, tuple[str, ...]] = {
     "editor": ("ide", "code", "coding", "tool"),
     "meeting": ("call", "sync", "appointment", "calendar", "client"),
     "meal": ("eat", "ate", "food", "momo", "lunch", "dinner"),
-    "khaye": ("eat", "ate", "meal", "food"),
+    "khaye": ("eat", "ate", "meal", "food", "khayeko", "खाएँ", "खाएको"),
+    "khayeko": ("eat", "ate", "khaye", "meal", "food"),
+    "खाएँ": ("ate", "eat", "khaye", "खाएको"),
+    "खाएको": ("ate", "eat", "khaye", "खाएँ"),
     "workstation": ("laptop", "computer", "desktop"),
     "upgrade": ("bought", "replaced", "upgraded"),
     "hobbies": ("like", "love", "playing", "gaming", "guitar"),
@@ -186,12 +194,14 @@ _QUERY_STOP = frozenset(
     "what did do was were is are be am i me my you your the a an and for of on in it to "
     "about how when why which where please tell thai yesterday today tomorrow previous day days ago "
     "last next this week now that had have has owner remember recall doing happened "
-    "monday tuesday wednesday thursday friday saturday sunday".split()
+    "monday tuesday wednesday thursday friday saturday sunday "
+    "maile malai mero ke k thiyo aaja hijo asti bholi parsi मैले के थियो हिजो आज अस्ति भोलि".split()
 )
 
 
 def _search_terms(text: str) -> set[str]:
-    return set(re.findall(r"[^\W_]+", (text or "").casefold())) - _QUERY_STOP
+    # Keep Devanagari combining marks attached to their base characters.
+    return set(re.findall(r"[\u0900-\u097F]+|[^\W_]+", (text or "").casefold())) - _QUERY_STOP
 
 
 def _compute_embedding(text: str, dim: int = 96) -> list[float]:
@@ -297,7 +307,7 @@ def extract_facts_deterministic(
             m = pat.search(clean)
             if m:
                 when = event_date
-                if "maile" in pat.pattern:
+                if pat in _EPISODIC_PATTERNS[2:]:
                     obj = m.group(2).strip()
                     verb = m.group(3).lower()
                     content = f"Owner {verb} {obj}"
@@ -631,6 +641,8 @@ class UnifiedMemoryService:
                 "context": "",
             }
 
+        if limit <= 0 or max_tokens <= 0:
+            return {"abstain": True, "reason": "budget_exhausted", "items": [], "context": ""}
         date_range = resolve_date_range(query, reference_dt)
         if date_range is None and re.search(r"\b(?:\d+\s+days?\s+ago|20\d{2}-\d{2}-\d{2})\b", query or "", re.I):
             return {"abstain": True, "reason": "invalid_date", "items": [], "context": ""}
@@ -741,11 +753,13 @@ class UnifiedMemoryService:
 
             fused.sort(key=lambda x: (-x[0], -x[1]["observed_at"]))
             selected: list[dict[str, Any]] = []
-            char_budget = max(32, max_tokens * 4)
+            char_budget = max_tokens * 4
             used_chars = 0
             lines: list[str] = []
             for _, item in fused[:limit]:
                 prefix = f"- [{item['category']}] "
+                if item.get("event_date") and item["event_date"] not in item["content"]:
+                    prefix += f"{item['event_date']} · "
                 remaining = char_budget - used_chars - (1 if lines else 0)
                 if remaining <= len(prefix) + 4:
                     break

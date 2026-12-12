@@ -2387,6 +2387,17 @@ class AIEngineOverlay(QWidget):
         form.addWidget(self._lbl(
             "Off by default: a local provider never silently sends a request to a "
             "cloud provider. Turning this on is an explicit owner choice.", 8, color=C.TEXT_DIM))
+        self._live_fallback = QPushButton()
+        self._live_fallback.setCheckable(True)
+        self._live_fallback.setFixedHeight(28)
+        self._live_fallback.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._live_fallback.toggled.connect(self._style_live_fallback)
+        self._live_fallback.setChecked(self._settings.live_local_fallback)
+        self._style_live_fallback(self._live_fallback.isChecked())
+        form.addWidget(self._live_fallback)
+        form.addWidget(self._lbl(
+            "After repeated Gemini outages, use the local server on this PC with installed "
+            "Whisper and Piper models. Type 'retry Gemini' to reconnect.", 8, color=C.TEXT_DIM))
         self._status = self._lbl("", 8, color=C.TEXT_DIM)
         form.addWidget(self._status)
         scroll.setWidget(inner)
@@ -2431,6 +2442,12 @@ class AIEngineOverlay(QWidget):
             f"border-radius: 3px; padding: 2px 8px; }}"
             f"QComboBox QAbstractItemView {{ background: #000d12; color: {C.TEXT}; "
             f"selection-background-color: {C.PRI_GHO}; }}")
+
+    def _style_live_fallback(self, on):
+        self._live_fallback.setText("LOCAL VOICE BACKUP: " + ("ON" if on else "OFF"))
+        self._live_fallback.setStyleSheet(
+            f"QPushButton {{ background: {C.PRI_GHO if on else 'transparent'}; color: {C.PRI if on else C.TEXT_MED}; "
+            f"border: 1px solid {C.PRI if on else C.BORDER}; border-radius: 3px; }}")
 
     def _style_toggle(self, on):
         self._cloud.setText("ALLOW CLOUD FAILOVER: ON" if on else "LOCAL ONLY: NO CLOUD FAILOVER")
@@ -2479,6 +2496,7 @@ class AIEngineOverlay(QWidget):
                 "local_tts_fallback_voice": self._tts_fallback.text().strip(),
                 "local_tts_voice_map": voice_map,
                 "allow_cloud_fallback": self._cloud.isChecked(),
+                "live_local_fallback": self._live_fallback.isChecked(),
             })
             if provider == "custom":
                 _patch_config(

@@ -19,6 +19,7 @@ class FasterWhisperSTT(STTProvider):
         self.compute_type = str(compute_type or "int8")
         self.download_root = str(download_root) if download_root else None
         self.language = str(language or "").strip() or None
+        self.local_files_only = False
         self._model = None
         self._lock = threading.RLock()
         self._ready = False
@@ -43,7 +44,7 @@ class FasterWhisperSTT(STTProvider):
                     self.model_name,
                     device=self.device,
                     compute_type=self.compute_type,
-                    download_root=self.download_root,
+                    download_root=self.download_root, local_files_only=self.local_files_only,
                 )
                 self._ready = True
             except Exception as error:
@@ -52,7 +53,7 @@ class FasterWhisperSTT(STTProvider):
                     try:
                         self._model = WhisperModel(
                             self.model_name, device="cpu", compute_type="int8",
-                            download_root=self.download_root,
+                            download_root=self.download_root, local_files_only=self.local_files_only,
                         )
                         self.device = "cpu"
                         self.compute_type = "int8"
