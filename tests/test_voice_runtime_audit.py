@@ -96,3 +96,22 @@ def test_desktop_microphone_forwards_audio_when_ptt_off_and_gates_when_ptt_on():
     host._ptt_held = True
     host._microphone_input(audio, loop)
     loop.call_soon_threadsafe.assert_called_once_with(host._process_microphone_block, b"voice", host.out_queue)
+
+
+def test_voice_input_trust_allows_open_desktop_mic_when_ptt_off():
+    from core.execution_policy import TRUST_LOCAL_OWNER, TRUST_UNKNOWN
+
+    host = object.__new__(ZayaLive)
+    host.ui = SimpleNamespace(muted=False)
+    host._wake_enabled = False
+    host._awake = True
+    host._phone_active = False
+    host._ptt_enabled = False
+    host._ptt_voice_at = 0.0
+
+    assert host._voice_input_trust() == TRUST_LOCAL_OWNER
+    host._ptt_enabled = True
+    assert host._voice_input_trust() == TRUST_UNKNOWN
+    host.ui.muted = True
+    host._ptt_enabled = False
+    assert host._voice_input_trust() == TRUST_UNKNOWN

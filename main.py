@@ -2514,8 +2514,10 @@ class ZayaLive:
             return TRUST_UNKNOWN
         if getattr(self, "_phone_active", False):
             return TRUST_AUTHENTICATED_REMOTE_OWNER
+        if not getattr(self, "_ptt_enabled", False):
+            return TRUST_LOCAL_OWNER
         last_ptt = getattr(self, "_ptt_voice_at", 0.0)
-        if getattr(self, "_ptt_enabled", False) and last_ptt and time.monotonic() - last_ptt < 8:
+        if last_ptt and time.monotonic() - last_ptt < 8:
             return TRUST_LOCAL_OWNER
         return TRUST_UNKNOWN
 
