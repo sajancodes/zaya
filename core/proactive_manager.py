@@ -3,10 +3,69 @@ from __future__ import annotations
 import time
 
 
+DEFAULT_RELAY_MAX_AGE_SECONDS = 6 * 3600  # Do not read stale messages older than 6 hours.
+
+
+def _format_age(seconds: float) -> str:
+    age = max(0, int(seconds))
+    if age < 60:
+        return "just now"
+    if age < 3600:
+        return f"{age // 60}m ago"
+    if age < 86400:
+        return f"{age // 3600}h ago"
+    return f"{age // 86400}d ago"
+
+
 class ProactiveManager:
-    def __init__(self, store, clock=time.time) -> None:
+    def __init__(self, store, clock=time.time, max_age_seconds: float = DEFAULT_RELAY_MAX_AGE_SECONDS) -> None:
         self.store, self.clock = store, clock
+        self.max_age_seconds = max(60.0, float(max_age_seconds))
         self.last_spoken = 0.0
+
+    def _prune_stale_and_handled(self, now: float) -> float:
+        """Consume stale alerts and messages the owner already saw or replied to."""
+        cutoff = now - self.max_age_seconds
+        with self.store.lock, self.store.db:
+            # 1. Suppress alerts older than the freshness window so restarts never replay old backlog.
+            self.store.db.execute(
+                "UPDATE wa_alerts SET delivered_at=? "
+                "WHERE delivered_at IS NULL AND acknowledged_at IS NULL "
+                "AND COALESCE((SELECT NULLIF(m.timestamp, 0) FROM wa_messages m WHERE m.message_id=wa_alerts.message_id), created_at) < ?",
+                (now, cutoff),
+            )
+            # 2. Suppress alerts if the owner has already read past or manually replied after the message.
+            self.store.db.execute(
+                "UPDATE wa_alerts SET delivered_at=? "
+                "WHERE delivered_at IS NULL AND acknowledged_at IS NULL AND EXISTS ("
+                "  SELECT 1 FROM wa_messages m JOIN wa_chats c ON c.chat_id=m.chat_id "
+                "  WHERE m.message_id=wa_alerts.message_id AND ("
+                "    m.seen_at IS NOT NULL "
+                "    OR m.timestamp <= COALESCE(c.read_through, 0) "
+                "    OR (COALESCE(c.last_manual_owner_message_at, 0) > 0 AND m.timestamp <= c.last_manual_owner_message_at) "
+                "    OR EXISTS ("
+                "      SELECT 1 FROM wa_messages r "
+                "      WHERE r.chat_id=m.chat_id AND r.direction='outgoing' "
+                "      AND COALESCE(r.ai_generated, 0)=0 AND r.timestamp > m.timestamp"
+                "    )"
+                "  )"
+                ")",
+                (now,),
+            )
+            # 3. Mark stale or already-replied incoming messages consumed for inbox announcements.
+            self.store.db.execute(
+                "UPDATE wa_messages SET notified_at=? "
+                "WHERE direction='incoming' AND notified_at IS NULL AND ("
+                "  COALESCE(NULLIF(timestamp, 0), received_at, 0) < ? "
+                "  OR EXISTS ("
+                "    SELECT 1 FROM wa_messages r "
+                "    WHERE r.chat_id=wa_messages.chat_id AND r.direction='outgoing' "
+                "    AND COALESCE(r.ai_generated, 0)=0 AND r.timestamp > wa_messages.timestamp"
+                "  )"
+                ")",
+                (now, cutoff),
+            )
+        return cutoff
 
     def close(self) -> None:
         # Kept for existing lifecycle callers. Task failures remain visible in
@@ -25,24 +84,32 @@ class ProactiveManager:
         muted = self.store.rows('SELECT value FROM wa_settings WHERE key=?', ('alerts_muted_until',))
         if muted and float(muted[0]['value']) > now:
             return None
+        cutoff = self._prune_stale_and_handled(now)
         relays = self.store.rows(
-            "SELECT a.alert_id,m.text,c.title,a.score,a.reason FROM wa_alerts a "
+            "SELECT a.alert_id,m.text,m.timestamp,a.created_at,c.title,a.score,a.reason FROM wa_alerts a "
             "JOIN wa_messages m ON m.message_id=a.message_id "
             "JOIN wa_chats c ON c.chat_id=a.chat_id "
-            "WHERE (a.notify_owner=1 OR a.score>=85) AND a.delivered_at IS NULL AND a.acknowledged_at IS NULL AND c.mode!='paused' "
-            "ORDER BY a.score DESC,a.created_at LIMIT 5"
+            "WHERE (a.notify_owner=1 OR a.score>=85) "
+            "AND a.delivered_at IS NULL AND a.acknowledged_at IS NULL "
+            "AND c.mode!='paused' "
+            "AND COALESCE(NULLIF(m.timestamp, 0), a.created_at) >= ? "
+            "ORDER BY a.score DESC,a.created_at DESC LIMIT 5",
+            (cutoff,),
         )
         if relays:
             count = len(relays)
             from services.messaging.conversation import is_pass_along_call_request
             if count == 1 and is_pass_along_call_request(relays[0].get('text') or ''):
-                summary = f"Sir, {relays[0]['title']} has asked you to call them when you're free."
+                age_label = _format_age(now - float(relays[0].get('timestamp') or relays[0].get('created_at') or now))
+                summary = f"Sir, {relays[0]['title']} asked you to call them ({age_label})."
             else:
-                summary = f"Sir, you have {count} urgent WhatsApp message{'s' if count != 1 else ''} requiring your attention."
+                summary = f"Sir, you have {count} recent urgent WhatsApp message{'s' if count != 1 else ''}."
             announcements = []
             for row in relays:
+                msg_ts = float(row.get('timestamp') or row.get('created_at') or now)
+                age_label = _format_age(now - msg_ts)
                 ctx = f" - {row['reason']}" if row.get('reason') else ""
-                announcements.append(f"{row['title']} (Urgent request for Sajan{ctx}): {row['text'][:900]}")
+                announcements.append(f"{row['title']} ({age_label}, urgent{ctx}): {row['text'][:900]}")
             return {'kind': 'relay', 'platform': 'whatsapp', 'ids': [row['alert_id'] for row in relays],
                     'summary': summary,
                     'announcement': '\n'.join(announcements)}

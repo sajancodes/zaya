@@ -169,7 +169,7 @@ class WhatsAppSeenUnseenTests(unittest.TestCase):
         self.assertEqual(by_id['msg2']['seen_status'], 'unseen')
 
     def test_proactive_manager_ignores_manually_seen_messages(self):
-        pm = ProactiveManager(self.store)
+        pm = ProactiveManager(self.store, clock=lambda: 8010.0)
         self.store.ingest(Message('mP1', 'chatP@s.whatsapp.net', 'chatP@s.whatsapp.net', 'Hello owner', 8000.0, 'incoming'))
         self.store.identify_contact('chatP@s.whatsapp.net', 'Partner')
 
@@ -193,6 +193,38 @@ class WhatsAppSeenUnseenTests(unittest.TestCase):
         # Proactive manager should now ignore it completely because it's already seen
         notice_after = pm.next()
         self.assertIsNone(notice_after)
+
+    def test_proactive_manager_skips_stale_and_replied_relays(self):
+        now = 1_797_040_000.0
+        pm = ProactiveManager(self.store, clock=lambda: now)
+        chat_id = 'chatR@s.whatsapp.net'
+
+        # 1. Stale urgent alert (2 days old) must be suppressed, not spoken on restart
+        m_old = Message('mOld', chat_id, chat_id, 'Urgent call me', now - 2 * 86400, 'incoming')
+        self.store.ingest(m_old)
+        self.store.identify_contact(chat_id, 'Old Contact')
+        self.store.alert(m_old, 95, 'urgent', 'Urgent', notify_owner=True)
+        self.assertIsNone(pm.next_relay())
+
+        # 2. Fresh urgent alert where owner already replied manually must be suppressed
+        chat_replied = 'chatRep@s.whatsapp.net'
+        m_rep = Message('mRep1', chat_replied, chat_replied, 'Urgent help', now - 120, 'incoming')
+        self.store.ingest(m_rep)
+        self.store.identify_contact(chat_replied, 'Replied Contact')
+        self.store.alert(m_rep, 95, 'urgent', 'Urgent', notify_owner=True)
+        self.store.ingest(Message('mRep2', chat_replied, chat_replied, 'On it!', now - 60, 'outgoing'))
+        self.assertIsNone(pm.next_relay())
+
+        # 3. Fresh unhandled urgent alert MUST fire with age label
+        chat_fresh = 'chatFresh@s.whatsapp.net'
+        m_fresh = Message('mFresh', chat_fresh, chat_fresh, 'Call me asap please', now - 300, 'incoming')
+        self.store.ingest(m_fresh)
+        self.store.identify_contact(chat_fresh, 'Fresh Contact')
+        self.store.alert(m_fresh, 95, 'urgent', 'Urgent', notify_owner=True)
+        relay = pm.next_relay()
+        self.assertIsNotNone(relay)
+        self.assertEqual(relay['platform'], 'whatsapp')
+        self.assertIn('5m ago', relay['announcement'])
 
     def test_whatsapp_tool_actions_dispatch(self):
         from core.execution_policy import set_trust, TRUST_LOCAL_OWNER

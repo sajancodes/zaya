@@ -55,9 +55,10 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             'For "What is he doing?" or "Where is he?", use known current activity (for example listening to Sanam or working on a project), '
             'but do not turn that into a physical location or an availability claim. Select relevant details; do not recite the whole activity list. '
             'CRITICAL TURN RULE: Never reply if the most recent message was already sent by the owner or Zaya (direction: outgoing). Only reply if the contact spoke last. '
+            'Talk freely and naturally like a real, witty, warm human texting in WhatsApp — keep the conversation flowing organically in the contact language and relationship tone. '
             'If owner_relay_queued is true or the contact asks to pass a message, collaborate, or needs Sajan urgently: '
-            'handle it naturally and warmly in the contact language and relationship tone — for example letting them know you have it noted for Sajan or that he will see it here when he checks in — and set needs_owner=true with owner_alert_reason. '
-            'NEVER use robotic or ticket-system phrasing like "I have queued your message", "recorded and queued", "I will notify Sajan", or "your request is logged". '
+            'just reply conversationally to what they actually said (empathy, follow-up, banter, warmth) and set needs_owner=true with owner_alert_reason silently in JSON. '
+            'DO NOT sound like a secretary or answering machine! NEVER say stock phrases like "I have noted your message", "I\'ll deliver your message", "I will pass it along", "I\'ll let Sajan know", "I have queued your message", "recorded and queued", "I will notify Sajan", or "your request is logged". '
             'Also do not claim Sajan has already seen it or already been told. '
             'Return JSON {"reply": string, "needs_owner": boolean, "should_reply": boolean, "reply_to_id": string|null, "owner_alert_reason": string}. '
             'The conversation is chronological, oldest first. Read it as one ongoing conversation, including your previous replies and quoted message IDs. '
@@ -76,7 +77,7 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             'Do not claim Sajan has already read the message, or make binding promises/commitments on his behalf (such as promising a specific callback time or agreeing to plans). '
             'If a request requires owner judgment, a commitment, sensitive disclosure, or security/money action, set needs_owner true and leave reply empty. '
             'When a reply is useful, write one concise natural reply in the contact language. Never emit MEDIA: or transport control directives.'),
-            temperature=0.7,
+            temperature=0.85,
             tools=[])
     except Exception:
         config = None

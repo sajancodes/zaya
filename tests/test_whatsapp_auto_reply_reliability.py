@@ -294,7 +294,7 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         self.assertGreaterEqual(alerts[0]['score'], 85)
 
         # 4. ProactiveManager finds it as a relay notice
-        pm = ProactiveManager(self.store)
+        pm = ProactiveManager(self.store, clock=lambda: 6010.0)
         relay_item = pm.next_relay()
         self.assertIsNotNone(relay_item)
         self.assertEqual(relay_item['kind'], 'relay')
