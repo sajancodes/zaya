@@ -2195,11 +2195,13 @@ class ZayaLive:
         """
         self._voice_mark('microphone', gate='checking')
         if is_standby():
-            self._voice_mark('blocked', gate='standby')
-            self._block_barge_input(loop)
             if self._wake_detector is not None and self._wake_detector.ready:
+                self._voice_mark('blocked', gate='standby')
+                self._block_barge_input(loop)
                 self._wake_detector.feed(indata)
-            return
+                return
+            # No local "Zaya" wake detector is active; let audio reach Live
+            # transcription so saying "Zaya" can exit standby.
         if self._phone_call_active():
             self._voice_mark('blocked', gate='phone-call')
             self._block_barge_input(loop)
@@ -2244,7 +2246,7 @@ class ZayaLive:
         """Run echo and speech analysis off the PortAudio callback thread."""
         if callback_queue is None or callback_queue is not self.out_queue:
             return  # A callback from a closed session must not feed its replacement.
-        if is_standby():
+        if is_standby() and self._wake_detector is not None and self._wake_detector.ready:
             self._voice_mark('blocked', gate='standby')
             self._reset_barge_gate()
             return
@@ -2612,15 +2614,20 @@ class ZayaLive:
                         txt = _clean_transcript(sc.input_transcription.text)
                         if txt:
                             if is_standby():
-                                self.interrupt(reason="standby_drop")
-                                in_buf.clear()
-                                out_buf.clear()
-                                input_row = None
-                                input_scope = input_trust = input_goal = None
-                                turn_gate_accepted = False
-                                turn_gate_rejected = True
-                                turn_dismissed = False
-                                continue
+                                if check_wake_word(txt) or check_wake_word(' '.join((*in_buf, txt))):
+                                    exit_standby(reason="wake word detected in speech")
+                                    self._awake = True
+                                    self._last_user_speech = time.monotonic()
+                                else:
+                                    self.interrupt(reason="standby_drop")
+                                    in_buf.append(txt)
+                                    out_buf.clear()
+                                    input_row = None
+                                    input_scope = input_trust = input_goal = None
+                                    turn_gate_accepted = False
+                                    turn_gate_rejected = True
+                                    turn_dismissed = False
+                                    continue
                             in_buf.append(txt)
                             current_speech = ' '.join(in_buf)
                             confidence = getattr(sc.input_transcription, "confidence", None)
