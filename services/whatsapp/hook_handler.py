@@ -35,9 +35,16 @@ def handle(event_type: str, context: dict) -> None:
             for event_id, body in db.execute('SELECT id,payload FROM pending ORDER BY id LIMIT 100').fetchall():
                 request = urllib.request.Request(descriptor['url'], data=body.encode('utf-8'), headers={
                     'Authorization': 'Bearer ' + descriptor['token'], 'Content-Type': 'application/json'})
-                with opener.open(request, timeout=.75) as response:
-                    if response.status != 204:
+                try:
+                    with opener.open(request, timeout=.75) as response:
+                        if response.status != 204:
+                            break
+                except urllib.error.HTTPError as error:
+                    if error.code not in (400, 413, 422):
                         break
+                    db.execute("CREATE TABLE IF NOT EXISTS rejected(payload TEXT, created REAL)")
+                    db.execute("INSERT INTO rejected VALUES(?,?)", (body, time.time()))
+                    db.execute("DELETE FROM rejected WHERE created < ?", (time.time() - 7 * 86400,))
                 db.execute('DELETE FROM pending WHERE id=?', (event_id,))
             db.commit()
         except (OSError, ValueError, KeyError):

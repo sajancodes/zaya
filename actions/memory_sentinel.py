@@ -141,7 +141,10 @@ def memory_sentinel(parameters: dict, **_kwargs) -> str:
     """Dispatches RAM inspection, process memory aggregation, and pressure audits."""
     require_owner()
     action = str(parameters.get("action") or "summary").lower().strip()
-    limit = int(parameters.get("limit") or 10)
+    try:
+        limit = max(1, min(int(parameters.get("limit") or 10), 50))
+    except (TypeError, ValueError):
+        limit = 10
     group = bool(parameters.get("group_by_name", True))
 
     if action in ("summary", "health", "pressure"):

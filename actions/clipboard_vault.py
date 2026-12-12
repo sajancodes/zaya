@@ -80,6 +80,9 @@ def _read_system_clipboard() -> str:
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        # Handles are 64-bit pointers: without restype ctypes truncates to int.
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalLock.restype = ctypes.c_void_p
         CF_UNICODETEXT = 13
         for _ in range(5):
             if user32.OpenClipboard(None):
@@ -112,8 +115,14 @@ def _write_system_clipboard(text: str) -> bool:
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.restype = ctypes.c_void_p
         CF_UNICODETEXT = 13
         GMEM_MOVEABLE = 0x0002
+
+        # EmptyClipboard() below destroys current contents before the set is
+        # attempted; remember them so a failed set can restore, not lose, them.
+        previous_text = _read_system_clipboard()
 
         encoded = text.encode("utf-16-le") + b"\x00\x00"
         h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
@@ -144,6 +153,11 @@ def _write_system_clipboard(text: str) -> bool:
         finally:
             if not ownership_transferred:
                 kernel32.GlobalFree(h_mem)
+                if previous_text and previous_text != text:
+                    try:
+                        pyperclip.copy(previous_text)
+                    except Exception:
+                        pass
 
     except Exception:
         pass

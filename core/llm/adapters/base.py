@@ -67,6 +67,7 @@ class BaseAdapter(abc.ABC):
         headers = headers or {}
         low_text = response_text.lower()
         retry_after = 60.0
+        headers = {k.lower(): v for k, v in headers.items()}
         if "retry-after" in headers:
             try:
                 retry_after = float(headers["retry-after"])
@@ -86,7 +87,7 @@ class BaseAdapter(abc.ABC):
                 provider=self.config.name,
                 model=self.config.model,
             )
-        elif status_code in (500, 502, 503, 504):
+        elif status_code in (404, 500, 502, 503, 504):
             return ProviderUnavailableError(
                 f"Provider server error (HTTP {status_code}): {response_text[:300]}",
                 provider=self.config.name,

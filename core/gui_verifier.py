@@ -543,7 +543,9 @@ def get_cached_locator(description: str, window_title: str) -> Optional[Tuple[in
     if not entry:
         return None
 
-    # Verify template match against current screen
+    if time.monotonic() - entry["timestamp"] > 10:
+        _LOCATOR_CACHE.pop(key, None)
+        return None
     try:
         import cv2
         import numpy as np
@@ -551,7 +553,7 @@ def get_cached_locator(description: str, window_title: str) -> Optional[Tuple[in
 
         template = entry.get("template")
         if template is None:
-            return entry.get("coords")
+            return None
 
         cur_img = np.array(pyautogui.screenshot())
         cur_bgr = cv2.cvtColor(cur_img, cv2.COLOR_RGB2BGR)
@@ -564,7 +566,9 @@ def get_cached_locator(description: str, window_title: str) -> Optional[Tuple[in
             cx = max_loc[0] + tw // 2
             cy = max_loc[1] + th // 2
             logger.info("[GuiVerifier] Locator cache HIT for '%s' (confidence: %.2f)", description, max_val)
-            return cx, cy
+            metrics = get_screen_metrics()
+            if 0 <= cx < metrics["primary_w"] and 0 <= cy < metrics["primary_h"]:
+                return cx, cy
         else:
             logger.debug("[GuiVerifier] Locator cache invalidated for '%s' (conf: %.2f < 0.88)", description, max_val)
             _LOCATOR_CACHE.pop(key, None)
@@ -577,7 +581,15 @@ def get_cached_locator(description: str, window_title: str) -> Optional[Tuple[in
 def set_cached_locator(description: str, window_title: str, coords: Tuple[int, int], screenshot_img: Any = None) -> None:
     """Store locator in cache with a 100x40 template crop around coordinates."""
     key = f"{description.lower().strip()}::{window_title.lower().strip()}"
-    entry: Dict[str, Any] = {"coords": coords, "timestamp": time.time()}
+    if len(_LOCATOR_CACHE) >= 100:
+        _LOCATOR_CACHE.pop(next(iter(_LOCATOR_CACHE), None), None)
+    entry: Dict[str, Any] = {"coords": coords, "timestamp": time.monotonic()}
+    if screenshot_img is None:
+        try:
+            import pyautogui
+            screenshot_img = pyautogui.screenshot()
+        except Exception:
+            return
 
     if screenshot_img is not None:
         try:

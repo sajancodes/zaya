@@ -177,7 +177,7 @@ def text_to_visemes(text: str) -> list[tuple[str, float]]:
         if ch.isspace():
             # A word gap is a beat, not a closed mouth — closing between every
             # word makes the avatar look like it is chewing.
-            if out and out[-1][0] != "REST":
+            if out and out[-1][0] != "REST" and not (i and s[i-1].isspace()):
                 out.append((out[-1][0], 0.35))
             i += 1
             continue

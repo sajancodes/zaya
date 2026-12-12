@@ -1,4 +1,4 @@
-import pytest
+import os
 import pytest
 import platform
 from actions.computer_settings import (
@@ -31,7 +31,7 @@ def test_get_power_mode():
     assert len(mode) > 0
 
 
-@pytest.mark.skipif(platform.system() != "Windows", reason="Windows specific powercfg")
+@pytest.mark.skipif(platform.system() != "Windows" or os.getenv("ZAYA_TEST_REAL_POWER") != "1", reason="Changes system power settings")
 def test_power_mode_switching_and_undo():
     initial_mode = get_power_mode()
     try:
@@ -61,7 +61,7 @@ def test_power_mode_switching_and_undo():
             set_power_mode("battery_saver")
 
 
-@pytest.mark.skipif(platform.system() != "Windows", reason="Windows specific overlay test")
+@pytest.mark.skipif(platform.system() != "Windows" or os.getenv("ZAYA_TEST_REAL_POWER") != "1", reason="Changes system power settings")
 def test_windows_modern_overlay_sync():
     initial_overlay = _get_windows_overlay_guid()
     try:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import json
 import sys
+import threading
 import time
 from typing import Dict
 
@@ -55,6 +56,7 @@ def dispatch_media_key(action: str) -> bool:
 
 
 _DUCK_PREVIOUS_VOLUME: int | None = None
+_DUCK_LOCK = threading.Lock()
 
 
 def fade_volume(target_percent: int, duration_seconds: float = 1.5, steps: int = 15) -> bool:
@@ -82,22 +84,24 @@ def duck_volume(target_percent: int = 25) -> bool:
     global _DUCK_PREVIOUS_VOLUME
     from actions.computer_settings import volume_get
     cur = volume_get()
-    if cur is not None and _DUCK_PREVIOUS_VOLUME is None:
-        _DUCK_PREVIOUS_VOLUME = cur
+    with _DUCK_LOCK:
+        if cur is not None and _DUCK_PREVIOUS_VOLUME is None:
+            _DUCK_PREVIOUS_VOLUME = cur
     return fade_volume(target_percent, duration_seconds=0.6, steps=8)
 
 
 def unduck_volume() -> bool:
     """Restores pre-duck volume level."""
     global _DUCK_PREVIOUS_VOLUME
-    target = _DUCK_PREVIOUS_VOLUME if _DUCK_PREVIOUS_VOLUME is not None else 60
-    _DUCK_PREVIOUS_VOLUME = None
+    with _DUCK_LOCK:
+        target = _DUCK_PREVIOUS_VOLUME if _DUCK_PREVIOUS_VOLUME is not None else 60
+        _DUCK_PREVIOUS_VOLUME = None
     return fade_volume(target, duration_seconds=0.8, steps=8)
 
 def control_media_playback(parameters: dict, **_kwargs) -> str:
     """Universal Desktop Media Playback Control Action."""
     require_owner()
-    action = str(parameters.get("action", "toggle")).lower().strip()
+    action = str(parameters.get("action") or "toggle").lower().strip()
 
     # Map common phrases
     if action in ("skip", "next_song"):

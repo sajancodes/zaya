@@ -93,7 +93,7 @@ class ProviderHealth:
             self.metrics[provider_id] = ProviderMetrics()
         return self.metrics[provider_id]
 
-    def allow_request(self, provider_id: str) -> bool:
+    def allow_request(self, provider_id: str, *, reserve: bool = True) -> bool:
         """Determines if the circuit breaker permits sending a request."""
         with self._lock:
             state = self.circuit_state.get(provider_id, CircuitState.CLOSED)
@@ -103,6 +103,8 @@ class ProviderHealth:
             if state == CircuitState.OPEN:
                 elapsed = now - self.opened_at.get(provider_id, 0.0)
                 if elapsed >= self.recovery_timeout_sec:
+                    if not reserve:
+                        return True
                     self.circuit_state[provider_id] = CircuitState.HALF_OPEN
                     self._half_open_probe_at[provider_id] = now
                     return True
@@ -116,7 +118,8 @@ class ProviderHealth:
             issued = self._half_open_probe_at.get(provider_id)
             if issued is not None and (now - issued) < self.half_open_probe_timeout_sec:
                 return False
-            self._half_open_probe_at[provider_id] = now
+            if reserve:
+                self._half_open_probe_at[provider_id] = now
             return True
 
     def record_success(self, provider_id: str, latency_ms: float) -> None:

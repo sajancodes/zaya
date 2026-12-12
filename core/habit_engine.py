@@ -94,24 +94,32 @@ class HabitEngine:
             if not isinstance(routines_data, list):
                 raise ValueError("'routines' must be a list")
             loaded: Dict[str, Routine] = {}
+            skipped = 0
             for r_data in routines_data:
-                if not isinstance(r_data, dict):
-                    raise ValueError("routine record must be an object")
-                record = dict(r_data)
-                steps_data = record.pop("steps", [])
-                if not isinstance(steps_data, list):
-                    raise ValueError("routine steps must be a list")
-                steps = []
-                for step_data in steps_data:
-                    if not isinstance(step_data, dict):
-                        raise ValueError("routine step must be an object")
-                    steps.append(RoutineStep(**step_data))
-                loaded[record["id"]] = Routine(**record, steps=steps)
+                # One malformed record must not discard every routine.
+                try:
+                    if not isinstance(r_data, dict):
+                        raise ValueError("routine record must be an object")
+                    record = dict(r_data)
+                    steps_data = record.pop("steps", [])
+                    if not isinstance(steps_data, list):
+                        raise ValueError("routine steps must be a list")
+                    steps = []
+                    for step_data in steps_data:
+                        if not isinstance(step_data, dict):
+                            raise ValueError("routine step must be an object")
+                        steps.append(RoutineStep(**step_data))
+                    loaded[record["id"]] = Routine(**record, steps=steps)
+                except Exception as exc:
+                    skipped += 1
+                    logger.warning("[HabitEngine] Skipping malformed routine record: %s", exc)
+            self._routines = loaded
+            if skipped:
+                self._quarantine(f"{skipped} malformed routine record(s) skipped")
         except Exception as exc:
             logger.warning("[HabitEngine] Load error: %s", exc)
             self._quarantine(str(exc))
             return
-        self._routines = loaded
 
     def _save(self) -> None:
         with self._lock:

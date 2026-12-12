@@ -187,7 +187,12 @@ class WakeWordDetector:
                 frame = self._queue.get()
                 if frame is None or not self._running:
                     break
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
+                model = self._model
+                if model is None:
+                    break
+                scores = model.predict(np.asarray(frame, dtype=np.int16))
+                if model is not self._model:
+                    break
                 score = 0.0
                 if isinstance(scores, dict):
                     # match the jarvis model regardless of exact key suffix

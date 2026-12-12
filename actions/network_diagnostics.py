@@ -22,11 +22,19 @@ from core.execution_policy import require_owner
 
 def _check_tcp_latency(host: str, port: int = 53, timeout: float = 1.2) -> Optional[float]:
     """Measure TCP handshake time in milliseconds with a strict timeout."""
+    import ipaddress
+
     start = time.perf_counter()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        ip = ipaddress.ip_address(host)
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        sockaddr = (host, port, 0, ip.scope_id) if ip.version == 6 else (host, port)
+    except ValueError:
+        family, sockaddr = socket.AF_INET, (host, port)
+    sock = socket.socket(family, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        sock.connect((host, port))
+        sock.connect(sockaddr)
         latency = (time.perf_counter() - start) * 1000.0
         return round(latency, 1)
     except Exception:
@@ -37,8 +45,15 @@ def _check_tcp_latency(host: str, port: int = 53, timeout: float = 1.2) -> Optio
 
 def _run_icmp_ping(target: str, count: int = 2, timeout_ms: int = 800) -> Dict[str, Any]:
     """Run Windows ping command, returning round-trip time and packet loss."""
-    # Sanitize target to prevent command injection
-    clean_target = re.sub(r"[^\w\.-]", "", target)
+    # Sanitize target to prevent command injection. Literal IPs (incl. IPv6,
+    # whose colons the strip below would destroy) pass through untouched;
+    # only hostnames get character-stripped.
+    import ipaddress
+
+    try:
+        clean_target = str(ipaddress.ip_address(target.strip()))
+    except ValueError:
+        clean_target = re.sub(r"[^\w\.-]", "", target)
     if not clean_target:
         clean_target = "1.1.1.1"
 

@@ -36,7 +36,7 @@ def build_local_runtime(settings: LocalPipelineSettings | None = None) -> LocalR
     if values.base_url:
         provider.base_url = values.base_url
     if values.api_key:
-        provider.api_keys = [values.api_key]
+        provider.api_keys = [values.api_key] + [k for k in provider.api_keys if k != values.api_key]
     llm = LLMRouter(registry=registry)
     if values.stt_provider not in {"faster_whisper", "whisper", "faster-whisper"}:
         raise SpeechError("stt", f"Unknown STT provider '{values.stt_provider}'.", provider=values.stt_provider)

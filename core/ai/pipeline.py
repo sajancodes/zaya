@@ -359,6 +359,9 @@ class LocalConversationPipeline:
                         silence_ms = 0
                     continue
                 speech.append(frame)
+                if len(speech) >= 2000:  # 60 seconds of 30 ms frames
+                    silence_ms = end_silence
+                    voiced = False
                 if voiced:
                     speech_ms += duration
                     silence_ms = 0
@@ -684,8 +687,8 @@ class LocalConversationPipeline:
                             except Exception as error:
                                 logger.debug("on_display_delta callback failed: %s", error)
                     if filtered.speech:
-                        for sentence in chunker.feed(speakable_text(filtered.speech)):
-                            await self._queue_sentence(sentence)
+                        for sentence in chunker.feed(filtered.speech):
+                            await self._queue_sentence(speakable_text(sentence))
             tail = filter_.flush()
             if tail.display:
                 display_parts.append(tail.display)
@@ -694,10 +697,10 @@ class LocalConversationPipeline:
                         self.callbacks.on_display_delta(tail.display)
                     except Exception as error:
                         logger.debug("on_display_delta flush callback failed: %s", error)
-            for sentence in chunker.feed(speakable_text(tail.speech)):
-                await self._queue_sentence(sentence)
+            for sentence in chunker.feed(tail.speech):
+                await self._queue_sentence(speakable_text(sentence))
             for sentence in chunker.flush():
-                await self._queue_sentence(sentence)
+                await self._queue_sentence(speakable_text(sentence))
         finally:
             cancelled = True
             task.cancel()

@@ -18,11 +18,12 @@ import time
 from typing import Any, Dict, List, Optional
 
 from core.execution_policy import require_owner
+from core.runtime_paths import mutable_path
 
 logger = logging.getLogger(__name__)
 
-_DB_PATH = Path("memory") / "focus_sessions.db"
-_ACTIVE_SESSION_FILE = Path("memory") / "active_focus.json"
+_DB_PATH = mutable_path(Path(__file__).resolve().parent.parent / "memory" / "focus_sessions.db")
+_ACTIVE_SESSION_FILE = mutable_path(Path(__file__).resolve().parent.parent / "memory" / "active_focus.json")
 
 _QUIET_HOURS_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Notifications\QuietHours"
 _NOTIFICATIONS_SETTINGS_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"

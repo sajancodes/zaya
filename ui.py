@@ -72,6 +72,17 @@ def _base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 BASE_DIR   = _base_dir()
+
+
+def _desktop_exec(executable, script):
+    args = [executable] if getattr(sys, "frozen", False) else [executable, script]
+    def quote(value):
+        value = str(value).replace("%", "%%")
+        for ch in ('\\', '"', chr(96), '$'):
+            value = value.replace(ch, '\\' + ch)
+        return '"' + value + '"'
+    return " ".join(quote(arg) for arg in args)
+
 from core.runtime_paths import get_config_dir
 CONFIG_DIR = get_config_dir()
 API_FILE   = CONFIG_DIR / "api_keys.json"
@@ -2775,6 +2786,7 @@ class MainWindow(QMainWindow):
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
     _clipboard_sig  = pyqtSignal(str)        # clipboard text changed (thread-safe)
+    _phone_connected = pyqtSignal()
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
     _wake_dl_sig    = pyqtSignal(bool, str)  # wake-word install finished (ok, message)
@@ -3061,6 +3073,7 @@ class MainWindow(QMainWindow):
         self._display_request_sig.connect(self._apply_display_request)
         self._reconfig_sig.connect(self._show_setup)
         self._camera_sig.connect(self._show_camera_frame)
+        self._phone_connected.connect(self._on_phone_connected)
         self._confirm_sig.connect(self._show_confirm_banner)
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
         self._cam_stream_sig.connect(self._on_cam_stream)
@@ -3120,6 +3133,8 @@ class MainWindow(QMainWindow):
 
     def configure_desktop_interface(self):
         """Reuse existing settings/control handlers without displaying the HUD."""
+        if getattr(self, '_desktop_mode', False):
+            return  # already configured; re-entry would stack another panel set
         from services.desktop_windows import DisplayWindow
         self._desktop_mode = True
         legacy = self.takeCentralWidget()
@@ -3165,12 +3180,17 @@ class MainWindow(QMainWindow):
         outer.addLayout(self._build_input_row())
         self.setCentralWidget(panel)
         panel.setStyleSheet(f'background: {C.BG}; color: {C.TEXT};')
+        camera_panel = self._hud_cam_stack.widget(1)
+        self._hud_cam_stack.removeWidget(camera_panel)
+        self._hud_cam_stack.removeWidget(self._video_cont)
         self._media_window = DisplayWindow('Zaya — Media Display', self._video_cont, self, self._fit_video)
         self._media_window.closed.connect(self._on_video_close)
-        self._camera_window = DisplayWindow('Zaya — Camera', self._hud_cam_stack.widget(1), self)
+        self._camera_window = DisplayWindow('Zaya — Camera', camera_panel, self)
         self._camera_window.closed.connect(self.stop_camera_stream)
         results = QWidget()
         results_layout = QVBoxLayout(results)
+        self._content_panel.setParent(None)
+        self._quiz_panel.setParent(None)
         results_layout.addWidget(self._content_panel)
         results_layout.addWidget(self._quiz_panel)
         self._results_window = DisplayWindow('Zaya — Display', results, self)
@@ -3214,6 +3234,9 @@ class MainWindow(QMainWindow):
         px.loadFromData(data)
         if not px.isNull():
             w, h = self._cam_live_lbl.width(), self._cam_live_lbl.height()
+            if w <= 1 or h <= 1:
+                self._cam_live_lbl.setPixmap(px.scaledToWidth(320))
+                return
             if w > 1 and h > 1:
                 self._cam_live_lbl.setPixmap(
                     px.scaled(w, h,
@@ -3285,7 +3308,7 @@ class MainWindow(QMainWindow):
         self._shared_media_title = title or 'media'
         self._video_title.setText(f"▶  {(title or 'VIDEO')[:44].upper()}")
         self._video_split = bool(audio_source)
-        self._set_video_muted(False)
+        self._set_video_muted(muted)
         self._video_auto_muted = False
         self._set_muted(False)
 
@@ -3365,7 +3388,8 @@ class MainWindow(QMainWindow):
                 p.setSource(QUrl())
         self._video_split = False
         self._video_on = False
-        self._hud_cam_stack.setCurrentIndex(0)
+        if not getattr(self, '_desktop_mode', False):
+            self._hud_cam_stack.setCurrentIndex(0)
         self._sync_mic_for_video()      # gives the microphone back
 
     def _set_video_muted(self, muted: bool) -> None:
@@ -3588,12 +3612,12 @@ class MainWindow(QMainWindow):
         Never opens a terminal, console, or PowerShell window on any platform.
         """
         import stat as _stat
-        script  = Path(__file__).resolve().parent / "main.py"
+        script = BASE_DIR / "main.py"
         python  = Path(sys.executable)
         desktop = self._get_desktop_dir()
 
         # Zaya portrait (.ico — also exported as .png for Linux/macOS)
-        ico_path = Path(__file__).resolve().parent / "config" / "zaya.ico"
+        ico_path = BASE_DIR / "config" / "zaya.ico"
         if not ico_path.exists():
             self._build_zaya_icon(ico_path)
 
@@ -3682,7 +3706,7 @@ class MainWindow(QMainWindow):
                 desk.write_text(
                     "[Desktop Entry]\n"
                     "Name=Zaya\n"
-                    f"Exec={python} {script}\n"
+                    f'Exec={_desktop_exec(python, script)}\n'
                     f"Path={script.parent}\n"
                     "Type=Application\n"
                     "Terminal=false\n"
@@ -3738,9 +3762,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, '_clipboard_panel') and self._clipboard_panel.isVisible():
             self._position_clipboard_panel()
         # Quick drawer — reposition if open
-        if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
+        if not getattr(self, '_desktop_mode', False) and hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
             self._position_quick_drawer()
-        if hasattr(self, '_ctrl_drawer') and self._ctrl_drawer.isVisible():
+        if not getattr(self, '_desktop_mode', False) and hasattr(self, '_ctrl_drawer') and self._ctrl_drawer.isVisible():
             self._position_ctrl_drawer()
         self._fit_video()
 
@@ -4898,6 +4922,9 @@ class MainWindow(QMainWindow):
             threading.Thread(target=self.on_text_command, args=(msg,), daemon=True).start()
 
     def notify_phone_connected(self) -> None:
+        self._phone_connected.emit()
+
+    def _on_phone_connected(self) -> None:
         if self._remote_overlay and self._remote_overlay.isVisible():
             self._remote_overlay.mark_connected()
 
@@ -4966,7 +4993,7 @@ class MainWindow(QMainWindow):
     def _toggle_autostart(self):
         currently_on = self._check_autostart()
         try:
-            script = str(Path(__file__).resolve().parent / "main.py")
+            script = str(BASE_DIR / "main.py")
             if _OS == "Windows":
                 import winreg
                 reg = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -5010,7 +5037,7 @@ class MainWindow(QMainWindow):
                     desk.write_text(
                         "[Desktop Entry]\n"
                         f"Name={self._assistant_name}\n"
-                        f"Exec={sys.executable} {script}\n"
+                        f'Exec={_desktop_exec(sys.executable, script)}\n'
                         "Type=Application\nTerminal=false\n"
                         "X-GNOME-Autostart-enabled=true\n",
                         encoding="utf-8"
@@ -5960,6 +5987,9 @@ class ZayaUI:
             pass
 
     def notify_phone_connected(self) -> None:
+        self._phone_connected.emit()
+
+    def _on_phone_connected(self) -> None:
         self._win.notify_phone_connected()
 
     def set_state(self, state: str):

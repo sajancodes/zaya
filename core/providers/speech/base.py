@@ -74,7 +74,7 @@ def resample_pcm(pcm: bytes, source_rate: int, target_rate: int) -> bytes:
         import numpy as np
     except ImportError:
         return bytes(pcm)
-    source = np.frombuffer(bytes(pcm), dtype=np.int16)
+    source = np.frombuffer(bytes(pcm)[:len(pcm) & ~1], dtype=np.int16)
     if source.size == 0:
         return b""
     ratio = target_rate / float(source_rate)

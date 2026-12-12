@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 from .context import SelectionContext, get_selection_manager
 
 
-def _snapshot_windows_clipboard() -> List[Tuple[int, bytes]]:
+def _snapshot_windows_clipboard() -> Optional[List[Tuple[int, bytes]]]:
     """Captures all currently available clipboard formats and their raw bytes on Windows."""
     if sys.platform != "win32":
         return []
@@ -35,7 +35,7 @@ def _snapshot_windows_clipboard() -> List[Tuple[int, bytes]]:
         kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
 
         if not user32.OpenClipboard(None):
-            return []
+            return None
         try:
             fmt = user32.EnumClipboardFormats(0)
             while fmt != 0:
@@ -46,11 +46,17 @@ def _snapshot_windows_clipboard() -> List[Tuple[int, bytes]]:
                     fmt = user32.EnumClipboardFormats(fmt)
                     continue
                 h_data = user32.GetClipboardData(fmt)
+                if not h_data:
+                    return None
                 if h_data:
                     size = kernel32.GlobalSize(h_data)
                     # Limit capture to 10MB per format to avoid freezing on massive dumps
-                    if 0 < size < 10 * 1024 * 1024:
+                    if not 0 < size < 10 * 1024 * 1024:
+                        return None
+                    if size:
                         ptr = kernel32.GlobalLock(h_data)
+                        if not ptr:
+                            return None
                         if ptr:
                             try:
                                 data = ctypes.string_at(ptr, size)
@@ -61,7 +67,7 @@ def _snapshot_windows_clipboard() -> List[Tuple[int, bytes]]:
         finally:
             user32.CloseClipboard()
     except Exception:
-        pass
+        return None
     return formats
 
 
@@ -88,16 +94,24 @@ def _restore_windows_clipboard(formats: List[Tuple[int, bytes]]) -> bool:
         if not user32.OpenClipboard(None):
             return False
         try:
-            user32.EmptyClipboard()
+            if not user32.EmptyClipboard():
+                return False
             for fmt, data in formats:
                 # 0x0042 = GHND (GMEM_MOVEABLE | GMEM_ZEROINIT)
                 h_mem = kernel32.GlobalAlloc(0x0042, len(data))
-                if h_mem:
-                    ptr = kernel32.GlobalLock(h_mem)
-                    if ptr:
-                        ctypes.memmove(ptr, data, len(data))
-                        kernel32.GlobalUnlock(h_mem)
-                        user32.SetClipboardData(fmt, h_mem)
+                if not h_mem:
+                    return False
+                ptr = kernel32.GlobalLock(h_mem)
+                if not ptr:
+                    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+                    kernel32.GlobalFree(h_mem)
+                    return False
+                ctypes.memmove(ptr, data, len(data))
+                kernel32.GlobalUnlock(h_mem)
+                if not user32.SetClipboardData(fmt, h_mem):
+                    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+                    kernel32.GlobalFree(h_mem)
+                    return False
             return True
         finally:
             user32.CloseClipboard()
@@ -166,6 +180,8 @@ def _extract_via_clipboard() -> str:
 
         # 1. Full snapshot of original clipboard
         snapshot = _snapshot_windows_clipboard()
+        if snapshot is None:
+            return ""
         original_text = ""
         try:
             original_text = pyperclip.paste()
@@ -176,37 +192,34 @@ def _extract_via_clipboard() -> str:
         sentinel = f"__ZAYA_CLIP_SENTINEL_{uuid.uuid4().hex}__"
         try:
             pyperclip.copy(sentinel)
-        except Exception:
-            pass
+            # 3. Simulate Ctrl+C in active foreground window
+            send_hotkey("ctrl+c")
 
-        # 3. Simulate Ctrl+C in active foreground window
-        send_hotkey("ctrl+c")
-
-        # 4. Poll up to 180ms for the clipboard content to update
-        copied = ""
-        deadline = time.monotonic() + 0.18
-        while time.monotonic() < deadline:
-            time.sleep(0.02)
-            try:
-                curr = pyperclip.paste()
-                if curr != sentinel:
-                    copied = curr
-                    break
-            except Exception:
-                pass
-
-        # 5. Restore the original clipboard faithfully
-        restored = False
-        if snapshot:
-            restored = _restore_windows_clipboard(snapshot)
-        if not restored:
-            if original_text:
+            # 4. Poll up to 180ms for the clipboard content to update
+            copied = ""
+            deadline = time.monotonic() + 0.18
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
                 try:
-                    pyperclip.copy(original_text)
+                    curr = pyperclip.paste()
+                    if curr != sentinel:
+                        copied = curr
+                        break
                 except Exception:
                     pass
-            else:
-                _clear_clipboard()
+        finally:
+            # 5. Restore the original clipboard faithfully
+            restored = False
+            if snapshot:
+                restored = _restore_windows_clipboard(snapshot)
+            if not restored:
+                if original_text:
+                    try:
+                        pyperclip.copy(original_text)
+                    except Exception:
+                        pass
+                else:
+                    _clear_clipboard()
 
         # 6. If clipboard remained sentinel, copy failed (no selectable text in target)
         if not copied or copied == sentinel:
@@ -242,7 +255,8 @@ def get_selected_text(
     """Extracts text using UIA -> Clipboard (Sentinel-guarded) -> OCR fallback chain."""
     if context is None:
         context = get_selection_manager().get_selection(allow_stale=allow_stale)
-
+    elif not allow_stale and not context.is_valid(ttl_seconds=30.0):
+        return ""
     if context and context.cached_text:
         return context.cached_text
 

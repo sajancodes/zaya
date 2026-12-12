@@ -99,11 +99,13 @@ class LLMRouter:
         last_error: Optional[Exception] = None
 
         for config in candidates:
+            if not self.health.allow_request(config.name):
+                continue
             adapter = self.get_adapter(config)
             provider_name = config.name
 
             # Try retries on this provider if retryable
-            for attempt in range(max(0, self.retry_policy.max_retries) + 1):
+            for attempt in range(max(len(config.api_keys), self.retry_policy.max_retries + 1, 1)):
                 try:
                     self.logger_fn(
                         f"[LLMRouter:{request_id}] Dispatching to {provider_name} (model={config.model}, attempt={attempt + 1})"
@@ -127,18 +129,17 @@ class LLMRouter:
 
                 except InvalidRequestError as e:
                     # Client errors (400, bad schema, bad json) must NOT trigger fallback!
-                    self.health.record_failure(provider_name, str(e))
                     self.logger_fn(f"[LLMRouter:{request_id}] Invalid request error on {provider_name}: {e}. Surfacing immediately.")
                     raise
 
                 except AuthenticationError as e:
                     # Key invalid or rotated: try key rotation on this provider if it has multiple keys
-                    self.health.record_failure(provider_name, str(e))
-                    if len(config.api_keys) > 1 and attempt < self.retry_policy.max_retries:
+                    if attempt + 1 < len(config.api_keys):
                         config.rotate_key()
                         self.logger_fn(f"[LLMRouter:{request_id}] Rotated API key for {provider_name}. Retrying...")
                         continue
                     # Else cool this provider and fall back
+                    self.health.record_failure(provider_name, str(e))
                     self.cooldown.cool(provider_name, 3600.0)
                     last_error = e
                     break
@@ -194,6 +195,7 @@ class LLMRouter:
             task=task,
             preferred_provider=preferred_provider,
             allow_failover=allow_failover,
+            require_multimodal=self.has_multimodal_content(messages),
         )
         if not allow_failover:
             candidates = candidates[:1]
@@ -202,6 +204,9 @@ class LLMRouter:
 
         last_error = None
         for config in candidates:
+            if not self.health.allow_request(config.name):
+                continue
+            start_time = time.monotonic()
             adapter = self.get_adapter(config)
             emitted = False
             try:
@@ -216,6 +221,7 @@ class LLMRouter:
                 for chunk in stream:
                     emitted = emitted or bool(chunk.delta_text or chunk.tool_calls)
                     yield chunk
+                self.health.record_success(config.name, (time.monotonic() - start_time) * 1000)
                 return
             except (RateLimitError, RecoverableError) as e:
                 self.health.record_failure(config.name, str(e))

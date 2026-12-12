@@ -57,7 +57,9 @@ def resolve_output_targets(text: str) -> List[OutputTarget]:
     has_media = bool(re.search(_MEDIA_KEYWORDS, t))
 
     if has_file:
-        fmt = "xlsx" if ("excel" in t or "spreadsheet" in t or ".xlsx" in t) else ("pdf" if "pdf" in t else "text")
+        fmt = next((ext for ext in ("docx", "csv", "pptx", "pdf", "xlsx") if ext in t),
+                   "pptx" if ("presentation" in t or "slides" in t) else
+                   "xlsx" if "excel" in t or "spreadsheet" in t else "text")
         targets.append(OutputTarget(
             modality="file",
             destination="filesystem",

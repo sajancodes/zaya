@@ -55,10 +55,8 @@ class DialogCoordinator:
     PRONOUNS_RE = re.compile(r"\b(it|that|this|the file|the server|the project)\b", re.IGNORECASE)
     AFFIRMATIVE_RE = re.compile(r"^(yes|yep|yeah|sure|confirm|proceed|do it|go ahead|ok|okay)\b", re.IGNORECASE)
     NEGATIVE_RE = re.compile(r"^(no|nope|don't|cancel|abort|stop|nevermind|forget it)\b", re.IGNORECASE)
-    # Cancellation phrases can appear anywhere ("please cancel this"), not
-    # just at the start of an utterance.
     CANCEL_PHRASE_RE = re.compile(
-        r"\b(?:cancel|abort|stop|never\s*mind|forget\s+it)\b", re.IGNORECASE)
+        r"^(?:please\s+)?(?:cancel|abort|stop|never\s*mind|forget\s+it)(?:\s+(?:this|it|that|please|now|the task))?[.!?]*$", re.I)
     SIDE_QUERY_RE = re.compile(r"^(wait|hold on|by the way|quick question|what time is it|what's the weather)\b", re.IGNORECASE)
 
     def __init__(self) -> None:
@@ -150,7 +148,7 @@ class DialogCoordinator:
             if cur_state == DialogState.AWAITING_SLOT_FILL.value:
                 # A negative/cancel reply aborts the flow; it must never be
                 # stored as the requested slot value.
-                if self.NEGATIVE_RE.search(clean) or self.CANCEL_PHRASE_RE.search(clean):
+                if self.NEGATIVE_RE.fullmatch(clean) or self.CANCEL_PHRASE_RE.fullmatch(clean):
                     entity = self._context.active_entity
                     self._context = DialogContext(active_entity=entity)
                     return DialogResolution(

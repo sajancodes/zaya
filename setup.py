@@ -24,10 +24,24 @@ HERE = Path(__file__).resolve().parent
 MIN_PY = (3, 11)  # Minimum Python version required for Zaya
 MAX_PY = (3, 13)  # Highest tested version (Python 3.13 regression environment)
 
-HAND_MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-    "hand_landmarker/float16/latest/hand_landmarker.task"
-)
+# Single source of truth: the version-pinned URL + SHA-256 the app enforces
+# at runtime (core/runtime_paths.py). Never track a mutable "latest" alias —
+# the file downloaded here must be the file the app accepts.
+try:
+    from core.runtime_paths import OFFICIAL_HAND_MODEL_SHA256 as HAND_MODEL_SHA256
+    from core.runtime_paths import OFFICIAL_HAND_MODEL_URL as HAND_MODEL_URL
+    from core.runtime_paths import verify_file_sha256 as _verify_hand_model
+except Exception:  # setup running without the package importable
+    HAND_MODEL_URL = (
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+        "hand_landmarker/float16/1/hand_landmarker.task"
+    )
+    HAND_MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+
+    def _verify_hand_model(path, expected):
+        import hashlib
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        return digest.lower() == str(expected).lower()
 
 
 def _run(label: str, args: List[str], cwd: Path | None = None, timeout: int = 600) -> bool:
@@ -173,26 +187,37 @@ def _setup_hand_tracking() -> bool:
     hands_req = HERE / "requirements-hands.txt"
     if hands_req.exists():
         print("  Installing MediaPipe and OpenCV in .venv-hands…")
-        _run(
+        if not _run(
             "Installing hand dependencies…",
             [str(hands_python), "-m", "pip", "install", "-r", "requirements-hands.txt"],
-        )
+        ):
+            return False
 
     # 3. Ensure official Google MediaPipe Hand Landmarker task file exists
     model_dir = HERE / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
     model_path = model_dir / "hand_landmarker.task"
 
-    if not model_path.exists() or model_path.stat().st_size < 100000:
+    if model_path.exists() and _verify_hand_model(model_path, HAND_MODEL_SHA256):
+        _already = True
+    else:
+        _already = False
         print(f"  Downloading official Hand Landmarker model to {model_path}…")
+        tmp_path = model_path.with_suffix(".task.tmp")
         try:
-            urllib.request.urlretrieve(HAND_MODEL_URL, str(model_path))
+            urllib.request.urlretrieve(HAND_MODEL_URL, str(tmp_path))
+            if not _verify_hand_model(tmp_path, HAND_MODEL_SHA256):
+                tmp_path.unlink(missing_ok=True)
+                print("  ⚠️  Downloaded hand model failed SHA-256 verification; refusing to install it.")
+                return False
+            tmp_path.replace(model_path)
             print(f"  ✓ Model downloaded successfully ({model_path.stat().st_size / (1024*1024):.1f} MB).")
         except Exception as e:
+            tmp_path.unlink(missing_ok=True)
             print(f"  ⚠️  Could not download hand model ({e}). You can download manually from:")
             print(f"      {HAND_MODEL_URL}")
             return False
-    else:
+    if _already:
         print("  ✓ models/hand_landmarker.task already present.")
 
     return True

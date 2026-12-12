@@ -28,9 +28,16 @@ class Message:
     complete: bool = True
     chat_aliases: tuple[str, ...] = ()
     seen_at: float | None = None
-
+    chat_name: str = ''
     def __post_init__(self):
+        import math
         validate_chat_id(self.chat_id)
+        stamp = float(self.timestamp)
+        if stamp > 1e12:
+            stamp /= 1000
+        if not math.isfinite(stamp) or stamp < 0:
+            raise ValueError("Invalid message timestamp")
+        object.__setattr__(self, "timestamp", min(stamp, time.time() + 60))
         if self.direction not in {'incoming', 'outgoing'}:
             raise ValueError('Invalid message direction.')
         if not self.message_id or len(self.message_id) > 256 or len(self.text) > 100000:

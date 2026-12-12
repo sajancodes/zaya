@@ -135,7 +135,7 @@ class RoutingPolicy:
                 logger.debug(f"Skipping {p.name}: cooling down")
                 continue
             # Check circuit breaker
-            if not self.health.allow_request(p.name):
+            if not self.health.allow_request(p.name, reserve=False):
                 logger.debug(f"Skipping {p.name}: circuit breaker open")
                 continue
             # If multimodal is required, ensure provider supports it

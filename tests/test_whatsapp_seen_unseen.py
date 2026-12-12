@@ -36,6 +36,15 @@ class WhatsAppSeenUnseenTests(unittest.TestCase):
         row1_after = self.store.rows('SELECT * FROM wa_messages WHERE message_id=?', ('m1',))[0]
         self.assertIsNotNone(row1_after['seen_at'])
 
+    def test_phone_count_preserves_tied_unread_and_unknown_receipts(self):
+        chat = "202@s.whatsapp.net"
+        for i in range(4):
+            self.store.ingest(Message(f"tie{i}", chat, chat, "Hi", 1000.0))
+        self.store.sync_read_state({"chatId": chat, "messageId": "missing", "timestamp": 1100.0})
+        self.assertEqual(self.store.chat(chat)["unread_count"], 4)
+        self.store.sync_read_state({"chatId": chat, "unreadCount": 2})
+        self.assertEqual(self.store.chat(chat)["unread_count"], 2)
+
     def test_read_receipt_from_phone_marks_message_seen(self):
         # Incoming message
         msg = Message('m10', '102@s.whatsapp.net', '102@s.whatsapp.net', 'Please check this', 2000.0, 'incoming')

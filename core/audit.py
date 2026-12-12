@@ -15,17 +15,18 @@ _secret_name = re.compile(
 )
 
 
-def redact(value):
+def redact(value, _secrets=None):
+    if _secrets is None:
+        _secrets = tuple(secret for key, secret in os.environ.items() if len(secret) >= 6 and _secret_name.search(key))
     if isinstance(value, dict):
-        return {k: '[REDACTED]' if _secret_name.search(str(k)) else redact(v) for k, v in value.items()}
+        return {k: '[REDACTED]' if _secret_name.search(str(k)) else redact(v, _secrets) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [redact(v) for v in value]
+        return [redact(v, _secrets) for v in value]
     if isinstance(value, str):
         value = re.sub(r'(?:AIza[\w-]{25,}|gh[pousr]_[\w]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[\w-]{20,})', '[REDACTED]', value)
         value = re.sub(r'(?i)(bearer\s+|(?:api[_-]?key|token|password|secret|cookie)\s*[:=]\s*)[^\s,;]+', r'\1[REDACTED]', value)
-        for key, secret in os.environ.items():
-            if _secret_name.search(key) and len(secret) >= 6:
-                value = value.replace(secret, '[REDACTED]')
+        for secret in _secrets:
+            value = value.replace(secret, '[REDACTED]')
     return value
 
 

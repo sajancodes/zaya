@@ -197,7 +197,8 @@ def dns_sentinel(parameters: dict, **_kwargs) -> str:
 
     if action in ("benchmark", "speed", "test"):
         benchmarks = benchmark_dns_resolution()
-        avg = round(sum(b['latency_ms'] for b in benchmarks if b['status'] == 'Resolved') / max(1, len(benchmarks)), 1)
+        resolved = [b for b in benchmarks if b['status'] == 'Resolved']
+        avg = round(sum(b['latency_ms'] for b in resolved) / max(1, len(resolved)), 1)
         summary_text = f"DNS benchmark complete across {len(benchmarks)} endpoints (Avg latency: {avg} ms)."
         return json.dumps({"status": "success", "summary": summary_text, "average_latency_ms": avg, "results": benchmarks}, indent=2)
 

@@ -24,9 +24,9 @@ import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { realpathSync, mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync, statSync } from 'fs';
 import { fileURLToPath } from 'url';
-import { randomBytes, createHash } from 'crypto';
+import { randomBytes, createHash, timingSafeEqual } from 'crypto';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
@@ -894,6 +894,15 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
+const bridgeToken = Buffer.from(process.env.ZAYA_BRIDGE_TOKEN || '');
+const outbox = process.env.ZAYA_BRIDGE_OUTBOX;
+app.use((req, res, next) => {
+  const token = Buffer.from(req.get('X-Zaya-Bridge') || '');
+  if (!bridgeToken.length || token.length !== bridgeToken.length || !timingSafeEqual(token, bridgeToken)) {
+    return res.sendStatus(403);
+  }
+  next();
+});
 app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
@@ -1019,6 +1028,11 @@ app.post('/send-media', async (req, res) => {
   }
 
   try {
+    if (!outbox || typeof filePath !== 'string') return res.sendStatus(403);
+    const relative = path.relative(realpathSync(outbox), realpathSync(filePath));
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || !statSync(filePath).isFile()) {
+      return res.sendStatus(403);
+    }
     if (!existsSync(filePath)) {
       return res.status(404).json({ error: `File not found: ${filePath}` });
     }

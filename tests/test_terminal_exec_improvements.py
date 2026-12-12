@@ -44,7 +44,8 @@ def test_classify_code_and_explorer():
         assert d_explorer.level == 'read'
 
 
-def test_auto_execute_bypasses_confirm():
+def test_auto_execute_bypasses_confirm(monkeypatch, tmp_path):
+    monkeypatch.setattr("memory.config_manager.CONFIG_FILE", tmp_path / "api_keys.json")
     with with_trust(TRUST_LOCAL_OWNER):
         save_auto_execute_enabled(True)
         assert get_auto_execute_enabled() is True

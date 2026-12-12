@@ -316,6 +316,8 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         if dst.is_dir():
             dst = dst / src.name
 
+        if dst.exists() and dst.resolve() != src.resolve():
+            return f"A file named '{dst.name}' already exists there."
         dst.parent.mkdir(parents=True, exist_ok=True)
         origin = src.resolve()
         shutil.move(str(src), str(dst))
@@ -345,6 +347,8 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
         if dst.is_dir():
             dst = dst / src.name
 
+        if dst.exists() and dst.resolve() != src.resolve():
+            return f"A file named '{dst.name}' already exists there."
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         if src.is_dir():

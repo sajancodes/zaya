@@ -115,8 +115,10 @@ class ProactiveScorer:
                         self._conn.execute("COMMIT")
                         return ProactiveAction.SILENT
 
+                # Count *delivered* interventions: a claim that was never spoken
+                # (busy owner, dropped utterance) must not consume the hourly cap.
                 hour_count = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM proactive_interventions WHERE claimed_at >= ? AND action IN (?, ?, ?)",
+                    "SELECT COUNT(*) AS cnt FROM proactive_interventions WHERE delivered_at IS NOT NULL AND delivered_at >= ? AND action IN (?, ?, ?)",
                     (ts - 3600.0, ProactiveAction.NOTIFY_OWNER.value, ProactiveAction.SUGGEST.value, ProactiveAction.RUN_AUTHORIZED_ROUTINE.value),
                 ).fetchone()["cnt"]
                 if hour_count >= self.max_per_hour and not is_critical:

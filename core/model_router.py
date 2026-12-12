@@ -305,6 +305,8 @@ class ModelRouter:
                     continue
 
                 # 2. Authentication check
+                if not health.auth_valid and health.cooldown_until and time.time() >= health.cooldown_until:
+                    health.auth_valid = True
                 if not health.auth_valid:
                     eval_record["eligible"] = False
                     eval_record["rejection_reason"] = "Provider authentication failed"

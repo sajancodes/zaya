@@ -3,6 +3,11 @@ import platform as _platform
 import subprocess as _subprocess
 import sys as _bootstrap_sys
 
+if _bootstrap_sys.argv[1:2] == ["--restart-after-exit"]:
+    from core.desktop_lifecycle import restart_after_exit
+    restart_after_exit(int(_bootstrap_sys.argv[3]), float(_bootstrap_sys.argv[5]))
+    raise SystemExit(0)
+
 if '--install-coding-skill' in _bootstrap_sys.argv:
     from core.coding_skill import install as _install_coding_skill
     try:
@@ -363,7 +368,7 @@ def _clean_transcript(text: str) -> str:
         return ""
     text = _CTRL_RE.sub("", text)
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
-    return text.strip()
+    return " ".join(text.split())
 
 from core.live_tools import INLINE_TOOL_DECLARATIONS, compact_tool_declarations
 TOOL_DECLARATIONS = INLINE_TOOL_DECLARATIONS
@@ -1121,12 +1126,15 @@ class ZayaLive:
         status = str(event.get("stage", "")).replace("_", " ")
         detail = str(event.get("detail", ""))[:240]
         from core.audit import redact
-        self.ui.write_log(f"SYS: Mission {event['mission_id']} · {status} · {redact(detail)}")
+        self.ui.write_log(f"SYS: Mission {event.get('mission_id', '')} · {status} · {redact(detail)}")
 
     def shutdown(self):
         if getattr(self, '_shutdown_requested', False):
             return
         self._shutdown_requested = True
+        for task in tuple(getattr(self, "_background_tasks", ())):
+            if not task.done() and not task.get_loop().is_closed():
+                task.get_loop().call_soon_threadsafe(task.cancel)
         unsubscribe = getattr(self, "_unsubscribe_missions", None)
         if unsubscribe:
             unsubscribe()
@@ -1278,16 +1286,33 @@ class ZayaLive:
             self._turn_done_event.clear()
         self.ui.write_log("SYS: Interrupted — listening...")
 
+    def _track_task(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        tasks = self.__dict__.setdefault("_background_tasks", set())
+        tasks.add(task)
+
+        def finished(done):
+            tasks.discard(done)
+            if not done.cancelled() and done.exception():
+                print(f"[Zaya] Background task failed: {type(done.exception()).__name__}")
+        task.add_done_callback(finished)
+        return task
+
     def speak(self, text: str):
         if not self._loop or not self.session:
             return
-        asyncio.run_coroutine_threadsafe(
+        future = asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
                 turn_complete=True
             ),
             self._loop
         )
+        def report(done):
+            if not done.cancelled() and done.exception():
+                self.ui.write_log(f"ERR: Speech delivery failed ({type(done.exception()).__name__})")
+        future.add_done_callback(report)
+        return future
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
@@ -1549,7 +1574,7 @@ class ZayaLive:
             if response is None:
                 raise RuntimeError('Tool execution returned no response.')
             return normalize((response.response or {}).get("result"))
-        signature = hashlib.sha256(json.dumps(dict(fc.args or {}), sort_keys=True).encode()).hexdigest()
+        signature = hashlib.sha256(json.dumps(dict(fc.args or {}), sort_keys=True, default=str).encode()).hexdigest()
         scope = owner_scope if owner_scope is not None else getattr(self, "_operator_scope", fc.id or "")
         trust = getattr(self, '_operator_trust', None)
         request_id = f"{scope}:{fc.name}:{signature}" if scope else ""
@@ -2112,6 +2137,16 @@ class ZayaLive:
             from core.coding_jobs import get_jobs
             if not get_jobs().notice_current(item):
                 return False
+        def reminder_current():
+            from core.reminders import get_reminders
+            try:
+                current = get_reminders().get(item["id"])
+            except (ValueError, KeyError):
+                return False
+            return bool(current and current["cancelled_at"] is None and current["voice_queued_at"] is None)
+
+        if mode == "reminder" and not reminder_current():
+            return False
         epoch = getattr(self, '_owner_epoch', 0)
         text = item.get('announcement', item['summary'])
         if mode:
@@ -2130,11 +2165,8 @@ class ZayaLive:
             active = self._calls.active()
             if active is None or active.call_id != item['call_id'] or active.state != 'answered':
                 return False
-        if mode == 'reminder':
-            from core.reminders import get_reminders
-            current = get_reminders().get(item['id'])
-            if current['cancelled_at'] is not None or current['voice_queued_at'] is not None:
-                return False
+        if mode == "reminder" and not reminder_current():
+            return False
         self.ui.write_log('Zaya: ' + (transcript or item['summary']))
         self._visemes.feed_text(transcript or item['summary'])
         self._turn_done_event.clear()
@@ -2420,35 +2452,36 @@ class ZayaLive:
             if _mic_dev is not None:
                 print(f"[Zaya] 🎤 Input device: {_mic_name}")
 
-            candidates = []
-            if _mic_dev is not None:
-                candidates.append((_mic_dev, _mic_name))
-            candidates.append((None, "system default"))
-            try:
-                for d_name in audio_devices.list_devices("input"):
-                    idx = audio_devices.resolve(d_name, "input")
-                    if idx is not None and not any(c[0] == idx for c in candidates):
-                        candidates.append((idx, d_name))
-            except Exception:
-                pass
-
-            _mic_stream = None
-            last_err = None
-            for dev_idx, label in candidates:
+            while not getattr(self, "_shutdown_requested", False):
+                candidates = []
+                if _mic_dev is not None:
+                    candidates.append((_mic_dev, _mic_name))
+                candidates.append((None, "system default"))
                 try:
-                    _mic_stream = _open_mic(dev_idx)
-                    if dev_idx != _mic_dev and _mic_dev is not None:
-                        print(f"[Zaya] 🎤 Mic fallback: using '{label}'")
-                    break
-                except Exception as _e:
-                    last_err = _e
-                    print(f"[Zaya] ⚠️  Mic '{label}' failed: {_e}")
+                    for d_name in audio_devices.list_devices("input"):
+                        idx = audio_devices.resolve(d_name, "input")
+                        if idx is not None and not any(c[0] == idx for c in candidates):
+                            candidates.append((idx, d_name))
+                except Exception:
+                    pass
 
-            if _mic_stream is None:
-                print(f"[Zaya] ⚠️  All microphones unavailable ({last_err}) — keeping session alive without audio input")
-                self.ui.write_log("SYS: Microphone input unavailable; voice input paused.")
-                while True:
-                    await asyncio.sleep(1.0)
+                _mic_stream = None
+                last_err = None
+                for dev_idx, label in candidates:
+                    try:
+                        _mic_stream = _open_mic(dev_idx)
+                        if dev_idx != _mic_dev and _mic_dev is not None:
+                            print(f"[Zaya] 🎤 Mic fallback: using '{label}'")
+                        break
+                    except Exception as _e:
+                        last_err = _e
+                        print(f"[Zaya] ⚠️  Mic '{label}' failed: {_e}")
+                if _mic_stream is not None:
+                    break
+                self.ui.write_log("SYS: Microphone unavailable. Retrying in five seconds.")
+                await asyncio.sleep(5)
+            else:
+                return
 
             with _mic_stream:
                 print("[Zaya] 🎤 Mic stream open")
@@ -2477,7 +2510,7 @@ class ZayaLive:
                         try:
                             path.parent.mkdir(parents=True, exist_ok=True)
                             await asyncio.to_thread(path.write_text, json.dumps(snapshot), encoding='utf-8')
-                        except OSError:
+                        except (OSError, ValueError, TypeError, OverflowError):
                             pass  # Diagnostic storage must never stop microphone delivery.
         except Exception as e:
             print(f"[Zaya] ❌ Mic: {e}")
@@ -2898,10 +2931,11 @@ class ZayaLive:
                                 # This turn_complete IS the vision answer — close camera + release busy flag
                                 self._vision_close_pending = False
                                 self._vision_busy = False
-                                async def _cam_close():
+                                async def _cam_close(session=self.session):
                                     await asyncio.sleep(2.0)
-                                    self.ui.stop_camera_stream()
-                                asyncio.create_task(_cam_close())
+                                    if self.session is session and not self._vision_busy:
+                                        self.ui.stop_camera_stream()
+                                self._track_task(_cam_close())
 
                     if response.tool_call:
                         authorization = ((input_scope, input_goal, input_trust)
@@ -3321,6 +3355,21 @@ class ZayaLive:
         dashboard = self._dashboard
         if dashboard is None:
             return
+        try:
+            await self._dashboard_command_loop(dashboard, get_gate)
+        finally:
+            # Shutdown: fail every still-queued command explicitly so a phone
+            # never waits forever for an envelope that will never come.
+            try:
+                while True:
+                    queued = dashboard._command_queue.get_nowait()
+                    rid = queued.get("request_id") if isinstance(queued, dict) else ""
+                    if rid:
+                        get_gate().complete(rid, ok=False, error="Zaya is shutting down.")
+            except Exception:
+                pass
+
+    async def _dashboard_command_loop(self, dashboard, get_gate):
         while True:
             try:
                 item = await asyncio.wait_for(
@@ -3376,7 +3425,14 @@ class ZayaLive:
         self._last_user_speech = time.monotonic()
         self._local_caption = ""
         if source != "microphone":
-            return  # Owner text was already archived at ingress.
+            # owner_text was already archived at ingress. Record injected
+            # turns (briefing prompts, monitor alerts) in the local log/store
+            # so they are not silently lost — without treating them as owner
+            # speech (no goal, no broadcast).
+            if source != "owner_text" and text:
+                self._session_log.append(f"User: {text}")
+                asyncio.create_task(self._conversation_write("append", "user", text))
+            return
         from core.execution_policy import TRUST_UNKNOWN
         from core.event_bus import bus
 
@@ -3559,8 +3615,12 @@ class ZayaLive:
         from core.ai.runtime import build_local_runtime
         from core.ai.settings import engine_mode, local_pipeline_settings, write_readiness
 
+        # Exit when the owner changes engine in Settings. (The old guard
+        # required backup=None, so once voice backup armed there was no way
+        # back to Gemini Live short of a restart.)
+        mode_at_entry = engine_mode()
         while not getattr(self, "_shutdown_requested", False):
-            if backup is None and engine_mode() != "local_pipeline":
+            if engine_mode() != mode_at_entry:
                 return
             pipeline = None
             try:
@@ -3744,9 +3804,9 @@ class ZayaLive:
             self._dashboard = DashboardServer()
             self._dashboard.assistant_ready = lambda: self.session is not None
             self._dashboard.set_connect_callback(self._on_phone_connected)
-            asyncio.create_task(self._dashboard.serve())
+            self._track_task(self._dashboard.serve())
             # Runs for the whole lifetime, not just inside an active session
-            asyncio.create_task(self._process_dashboard_commands())
+            self._track_task(self._process_dashboard_commands())
         except Exception as e:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
@@ -3921,12 +3981,13 @@ class ZayaLive:
                 # assistant would never come back at all: the feature meant to
                 # survive a reconnect would be the thing preventing one. Drop it
                 # once and let the next attempt start clean.
-                if _resumed_with and (
-                    "resum" in str(e).lower()
-                    or "handle" in str(e).lower()
-                    or "INVALID_ARGUMENT" in str(e)
-                    or "NOT_FOUND" in str(e)
-                ):
+                def rejected_checkpoint(error):
+                    if isinstance(error, BaseExceptionGroup):
+                        return any(rejected_checkpoint(child) for child in error.exceptions)
+                    message = str(error).lower()
+                    return any(token in message for token in ("resumption", "resume handle", "session handle", "invalid_argument", "not_found"))
+
+                if _resumed_with and rejected_checkpoint(e):
                     print("[Zaya] 🔗 Provider checkpoint rejected — starting fresh")
                     self.ui.write_log("SYS: Provider checkpoint expired — starting fresh. Local History is preserved.")
                     try:
@@ -4028,7 +4089,7 @@ class ZayaLive:
                     while not self.ui.is_ready() and engine_mode() != "local_pipeline":
                         await asyncio.sleep(1)
                     print("[Zaya] New API key saved — reconnecting...")
-                    _conn_backoff = 3
+                    self._conn_backoff = _conn_backoff = 3
                     continue
 
                 # Network / timeout errors — log clearly and back off

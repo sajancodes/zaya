@@ -157,16 +157,15 @@ class MetacognitiveEngine:
             if not m:
                 return {"name": clean_name, "status": "healthy", "can_execute": True}
 
-            # Check if tripped cooldown has expired
-            if m.status == "tripped" and now >= m.tripped_until:
-                m.status = "degraded"  # Half-open state for retry
-                m.consecutive_failures = 1
-                self._save()
+            # Half-open is *derived* on the read path: a health check must not
+            # rewrite stored status/counters (record_execution owns those
+            # transitions on the next observed outcome).
+            status = "degraded" if m.status == "tripped" and now >= m.tripped_until else m.status
 
-            can_execute = m.status != "tripped"
+            can_execute = status != "tripped"
             return {
                 "name": clean_name,
-                "status": m.status,
+                "status": status,
                 "can_execute": can_execute,
                 "success_rate": round(m.success_rate, 3),
                 "avg_latency_ms": round(m.avg_latency_ms, 2),

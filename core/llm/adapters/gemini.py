@@ -34,6 +34,14 @@ class GeminiAdapter(BaseAdapter):
     def supports_multimodal(self) -> bool:
         return True
 
+    def _raise_response_error(self, response, key):
+        import re
+        text = re.sub(r"(?i)key=[^&\s]+", "key=[redacted]", response.text.replace(key, "[redacted]"))
+        if response.status_code in (401, 403, 429):
+            from core.gemini_keys import pool
+            pool.limited(key, text, resource="text")
+        raise self.classify_http_error(response.status_code, text, dict(response.headers))
+
     def get_api_key(self) -> str:
         # Check if core.gemini_keys pool is available
         try:
@@ -129,7 +137,7 @@ class GeminiAdapter(BaseAdapter):
 
         model = self.config.model or "gemini-2.5-flash"
         base = self.config.base_url.rstrip("/")
-        url = f"{base}/v1beta/models/{model}:generateContent?key={key}"
+        url = f"{base}/v1beta/models/{model}:generateContent"
 
         system_instruction, contents = self.format_contents(messages)
 
@@ -149,24 +157,18 @@ class GeminiAdapter(BaseAdapter):
         start_time = time.monotonic()
 
         try:
-            resp = requests.post(url, json=payload, timeout=timeout)
+            resp = requests.post(url, headers={"x-goog-api-key": key}, allow_redirects=False, json=payload, timeout=timeout)
         except requests.exceptions.Timeout as e:
             raise TimeoutError(f"Gemini request timed out after {timeout}s", provider="gemini", raw_error=e)
         except requests.exceptions.ConnectionError as e:
-            raise ProviderUnavailableError(f"Connection to Gemini failed: {e}", provider="gemini", raw_error=e)
+            raise ProviderUnavailableError("Connection to Gemini failed", provider="gemini", raw_error=e)
         except Exception as e:
-            raise LLMError(f"Gemini error: {e}", provider="gemini", raw_error=e)
+            raise LLMError("Gemini request failed", provider="gemini", raw_error=e)
 
         latency_ms = (time.monotonic() - start_time) * 1000.0
 
         if resp.status_code != 200:
-            # Report quota or permission failures to key pool
-            try:
-                from core.gemini_keys import pool
-                pool.limited(key, resp.text, resource="text")
-            except Exception:
-                pass
-            raise self.classify_http_error(resp.status_code, resp.text, dict(resp.headers))
+            self._raise_response_error(resp, key)
 
         try:
             data = resp.json()
@@ -223,7 +225,7 @@ class GeminiAdapter(BaseAdapter):
 
         model = self.config.model or "gemini-2.5-flash"
         base = self.config.base_url.rstrip("/")
-        url = f"{base}/v1beta/models/{model}:streamGenerateContent?key={key}&alt=sse"
+        url = f"{base}/v1beta/models/{model}:streamGenerateContent?alt=sse"
 
         system_instruction, contents = self.format_contents(messages)
         payload: Dict[str, Any] = {
@@ -236,19 +238,22 @@ class GeminiAdapter(BaseAdapter):
             payload["tools"] = self.format_tools(tools)
 
         timeout = timeout_sec or self.config.timeout_sec
+        deadline = time.monotonic() + timeout
         try:
-            resp = requests.post(url, json=payload, timeout=timeout, stream=True)
+            resp = requests.post(url, headers={"x-goog-api-key": key}, allow_redirects=False, json=payload, timeout=timeout, stream=True)
         except requests.exceptions.Timeout as e:
             raise TimeoutError("Gemini streaming timed out", provider="gemini", raw_error=e)
         except requests.exceptions.ConnectionError as e:
             raise ProviderUnavailableError("Gemini connection failed", provider="gemini", raw_error=e)
         except Exception as e:
-            raise LLMError(f"Gemini error: {e}", provider="gemini", raw_error=e)
+            raise LLMError("Gemini request failed", provider="gemini", raw_error=e)
 
         try:
             if resp.status_code != 200:
-                raise self.classify_http_error(resp.status_code, resp.text, dict(resp.headers))
+                self._raise_response_error(resp, key)
             for line in resp.iter_lines(decode_unicode=True):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Streaming deadline exceeded", provider=self.config.name)
                 if not line:
                     continue
                 if isinstance(line, bytes):

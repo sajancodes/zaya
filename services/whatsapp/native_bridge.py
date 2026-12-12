@@ -78,10 +78,10 @@ def normalize_event(event: dict, owner_id: str = '') -> Message:
         aliases, chat = (chat,), validate_chat_id(peer)
     sender = owner_id if owner and owner_id else peer
     # Outgoing pushName belongs to the account owner, never the recipient.
-    name = '' if owner else str(event.get('senderName') or event.get('chatName') or '')
+    name = '' if owner else str(event.get('senderName') or ('' if chat.endswith('@g.us') else event.get('chatName')) or '')
     return Message(str(event['messageId']), chat, sender,
                    str(event.get('body', '')), float(timestamp), 'outgoing' if owner else 'incoming',
-                   'native_bridge', name,
+                   'native_bridge', name, chat_name=str(event.get('chatName') or ''),
                    ai_generated=False, reply_to_id=event.get('quotedMessageId'), complete=True, chat_aliases=aliases)
 
 
@@ -95,7 +95,9 @@ class NativeBridge:
         self.port = port
         self.url = f'http://127.0.0.1:{port}'
         self.http = requests.Session()
-        self.http.trust_env = False  # local bridge traffic never goes through a proxy
+        import secrets
+        self.http.trust_env = False
+        self._secret = secrets.token_hex(32)
         self.process = None
         self.ready = False
         self.error: str | None = None
@@ -140,6 +142,7 @@ class NativeBridge:
         node = shutil.which('node')
         if not node or not bridge.is_file() or not (bridge.parent / 'node_modules').is_dir():
             raise RuntimeError('WhatsApp bridge or its Node dependencies are unavailable.')
+        original_bridge = bridge
         if self.read_state_callback:
             from services.whatsapp.bridge_read_state import prepare_bridge
             try:
@@ -160,18 +163,25 @@ class NativeBridge:
             raise RuntimeError('Existing bridge health could not be verified.') from error
         else:
             try:
-                self.process = verified_orphan(self.port, bridge, Path(self.connection['session_path']))
+                try:
+                    orphan = verified_orphan(self.port, bridge, Path(self.connection['session_path']))
+                except RuntimeError:
+                    orphan = verified_orphan(self.port, original_bridge, Path(self.connection['session_path']))
+                # A new owner must rotate the in-memory bridge credential.
+                orphan.process.terminate()
+                orphan.process.wait(timeout=5)
             except Exception as error:
                 self.lease.close()
                 self.lease = None
                 raise RuntimeError(f'Existing bridge ownership refused: {error}') from error
-            self.thread = threading.Thread(target=self._poll, daemon=True, name='ZayaWhatsAppBridge')
-            self.thread.start()
-            return
+        import tempfile
+        self._outbox = tempfile.TemporaryDirectory(prefix="zaya-wa-")
+        self.http.headers["X-Zaya-Bridge"] = self._secret
         # Process-local policy allows contact observations only. This does not
         # weaken Telegram or change Hermes profile allowlists. Zaya never routes
         # this content to the privileged operator, even owner outgoing text.
-        env = dict(os.environ, WHATSAPP_MODE='bot', WHATSAPP_ALLOWED_USERS='*',
+        env = dict(os.environ, ZAYA_BRIDGE_TOKEN=self._secret, ZAYA_BRIDGE_OUTBOX=self._outbox.name,
+                   WHATSAPP_MODE='bot', WHATSAPP_ALLOWED_USERS='*',
                    WHATSAPP_DM_POLICY='open', WHATSAPP_FORWARD_OWNER_MESSAGES='true',
                    WHATSAPP_SEND_READ_RECEIPTS='false', WHATSAPP_REPLY_PREFIX='', HERMES_HOME=str(home))
         options = {'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
@@ -207,11 +217,12 @@ class NativeBridge:
                     events = response.json()
                     if not isinstance(events, list):
                         raise ValueError('Bridge returned an invalid message batch.')
+                    self.error = None
                     for event in events:
                         try:
                             if not isinstance(event, dict):
                                 raise ValueError('Invalid bridge event')
-                            if event.get('event') == 'chat.read_state':
+                            if event.get('event') in {'chat.read_state', 'message.read_state'}:
                                 if self.read_state_callback:
                                     try:
                                         self.read_state_callback(event)
@@ -289,11 +300,16 @@ class NativeBridge:
         if reply_to_id:
             payload['replyTo'] = reply_to_id
         try:
-            response = self.http.post(self.url + '/send-media', json=payload, timeout=120)
+            import tempfile
+            with tempfile.TemporaryDirectory(dir=self._outbox.name) as directory:
+                staged = Path(directory) / path_obj.name
+                shutil.copyfile(path_obj, staged)
+                payload['filePath'] = str(staged)
+                response = self.http.post(self.url + '/send-media', json=payload, timeout=120, allow_redirects=False)
             result = response.json()
             if not isinstance(result, dict):
                 raise ValueError('Invalid send result')
-        except (requests.RequestException, ValueError) as e:
+        except (OSError, requests.RequestException, ValueError) as e:
             return subprocess.CompletedProcess([], 1, json.dumps({'error': f'Bridge media delivery failed: {e}'}), '')
         if result.get('messageId'):
             result['message_id'] = result['messageId']
@@ -317,6 +333,8 @@ class NativeBridge:
         if hasattr(self, 'thread'):
             self.thread.join(timeout=5)
         self.http.close()
+        if hasattr(self, "_outbox"):
+            self._outbox.cleanup()
         if self.lease:
             self.lease.close()
             self.lease = None

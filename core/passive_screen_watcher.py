@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import logging
 import re
 import sys
 import time
@@ -158,8 +159,12 @@ class PassiveScreenWatcher:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        target_loop = loop or getattr(self, "_loop", None) or running_loop
+        target_loop = loop or getattr(self, "_loop", None)
         if target_loop is None or target_loop.is_closed():
+            target_loop = running_loop
+        if target_loop is None or target_loop.is_closed():
+            import logging
+            logging.getLogger(__name__).warning("Screen watcher cannot start without an active event loop")
             return
         if running_loop is not target_loop:
             target_loop.call_soon_threadsafe(self.start, target_loop)

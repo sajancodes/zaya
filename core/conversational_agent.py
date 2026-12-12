@@ -109,9 +109,14 @@ class ConversationalAgent:
                 continue
             spoken_tokens = set(spoken.split())
             length_ratio = min(len(clean), len(spoken)) / max(len(clean), len(spoken))
-            token_overlap = len(clean_tokens & spoken_tokens) / len(clean_tokens)
-            # Require substantial overlap before treating input as an echo.
-            if length_ratio < 0.6 and token_overlap < 0.8:
+            # Normalise by the *shorter* side: overlap relative to the incoming
+            # tokens alone scores 1.0 for any short command that merely occurs
+            # inside a long Zaya utterance ("chrome" inside a long reply).
+            denom = min(len(clean_tokens), len(spoken_tokens))
+            token_overlap = len(clean_tokens & spoken_tokens) / denom if denom else 0.0
+            # Require substantial overlap *and* comparable length before
+            # treating input as an echo.
+            if length_ratio < 0.5 or token_overlap < 0.8:
                 continue
             if (clean in spoken or spoken in clean
                     or token_overlap >= 0.8):
@@ -260,7 +265,7 @@ class ConversationalAgent:
             )
 
         # 6. Option selection: "Do the second option", "Option 1", "Pick the first"
-        option_match = re.search(r"(?:do|pick|choose|select|take)?\s*(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|option\s+[1-5]|[1-5])(?:\s+option)?", clean)
+        option_match = re.fullmatch(r"(?:do|pick|choose|select|take|use)?\s*(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|option\s+[1-5]|[1-5])(?:\s+(?:one|option))?\.?", clean)
         if option_match and last_zaya and (last_zaya.options or self._extract_options_from_text(last_zaya.text)):
             available_options = last_zaya.options or self._extract_options_from_text(last_zaya.text)
             ord_str = option_match.group(1).replace("option", "").strip()

@@ -39,12 +39,29 @@ class HermesAdapter:
             self.command = [executable, 'send']
         return self.command
 
+    def _expire_stale_pending(self, request_id: str) -> None:
+        """Drop a crash-leftover 'pending' intent so its send can retry.
+
+        A worker killed between reserve_send and finish_send otherwise wedges
+        the request_id at 'partial' forever (auto-replies use deterministic
+        ids, so the reply would be permanently lost while reported handled).
+        Only intents older than the maximum transport timeout are expired.
+        """
+        try:
+            with self.store.lock, self.store.db:
+                self.store.db.execute(
+                    "DELETE FROM wa_send_intents WHERE request_id=? AND status='pending' AND created_at < ?",
+                    (request_id, time.time() - 150))
+        except Exception:
+            pass
+
     def send(self, chat_id: str, text: str, request_id: str, reply_to_id: str | None = None) -> ToolResult:
         validate_chat_id(chat_id)
         if not text.strip() or len(text) > 20000 or not request_id:
             return ToolResult('failed', 'Message text and an idempotency request ID are required.')
         if re.search(r'(?i)MEDIA\s*:|\[\[', text):
             return ToolResult('failed', 'Transport attachment/control directives are not allowed in text messages.')
+        self._expire_stale_pending(request_id)
         previous = self.store.rows('SELECT * FROM wa_send_intents WHERE request_id=?', (request_id,))
         if previous:
             item = previous[0]
@@ -102,12 +119,19 @@ class HermesAdapter:
         if not request_id:
             return ToolResult('failed', 'An idempotency request ID is required.')
         display_name = file_name or path_obj.name
-        intent_text = f"[Media: {display_name}] {caption}".strip()
+        import hashlib
+        try:
+            with path_obj.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError as error:
+            return ToolResult("failed", f"Cannot read attachment: {error}")
+        intent_text = json.dumps([digest, display_name, caption, media_type, reply_to_id])
+        self._expire_stale_pending(request_id)
         previous = self.store.rows('SELECT * FROM wa_send_intents WHERE request_id=?', (request_id,))
         if previous:
             item = previous[0]
-            if item['chat_id'] != chat_id:
-                return ToolResult('failed', 'Request ID already belongs to a different recipient.')
+            if item['chat_id'] != chat_id or item['text'] != intent_text:
+                return ToolResult('failed', 'Request ID already belongs to different media or recipient.')
             return ToolResult('success' if item['status'] == 'accepted' else 'partial',
                               'Media already accepted; it was not sent again.' if item['status'] == 'accepted' else 'Prior send is failed or uncertain; inspect it before explicitly retrying.',
                               {'message_id': item['message_id'], 'transport_status': item['status'], 'deduplicated': True},

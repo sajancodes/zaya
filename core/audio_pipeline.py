@@ -128,10 +128,6 @@ class AudioPlaybackPipeline:
                         self.turn_done_event.clear()
                     continue
 
-                if not is_speaking:
-                    is_speaking = True
-                    self.set_speaking(True)
-
                 batch = bytearray(chunk)
                 while len(batch) < 9600:
                     try:
@@ -141,6 +137,9 @@ class AudioPlaybackPipeline:
                 aligned_len = len(batch) & ~1
                 if aligned_len <= 0:
                     continue
+                if not is_speaking:
+                    is_speaking = True
+                    self.set_speaking(True)
                 payload = bytes(batch[:aligned_len])
 
                 try:
@@ -154,7 +153,7 @@ class AudioPlaybackPipeline:
                         self.echo_guard.note_output(pcm, RECEIVE_SAMPLE_RATE, lvl)
                     frames = _pcm_visemes(pcm, sr=RECEIVE_SAMPLE_RATE) if _pcm_visemes else []
 
-                    now = time.time()
+                    now = time.monotonic()
                     horizon = self.out_latency + _CURSOR_SLACK
                     if not (now <= self.play_cursor <= now + horizon):
                         self.play_cursor = now + _FIRST_SOUND
@@ -163,7 +162,7 @@ class AudioPlaybackPipeline:
 
                     if frames and self.viseme_tracker:
                         frames = self.viseme_tracker.frames(frames, hop)
-                        self.ui.push_visemes(frames, hop, at)
+                        self.ui.push_visemes(frames, hop, time.time() + (at - time.monotonic()))
                         self.out_level = max(f[0] for f in frames)
                     else:
                         self.ui.set_audio_level(lvl)
@@ -185,7 +184,10 @@ class AudioPlaybackPipeline:
                             except Exception:
                                 pass
                             try:
-                                stream = _open_spk(None)
+                                stream = _open_spk(spk_dev)
+                                latency = float(getattr(stream, "latency", 0) or 0)
+                                if 0 < latency < 1:
+                                    self.out_latency = latency
                                 await asyncio.to_thread(stream.write, payload)
                             except asyncio.CancelledError:
                                 raise

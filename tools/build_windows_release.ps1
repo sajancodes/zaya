@@ -30,6 +30,9 @@ try {
     if (-not (Test-Path $venvPython)) {
         throw "Main Python environment not found at $venvPython"
     }
+    if (-not $SkipWorkerBuild -and -not (Test-Path $handsPython)) {
+        throw "Isolated hand worker environment not found at $handsPython. Run tools/setup_hands.ps1 first (the main venv has no mediapipe; the worker would build broken)."
+    }
 
     # 1. Spatial renderer build (Vite/Three.js frontend)
     $rendererDir = Join-Path $repoRoot "spatial_renderer"

@@ -70,7 +70,7 @@ def test_storage_sentinel_clean_junk(tmp_path):
 
     with patch("tempfile.gettempdir", return_value=str(tmp_path)):
         with with_trust(TRUST_LOCAL_OWNER):
-            res_raw = storage_sentinel({"action": "clean_junk", "max_age_hours": 24})
+            res_raw = storage_sentinel({"action": "clean_junk", "max_age_hours": 24, "confirm": True})
             res = json.loads(res_raw)
             assert res["status"] == "success"
             assert res["data"]["deleted_count"] >= 1

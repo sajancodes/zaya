@@ -80,6 +80,7 @@ class AutonomousGoalRunner:
             goal=goal,
             plan={"project": project_context, "steps": steps or []},
             source="autonomous_agent",
+            max_attempts=max(1, min(max_steps, MAX_AUTONOMOUS_STEPS)) * MAX_STEP_RETRIES,
         )
         task_id = task.id
 
@@ -240,8 +241,9 @@ class AutonomousGoalRunner:
             step.retries = attempt
             try:
                 self.runtime.attempt(task_id, step.description)
-            except Exception:
-                pass  # Ignore attempt limit if retrying inside runner
+            except ValueError as error:
+                step.error = str(error)
+                return False
 
             result = self.tool_executor(step.tool, step.parameters)
             evidence_log.append({

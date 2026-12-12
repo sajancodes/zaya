@@ -39,7 +39,7 @@ class HandController:
         self.keyboard_visible = False
 
     def _inject(self, key):
-        if self.mode != InteractionMode.KEYBOARD and not self.keyboard_visible:
+        if self.mode != InteractionMode.KEYBOARD or not self.keyboard_visible:
             return False
 
         # Ensure we never inject into Zaya itself or when foreground is invalid
@@ -263,7 +263,8 @@ class HandController:
             if self.tracker.state == "ACTIVE" and self.last_start and self.last_start[2] == int(device):
                 self.set_mode(requested, sensitivity)
                 return
-            self.stop()
+        self.stop()
+        with self.lock:
             self.mode = requested
             from .calibration import Calibration
             self.keyboard.config = Calibration(press=0.2 / sensitivity, release=0.07 / sensitivity, min_velocity=0.8 / sensitivity)

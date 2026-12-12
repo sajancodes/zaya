@@ -130,6 +130,7 @@ class OnboardingWizard(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._probe_done.connect(self._finish_probe)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setObjectName("OnboardingWizard")
         self.setStyleSheet(f"""
@@ -458,22 +459,26 @@ class OnboardingWizard(QWidget):
         provider = "gemini" if self.radio_gemini.isChecked() else "openai"
 
         def _test_in_background():
-            ok, msg = probe_provider_connection(provider, raw_key)
-            self._tested_key = raw_key
-            self._test_passed = ok
-
-            def _update_ui():
-                self.btn_test.setEnabled(True)
-                self.lbl_test_status.setText(msg)
-                self.lbl_test_status.setStyleSheet(f"color: {C_GREEN if ok else C_RED}; font-weight: 600;")
-                if ok:
-                    self.btn_next.setEnabled(True)
-
-            from PyQt6.QtCore import QMetaObject, Q_ARG
-            # Run callback on Qt thread
-            _update_ui()
+            try:
+                ok, msg = probe_provider_connection(provider, raw_key)
+            except Exception:
+                ok, msg = False, "Connection test failed."
+            self._probe_done.emit(provider, raw_key, ok, msg)
 
         threading.Thread(target=_test_in_background, daemon=True).start()
+
+    _probe_done = pyqtSignal(str, str, bool, str)
+
+    def _finish_probe(self, provider, raw_key, ok, msg):
+        self.btn_test.setEnabled(True)
+        if raw_key != self.key_input.text().strip() or provider != ("gemini" if self.radio_gemini.isChecked() else "openai"):
+            self.lbl_test_status.clear()
+            return
+        self._tested_key = raw_key
+        self._test_passed = ok
+        self.lbl_test_status.setText(msg)
+        self.lbl_test_status.setStyleSheet(f"color: {C_GREEN if ok else C_RED}; font-weight: 600;")
+        self.btn_next.setEnabled(ok)
 
     # -----------------------------------------------------------------------
     # Page 4: Permissions & Preferences

@@ -14,22 +14,23 @@ import warnings
 from core.execution_policy import require_owner
 
 
+from core.audio_com import com_audio
+
+
+@com_audio
 def _get_default_speakers() -> Dict[str, Any]:
     """Retrieve the primary default playback device name and volume."""
     try:
         from pycaw.pycaw import AudioUtilities
         spk = AudioUtilities.GetSpeakers()
         name = getattr(spk, "FriendlyName", "Default Speakers")
-        vol_scalar = 100
-        try:
-            vol_scalar = round(spk.EndpointVolume.GetMasterVolumeLevelScalar() * 100)
-        except Exception:
-            pass
+        vol_scalar = round(spk.EndpointVolume.GetMasterVolumeLevelScalar() * 100)
         return {"device": name, "volume_percent": vol_scalar}
     except Exception as e:
         return {"device": "Unknown", "volume_percent": 0, "error": str(e)}
 
 
+@com_audio
 def _list_active_devices() -> List[Dict[str, Any]]:
     """List all connected and active playback and capture audio devices."""
     devices = []
@@ -49,10 +50,11 @@ def _list_active_devices() -> List[Dict[str, Any]]:
                     "type": "recording" if is_mic else "playback",
                 })
     except Exception:
-        pass
+        raise
     return devices
 
 
+@com_audio
 def _list_app_sessions() -> List[Dict[str, Any]]:
     """List applications currently holding active audio sessions."""
     sessions_list = []
@@ -73,10 +75,11 @@ def _list_app_sessions() -> List[Dict[str, Any]]:
                 except Exception:
                     continue
     except Exception:
-        pass
+        raise
     return sessions_list
 
 
+@com_audio
 def _control_app_audio(app_name: str, volume: Optional[int] = None, mute: Optional[bool] = None) -> Dict[str, Any]:
     """Adjust volume or mute state for a specific application."""
     clean_target = app_name.lower().strip()
@@ -299,6 +302,8 @@ def audio_switcher(parameters: dict, **_kwargs) -> str:
     # 7. Audio Ecosystem Summary
     if action == "summary":
         spk = _get_default_speakers()
+        if spk.get("error"):
+            return json.dumps({"status": "error", "message": spk["error"]})
         devs = _list_active_devices()
         sessions = _list_app_sessions()
         summary = (

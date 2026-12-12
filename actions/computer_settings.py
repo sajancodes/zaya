@@ -182,6 +182,10 @@ def volume_mute():
 
 
 
+from core.audio_com import com_audio
+
+
+@com_audio
 def volume_get() -> int | None:
 
     """Current master volume 0-100, or None if this platform will not say.
@@ -326,6 +330,7 @@ def brightness_set(value: int) -> None:
 
 
 
+@com_audio
 def volume_set(value: int):
 
     value = max(0, min(100, int(value)))
@@ -362,13 +367,9 @@ def volume_set(value: int):
 
                 return
 
+            raise RuntimeError("No writable audio endpoint")
         except Exception as e:
-
-            print(f"[Settings] pycaw failed, using keypress fallback: {e}")
-
-            pyautogui.press("volumemute")
-
-            pyautogui.press("volumemute")
+            raise RuntimeError(f"Windows volume change failed: {e}") from e
 
     elif _OS == "Darwin":
 
@@ -1976,7 +1977,7 @@ _ALIASES = {
 
 
 
-_VALUE_ACTIONS = {"volume_set", "type_text", "press_key", "reload_n",
+_VALUE_ACTIONS = {"volume_set", "type_text", "press_key", "reload_n", "wallpaper", "set_wallpaper",
 
                   "scroll_up", "scroll_down"}
 
@@ -2114,9 +2115,9 @@ def computer_settings(
 
     params      = parameters or {}
 
-    raw_action  = params.get("action", "").strip()
+    raw_action  = str(params.get("action") or "").strip()
 
-    description = params.get("description", "").strip()
+    description = str(params.get("description") or "").strip()
 
     value       = params.get("value", None)
 
@@ -2160,7 +2161,7 @@ def computer_settings(
 
         "sleep_display", "screen_off", "lock_screen",
 
-        "volume_set", "volume_get",
+        "volume_set", "volume_get", "wallpaper", "set_wallpaper",
 
         "standby", "enter_standby", "standby_mode",
 
@@ -2294,7 +2295,7 @@ def computer_settings(
 
         try:
 
-            target = int(value if value is not None else 50)
+            target = max(0, min(100, int(value if value is not None else 50)))
 
             before = volume_get()
 
@@ -2374,6 +2375,30 @@ def computer_settings(
 
 
 
+    if action in ("set_wallpaper", "wallpaper"):
+
+        path_str = str(value or params.get("path") or "").strip()
+
+        if not path_str:
+
+            return "No image path provided for wallpaper."
+
+        p = Path(path_str).resolve()
+
+        if not p.exists():
+
+            return f"Wallpaper image not found: {p}"
+
+        if sys.platform == "win32":
+
+            import ctypes
+
+            res = ctypes.windll.user32.SystemParametersInfoW(20, 0, str(p), 3)
+
+            return f"Desktop wallpaper set to {p.name}." if res else "Could not set wallpaper."
+
+        return "Wallpaper setting is currently supported on Windows."
+
     func = ACTION_MAP.get(action)
 
     if not func:
@@ -2444,29 +2469,6 @@ def computer_settings(
 
 
 
-    elif action in ("set_wallpaper", "wallpaper"):
-
-        path_str = str(value or params.get("path", "")).strip()
-
-        if not path_str:
-
-            return "No image path provided for wallpaper."
-
-        p = Path(path_str).resolve()
-
-        if not p.exists():
-
-            return f"Wallpaper image not found: {p}"
-
-        if sys.platform == "win32":
-
-            import ctypes
-
-            res = ctypes.windll.user32.SystemParametersInfoW(20, 0, str(p), 3)
-
-            return f"Desktop wallpaper set to {p.name}." if res else "Could not set wallpaper."
-
-        return "Wallpaper setting is currently supported on Windows."
 
 
 

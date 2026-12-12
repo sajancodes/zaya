@@ -87,6 +87,9 @@ class InstagramWebhookHandler(BaseHTTPRequestHandler):
 
         # Cryptographic signature validation with Meta App Secret
         app_secret = self.server_config.app_secret.strip()
+        if not (app_secret or "").strip():
+            self.send_error(403)
+            return
         if app_secret:
             sig_header = self.headers.get("X-Hub-Signature-256", "")
             if not sig_header.startswith("sha256="):
@@ -175,7 +178,7 @@ class InstagramWebhookServer:
         self,
         config: InstagramConfig,
         message_callback: Callable[[InstagramMessage], None],
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
     ) -> None:
         self.config = config
         self.message_callback = message_callback

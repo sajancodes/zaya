@@ -189,9 +189,20 @@ def storage_sentinel(parameters: dict, **_kwargs) -> str:
         )
         return json.dumps({"status": "success", "summary": summary, "data": waste}, indent=2)
 
-    # 3. Clean Temp Waste
+    # 3. Clean Temp Waste — destructive: require explicit confirmation, like
+    # the recycle-bin tool. The shared %TEMP% tree holds other apps' scratch
+    # (installers, Office/browser temp); age alone is not ownership.
     if action in ("clean_junk", "clean", "purge"):
-        max_age = int(parameters.get("max_age_hours") or 24)
+        if parameters.get("confirm") is not True:
+            return json.dumps({
+                "status": "confirmation_required",
+                "message": ("Deleting temp files is permanent. Re-run with confirm=true to delete "
+                            "files older than the given age in the shared temp directory."),
+            }, indent=2)
+        try:
+            max_age = int(parameters.get("max_age_hours") or 24)
+        except (TypeError, ValueError):
+            max_age = 24
         cleaned = _clean_temp_waste(max_age)
         summary = (
             f"Cleaned {cleaned['deleted_count']} temporary file(s), "

@@ -16,6 +16,8 @@ from pathlib import Path
 def _run_signing(command):
     try:
         subprocess.run(command, check=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Code signing timed out.") from None
     except subprocess.CalledProcessError as error:
         # CalledProcessError includes argv, which can contain the PFX password.
         raise RuntimeError(f'Code signing failed (exit {error.returncode}); signing credentials withheld.') from None

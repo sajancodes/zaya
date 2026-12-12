@@ -114,6 +114,10 @@ class ReminderStore:
         The durable timestamp records a ringing request, not an answered call.
         Missed/declined calls are not repeatedly redialled.
         """
+        # Select under the lock, then RELEASE it for the dial: request_call
+        # does network/session work and must not block every other reminder
+        # read/write behind self.lock. Outcome is recorded under the lock
+        # after re-verifying the row is still unclaimed.
         with self.lock:
             row = self.db.execute("""SELECT * FROM reminders WHERE delivery='call'
                 AND due_at<=? AND cancelled_at IS NULL AND call_requested_at IS NULL
@@ -122,24 +126,33 @@ class ReminderStore:
             if row is None:
                 return None
             rid = row['id']
-            try:
-                if not manager.available() or not manager.phone_reachable() or manager.active() is not None:
+            message = row['message']
+        try:
+            if not manager.available() or not manager.phone_reachable() or manager.active() is not None:
+                with self.lock:
                     self.update(rid, error='Scheduled call pending: phone/session unavailable or another call active.',
                                 voice_retry_at=self.clock() + 30)
-                    return None
-                call = manager.request_call(title='Scheduled call from Zaya', detail=row['message'],
-                    reason='The owner asked you to call at this time.',
-                    briefing='This is the scheduled call the owner requested. Briefly explain the purpose in your own words: ' + row['message'],
-                    source='scheduled_call', key='scheduled:' + rid, requested=True)
-                if call is None:
+                return None
+            call = manager.request_call(title='Scheduled call from Zaya', detail=message,
+                reason='The owner asked you to call at this time.',
+                briefing='This is the scheduled call the owner requested. Briefly explain the purpose in your own words: ' + message,
+                source='scheduled_call', key='scheduled:' + rid, requested=True)
+            if call is None:
+                with self.lock:
                     self.update(rid, error='Scheduled call could not ring; retained for retry.', voice_retry_at=self.clock() + 30)
-                    return None
+                return None
+            with self.lock:
+                current = self.db.execute(
+                    "SELECT call_requested_at FROM reminders WHERE id=?", (rid,)).fetchone()
+                if current is not None and current["call_requested_at"] is not None:
+                    return self.get(rid)
                 self.update(rid, call_requested_at=self.clock(), call_id=call.call_id, error='')
-                return self.get(rid)
-            except Exception as error:
+            return self.get(rid)
+        except Exception as error:
+            with self.lock:
                 self.update(rid, error=f'Scheduled call failed ({type(error).__name__}); retained for retry.',
                             voice_retry_at=self.clock() + 30)
-                return None
+            return None
 
 
 def notify_desktop(message, os_name=None):

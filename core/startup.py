@@ -68,6 +68,11 @@ def set_startup_enabled(enabled: bool) -> bool:
                     return False
                 # Quote path to handle spaces in Program Files / AppData
                 cmd = f'"{exe_path}"'
+                if not getattr(sys, "frozen", False) and exe_path.suffix.lower() == ".exe":
+                    script = Path(__file__).resolve().parents[1] / "main.py"
+                    if not script.is_file():
+                        return False
+                    cmd += f' "{script}"'
                 winreg.SetValueEx(key, APP_VALUE_NAME, 0, winreg.REG_SZ, cmd)
                 return True
             else:

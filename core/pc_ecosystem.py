@@ -420,7 +420,10 @@ class PCEcosystemBridge:
     def execute(self, device_id: str, command: str, parameters: dict[str, Any] | None = None,
                 confirmed: bool = False, approval_id: str | None = None) -> dict[str, Any]:
         """Execute or gate a typed allowlisted PC command."""
+        import json
         params = dict(parameters or {})
+        params.pop("approval_id", None)
+        params = json.loads(json.dumps(params, allow_nan=False))
         cmd = (command or "").strip().lower()
 
         # 1. Reject unknown commands
@@ -452,7 +455,8 @@ class PCEcosystemBridge:
             # If an approval_id was passed, attempt to consume it
             if approval_id:
                 pending = self.approvals.consume(approval_id, device_id)
-                if not pending or pending.command != cmd:
+                if (not pending or pending.command != cmd or
+                        json.dumps(pending.parameters, sort_keys=True) != json.dumps(params, sort_keys=True)):
                     self.audit.log(device_id, cmd, "rejected", "Invalid or expired approval token", "approval_invalid")
                     return {
                         "ok": False,

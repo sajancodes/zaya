@@ -40,12 +40,19 @@ def _get_process_details(pid: Optional[int]) -> Dict[str, Any]:
         return {"name": "Unknown", "path": "", "memory_mb": 0.0}
 
 
-def _inspect_port(port: int, kind: str = "tcp") -> Dict[str, Any]:
-    """Find any connection or listener binding to target port."""
+def _inspect_port(port: int, kind: str = "tcp", listening_only: bool = False) -> Dict[str, Any]:
+    """Find connections whose local port is the target.
+
+    With listening_only=True only LISTEN sockets count — outbound client
+    sockets merely *using* an ephemeral local port must never be treated as
+    occupying it (freeing them would kill innocent applications).
+    """
     matches = []
     try:
         conns = psutil.net_connections(kind=kind)
         for c in conns:
+            if listening_only and c.status != psutil.CONN_LISTEN:
+                continue
             if c.laddr and c.laddr.port == port:
                 proc = _get_process_details(c.pid)
                 matches.append({
@@ -129,17 +136,19 @@ def _scan_dev_ports() -> Dict[str, Any]:
 def _free_port(port: int, force: bool = False) -> Dict[str, Any]:
     """Safely terminate the process binding to a specific port."""
     current_pid = os.getpid()
-    inspection = _inspect_port(port)
+    inspection = _inspect_port(port, listening_only=True)
 
     if not inspection.get("occupied") or not inspection.get("matches"):
         return {"status": "success", "summary": f"Port {port} is already free and unoccupied."}
 
     terminated = []
     blocked = []
+    unattributed = 0
 
     for match in inspection["matches"]:
         pid = match.get("pid")
         if not pid:
+            unattributed += 1
             continue
         if pid == current_pid:
             blocked.append(f"PID {pid} (Zaya assistant process)")
@@ -167,6 +176,13 @@ def _free_port(port: int, force: bool = False) -> Dict[str, Any]:
         return {
             "status": "error",
             "message": f"Cannot free port {port}: " + "; ".join(blocked),
+        }
+
+    if not terminated and unattributed:
+        return {
+            "status": "error",
+            "message": (f"Cannot free port {port}: {unattributed} listening connection(s) could not be "
+                        "attributed to a process (protected/system socket). Nothing was terminated."),
         }
 
     summary = f"Port {port} freed. Terminated: " + ", ".join(terminated)

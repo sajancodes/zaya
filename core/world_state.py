@@ -235,7 +235,10 @@ class WorldStateService:
             line = prefix + val_str
             summary_lines.append(line)
             selected[obs.key] = {
-                "value": val_str if len(line) < len(prefix + str(obs.value)) else obs.value,
+                # Always the bounded text; the full structured value stays
+                # available under "raw" for callers that genuinely need it.
+                "value": val_str,
+                "raw": obs.value,
                 "source": obs.source,
                 "age_s": round(max(0.0, m_now - obs.monotonic_ts), 2),
                 "confidence": obs.confidence,

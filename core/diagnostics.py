@@ -12,10 +12,11 @@ def inspect(operation: str = 'full') -> ToolResult:
     from memory.config_manager import load_api_keys, CONFIG_FILE
     from core.task_runtime import get_runtime
     from core.site_registry import browser_state
+    snapshot = registries.copy()
     checks: dict = {}
     if operation in {'full', 'plugins', 'actions'}:
         for kind in ('plugins', 'actions'):
-            registry = registries.get(kind)
+            registry = snapshot.get(kind)
             if registry:
                 checks[kind] = registry.list_for_ui() if kind == 'plugins' else [
                     {'name': r.name, 'file': r.file, 'valid': r.valid, 'error': r.error, 'enabled': r.valid}

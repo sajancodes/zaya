@@ -38,21 +38,22 @@ class SkillSynthesizer:
         except SyntaxError as e:
             return False, f"Syntax error in synthesized code: {e}"
 
-        # Security check: disallow destructive operations or token theft
+        # Static screening only. Generated code still needs owner review.
+        allowed = {"__future__", "json", "math", "re", "datetime", "statistics", "decimal",
+                   "core.execution_policy", "core.tool_result"}
+        denied = {"eval", "exec", "compile", "open", "getattr", "setattr", "globals", "locals",
+                  "vars", "breakpoint", "input", "system", "rmtree", "popen", "spawn", "Popen",
+                  "unlink", "remove", "write_text", "write_bytes", "load", "dump"}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                func_name = ""
-                if isinstance(node.func, ast.Name):
-                    func_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    func_name = node.func.attr
-
-                # Block direct shell formatting injection or raw system wipes
-                if func_name in ("rmtree", "system", "popen", "spawn"):
-                    # Check if imported from dangerous modules
-                    for arg in node.args:
-                        if isinstance(arg, ast.Constant) and str(arg.value).strip() in ("/", "C:\\", "C:/"):
-                            return False, "Dangerous filesystem operation detected on system root."
+            if isinstance(node, ast.Import):
+                if any(alias.name not in allowed for alias in node.names):
+                    return False, "Dangerous or unsupported import."
+            if isinstance(node, ast.ImportFrom):
+                if node.level or node.module not in allowed or any(a.name.startswith("_") or a.name == "*" for a in node.names):
+                    return False, "Dangerous or unsupported import."
+            name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+            if name in denied or name.startswith("__"):
+                return False, "Dangerous operation in generated action."
 
         return True, "Code passed static safety analysis."
 

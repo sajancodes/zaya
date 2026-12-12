@@ -113,7 +113,11 @@ class EnergyKineticsSentinel:
             if len(self._history) < 2:
                 return 0.0
 
-            oldest = self._history[0]
+            oldest = self._history[-1]
+            for sample in reversed(self._history):
+                if sample.power_plugged:
+                    break
+                oldest = sample
             newest = self._history[-1]
 
             duration_hours = (newest.timestamp - oldest.timestamp) / 3600.0

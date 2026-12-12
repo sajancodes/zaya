@@ -56,11 +56,10 @@ class InstagramClient:
                 logger.info("Successfully fetched/refreshed Page Access Token from System User.")
                 self.config.page_access_token = token
                 try:
-                    cfg_path = get_app_root() / "config/instagram.json"
-                    if cfg_path.exists():
-                        existing = json.loads(cfg_path.read_text(encoding="utf-8"))
-                        existing["page_access_token"] = token
-                        cfg_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+                    from memory.config_manager import _update_config
+                    from .service import CONFIG_PATH, mutable_path
+                    tokens = {"page_access_token": token}
+                    _update_config(lambda data: data.update(tokens), path=mutable_path(CONFIG_PATH), fallback_allowed=False)
                 except Exception as e:
                     logger.debug(f"Could not persist refreshed token to config file: {e}")
                 return token

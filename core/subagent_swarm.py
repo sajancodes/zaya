@@ -65,6 +65,7 @@ class SubAgentSwarm:
         self._tasks: Dict[str, SwarmTask] = {}
         self._futures: Dict[str, concurrent.futures.Future] = {}
         self._lock = threading.RLock()
+        self._cancellations = {}
 
     def spawn(
         self,
@@ -86,7 +87,24 @@ class SubAgentSwarm:
             metadata=metadata or {},
         )
 
+        import inspect
+        cancelled = threading.Event()
+        try:
+            cooperative = "cancel_event" in inspect.signature(fn).parameters and "cancel_event" not in kwargs
+        except (ValueError, TypeError):
+            cooperative = False
+        if cooperative:
+            kwargs["cancel_event"] = cancelled
         with self._lock:
+            for old in list(self._tasks):
+                if len(self._tasks) < 256:
+                    break
+                if old in self._futures and self._futures[old].done():
+                    self._futures.pop(old)
+                    self._tasks.pop(old)
+                    self._cancellations.pop(old, None)
+            if cooperative:
+                self._cancellations[task_id] = cancelled
             self._tasks[task_id] = task
 
         def _runner():
@@ -95,7 +113,7 @@ class SubAgentSwarm:
             try:
                 out = fn(*args, **kwargs)
                 task.result = out
-                task.status = "completed"
+                task.status = "cancelled" if cancelled.is_set() else "completed"
             except Exception as e:
                 task.error = str(e)
                 task.status = "failed"
@@ -145,6 +163,9 @@ class SubAgentSwarm:
             if cancelled:
                 task.status = "cancelled"
                 task.finished_at = time.monotonic()
+            elif not future.done() and task_id in self._cancellations:
+                self._cancellations[task_id].set()
+                return True
             return cancelled
 
 

@@ -32,7 +32,7 @@ def resolve_url(value: str) -> str:
 
 
 def normalize_git_remote(value: str) -> str:
-    match = re.fullmatch(r'git@([^:]+):([^\s]+)', value)
+    match = re.fullmatch(r'git@(\[[0-9a-fA-F:]+\]|[^:]+):([^\s]+)', value)
     if match:
         value = 'https://' + match[1] + '/' + match[2]
     if value.startswith('ssh://git@'):

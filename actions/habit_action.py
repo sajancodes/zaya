@@ -11,7 +11,7 @@ from core.tool_result import ToolResult
 
 def habit_action(parameters: dict, **_kwargs) -> ToolResult:
     """Inspect learned routines, trigger custom workflows, or manage habits."""
-    action = (parameters.get("action") or "list").lower().strip()
+    action = str(parameters.get("action") or "list").lower().strip()
     engine = get_habit_engine()
 
     if action == "list":
@@ -24,7 +24,7 @@ def habit_action(parameters: dict, **_kwargs) -> ToolResult:
 
     elif action == "create":
         require_owner()
-        name = parameters.get("name", "").strip()
+        name = str(parameters.get("name") or "").strip()
         steps = parameters.get("steps", [])
         if not name or not steps:
             return ToolResult("failed", "Provide both 'name' and a list of 'steps' for the routine.")
@@ -40,7 +40,7 @@ def habit_action(parameters: dict, **_kwargs) -> ToolResult:
 
     elif action == "execute":
         require_owner()
-        routine_id = parameters.get("routine_id", "").strip()
+        routine_id = str(parameters.get("routine_id") or "").strip()
         routine = engine.get_routine(routine_id)
         if not routine:
             return ToolResult("failed", f"Routine '{routine_id}' not found.")
@@ -65,7 +65,7 @@ def habit_action(parameters: dict, **_kwargs) -> ToolResult:
 
     elif action == "delete":
         require_owner()
-        routine_id = parameters.get("routine_id", "").strip()
+        routine_id = str(parameters.get("routine_id") or "").strip()
         ok = engine.delete_routine(routine_id)
         return ToolResult(
             "success" if ok else "failed",

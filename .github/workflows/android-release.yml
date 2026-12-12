@@ -57,6 +57,7 @@ jobs:
         working-directory: mobile/android
         run: |
           chmod +x gradlew
+          ./gradlew :app:testReleaseUnitTest --console=plain --max-workers=2
           ./gradlew :app:lintRelease --console=plain --max-workers=2
           ./gradlew :app:assembleRelease --console=plain --max-workers=2
       - name: Prepare only APK and update metadata
@@ -70,7 +71,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ZAYA_RELEASE_TOKEN }}
         run: |
           gh release create "android-$ZAYA_VERSION_NAME" --repo sajancodes/zaya-companion-releases \
-            --title "Zaya Companion $ZAYA_VERSION_NAME" --notes-file dist/android-release/notes.md --latest=false \
+            --title "Zaya Companion $ZAYA_VERSION_NAME" --notes-file dist/android-release/notes.md --latest \
             dist/android-release/Zaya-Companion.apk dist/android-release/update.json
       - name: Remove temporary signing material
         if: always()

@@ -260,12 +260,31 @@ class TikTokReplyWorker:
             )
 
         if should_reply and reply_text:
-            res = self.client.reply_to_comment(
-                comment_id=comment.comment_id,
-                video_id=comment.video_id,
-                text=reply_text,
-            )
-            reply_id = res.get("reply_id") if res.get("success") else None
+            chat_id = f"comments:{comment.video_id}"
+            mid = f"comment:{comment.comment_id}"
+            key = ("tiktok", "default")
+            coord = self.coordinator
+            tok = coord.acquire_lease(*key, chat_id, self._lease_owner, ttl_seconds=30.0)
+            if tok is None:
+                return
+            try:
+                coord.set_mode(*key, chat_id, "auto")
+                ident = PlatformIdentity(*key, chat_id, comment.username or chat_id, mid)
+                _, rev = coord.ingest_message(ident, direction="incoming", text=comment.text)
+                fence = dict(lease_owner=self._lease_owner, fence_token=tok)
+                coord.begin_generation(*key, mid, rev, **fence)
+                coord.record_decision(*key, mid, expected_revision=rev, should_reply=True, reply_text=reply_text, **fence)
+                if not coord.begin_send(*key, mid, expected_revision=rev, **fence):
+                    return
+                try:
+                    res = self.client.reply_to_comment(comment_id=comment.comment_id, video_id=comment.video_id, text=reply_text)
+                except Exception:
+                    coord.complete_send(*key, mid, outcome="unknown")
+                    raise
+                reply_id = res.get("reply_id") if res.get("success") else None
+                coord.complete_send(*key, mid, outcome="submitted" if reply_id else "unknown", provider_message_id=reply_id)
+            finally:
+                coord.release_lease(*key, chat_id, self._lease_owner, tok)
             if not reply_id:
                 return
             self.store.mark_comment_handled(

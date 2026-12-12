@@ -78,6 +78,7 @@ datas = [
     # Never bundle the owner's provider keys, pairing credentials or settings.
     (str(REPO_ROOT / 'config' / 'zaya.ico'), 'config'),
     (str(REPO_ROOT / 'core' / 'prompt.txt'), 'core'),
+    (str(REPO_ROOT / 'core' / 'face_model.obj'), 'core'),
     (str(REPO_ROOT / 'LICENSE'), '.'),
     (str(REPO_ROOT / 'CREDITS.md'), '.'),
     (str(REPO_ROOT / 'zayabar.json'), '.'),

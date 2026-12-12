@@ -27,9 +27,9 @@ CONFIG_FILE = CONFIG_DIR / "api_keys.json"
 _CONFIG_LOCK = threading.RLock()
 
 
-def _read_config(path=None) -> dict:
+def _read_config(path=None, *, fallback_allowed=True) -> dict:
     target = Path(path or CONFIG_FILE)
-    if not target.is_file() and target != BASE_DIR / "config" / "api_keys.json":
+    if fallback_allowed and not target.is_file() and target != BASE_DIR / "config" / "api_keys.json":
         fallback = BASE_DIR / "config" / "api_keys.json"
         if fallback.is_file():
             target = fallback
@@ -43,7 +43,7 @@ def _read_config(path=None) -> dict:
     return data
 
 
-def _update_config(update, *, path=None) -> None:
+def _update_config(update, *, path=None, fallback_allowed=True) -> None:
     """Serialize the entire read/update/write and replace only complete JSON.
 
     Refuse to overwrite unreadable settings: recovering a damaged file must not
@@ -52,7 +52,7 @@ def _update_config(update, *, path=None) -> None:
     with _CONFIG_LOCK:
         target = Path(path or CONFIG_FILE)
         target.parent.mkdir(parents=True, exist_ok=True)
-        data = _read_config(target)
+        data = _read_config(target, fallback_allowed=fallback_allowed)
         update(data)
         temporary = None
         try:

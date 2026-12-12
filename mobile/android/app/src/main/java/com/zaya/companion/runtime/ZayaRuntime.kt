@@ -1459,7 +1459,7 @@ class ZayaRuntime(
             "send_whatsapp_message" -> com.zaya.companion.action.AndroidAction.SendWhatsAppMessage(
                 recipient = args.optString("recipient", ""),
                 message = args.optString("message", ""),
-                confirmed = args.optBoolean("confirmed", false)
+                confirmed = false
             )
             "inspect_storage" -> com.zaya.companion.action.AndroidAction.InspectStorage(
                 path = args.optString("path", "").ifBlank { null }
@@ -1474,7 +1474,7 @@ class ZayaRuntime(
             )
             "execute_pc_command" -> com.zaya.companion.action.AndroidAction.ExecutePcCommand(
                 command = args.optString("command", ""),
-                confirmed = args.optBoolean("confirmed", false)
+                confirmed = false
             )
             "convert_currency" -> com.zaya.companion.action.AndroidAction.ConvertCurrency(
                 amount = args.optDouble("amount", 1.0),
@@ -1489,7 +1489,7 @@ class ZayaRuntime(
                 path = args.optString("path", ""),
                 content = args.optString("content", ""),
                 append = args.optBoolean("append", false),
-                confirmed = args.optBoolean("confirmed", false)
+                confirmed = false
             )
             "think" -> com.zaya.companion.action.AndroidAction.Think(
                 thought = args.optString("thought", "")
@@ -1528,6 +1528,9 @@ class ZayaRuntime(
                             is com.zaya.companion.action.AndroidAction.ComposeSms -> pending.copy(confirmed = true)
                             is com.zaya.companion.action.AndroidAction.ReplyToNotification -> pending.copy(confirmed = true,
                                 notificationKey = result.data["notification_key"]?.toString() ?: pending.notificationKey)
+                            is com.zaya.companion.action.AndroidAction.SendWhatsAppMessage -> pending.copy(confirmed = true)
+                            is com.zaya.companion.action.AndroidAction.ExecutePcCommand -> pending.copy(confirmed = true)
+                            is com.zaya.companion.action.AndroidAction.WriteFile -> pending.copy(confirmed = true)
                             else -> pending
                         }
                         currentAction = confirmed

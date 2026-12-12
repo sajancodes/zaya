@@ -19,7 +19,9 @@ def handle_visual_anchors(action: str = "list", target: str = "", elements_json:
             elements = json.loads(elements_json) if elements_json else []
             if not isinstance(elements, list):
                 return "Error: elements_json must be a JSON array of objects."
-            anchors = graph.build_from_elements(elements)
+            from core.gui_verifier import get_screen_metrics
+            metrics = get_screen_metrics()
+            anchors = graph.build_from_elements(elements, screen_size=(metrics["primary_w"], metrics["primary_h"]))
             return json.dumps({
                 "status": "success",
                 "count": len(anchors),

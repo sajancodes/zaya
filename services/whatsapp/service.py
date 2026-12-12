@@ -78,7 +78,7 @@ class WhatsAppService:
                 self.native_bridge = bridge
                 self.adapter.transport = bridge
                 self.bridge_error = None
-        except (ValueError, OSError, RuntimeError) as error:
+        except Exception as error:
             self.bridge_error = str(error)
 
     def close(self) -> None:
@@ -167,8 +167,7 @@ class WhatsAppService:
             }]
             if len(exact_m) == 1:
                 return exact_m[0]['chat_id']
-            kinship_matches.sort(key=lambda x: float(x.get('last_message_at') or 0.0), reverse=True)
-            return kinship_matches[0]['chat_id']
+            raise ValueError("Ambiguous contact: " + ", ".join(c["title"] for c in kinship_matches))
 
         # 1. Exact case-insensitive match on title, saved_name, or display_name
         exact = [c for c in all_chats if val_lower in {
@@ -179,17 +178,13 @@ class WhatsAppService:
         if len(exact) == 1:
             return exact[0]['chat_id']
         if len(exact) > 1:
-            exact.sort(key=lambda x: float(x.get('last_message_at') or 0.0), reverse=True)
-            return exact[0]['chat_id']
+            raise ValueError("Ambiguous contact: " + ", ".join(c["title"] for c in exact))
 
         # 2. Case-insensitive prefix match on title or terms
         prefix = [c for c in all_chats if any(term.startswith(val_lower) for term in chat_terms(c))]
         if len(prefix) == 1:
             return prefix[0]['chat_id']
         if len(prefix) > 1:
-            exact_p = [c for c in prefix if (c.get('title') or '').strip().lower().startswith(val_lower)]
-            if len(exact_p) == 1:
-                return exact_p[0]['chat_id']
             candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in prefix)
             raise ValueError(f'Ambiguous contact: multiple chats match prefix "{value}": {candidates}')
 
@@ -198,9 +193,6 @@ class WhatsAppService:
         if len(substr) == 1:
             return substr[0]['chat_id']
         if len(substr) > 1:
-            exact_s = [c for c in substr if val_lower in (c.get('title') or '').strip().lower()]
-            if len(exact_s) == 1:
-                return exact_s[0]['chat_id']
             candidates = ', '.join(f"\"{c['title']}\" ({c['chat_id']})" for c in substr)
             raise ValueError(f'Ambiguous contact: multiple chats match substring "{value}": {candidates}')
 
@@ -394,7 +386,7 @@ class WhatsAppService:
                   m.timestamp AS latest_seen_timestamp,
                   m.seen_at
                 FROM wa_chats c
-                JOIN wa_messages m ON m.chat_id = c.chat_id AND m.timestamp = c.last_message_at
+                JOIN wa_messages m ON m.rowid = (SELECT x.rowid FROM wa_messages x WHERE x.chat_id=c.chat_id ORDER BY x.timestamp DESC,x.rowid DESC LIMIT 1)
                 WHERE m.direction = 'incoming'
                   AND (m.seen_at IS NOT NULL OR m.timestamp <= c.read_through)
                   AND (c.last_manual_owner_message_at IS NULL OR c.last_manual_owner_message_at < m.timestamp)
@@ -421,7 +413,7 @@ class WhatsAppService:
                   CASE WHEN (m.seen_at IS NOT NULL OR m.timestamp <= c.read_through) THEN 1 ELSE 0 END AS is_seen,
                   1 AS unreplied
                 FROM wa_chats c
-                JOIN wa_messages m ON m.chat_id = c.chat_id AND m.timestamp = c.last_message_at
+                JOIN wa_messages m ON m.rowid = (SELECT x.rowid FROM wa_messages x WHERE x.chat_id=c.chat_id ORDER BY x.timestamp DESC,x.rowid DESC LIMIT 1)
                 WHERE m.direction = 'incoming'
                   AND (c.last_manual_owner_message_at IS NULL OR c.last_manual_owner_message_at < m.timestamp)
                 ORDER BY c.last_message_at DESC
@@ -439,7 +431,7 @@ class WhatsAppService:
                   1 AS is_seen,
                   CASE WHEN (c.last_manual_owner_message_at IS NULL OR c.last_manual_owner_message_at < m.timestamp) THEN 1 ELSE 0 END AS unreplied
                 FROM wa_chats c
-                JOIN wa_messages m ON m.chat_id = c.chat_id AND m.timestamp = c.last_message_at
+                JOIN wa_messages m ON m.rowid = (SELECT x.rowid FROM wa_messages x WHERE x.chat_id=c.chat_id ORDER BY x.timestamp DESC,x.rowid DESC LIMIT 1)
                 WHERE m.direction = 'incoming'
                   AND (m.seen_at IS NOT NULL OR m.timestamp <= c.read_through)
                 ORDER BY c.last_message_at DESC

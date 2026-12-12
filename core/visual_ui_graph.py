@@ -103,7 +103,7 @@ class VisualUIGraph:
     def find_anchor(self, query: str) -> Optional[UIAnchor]:
         """Find the most relevant UI anchor matching a natural language query or numeric ID."""
         clean = query.strip()
-        if clean.isdigit():
+        if clean.isdecimal() and len(clean) <= 16:
             aid = int(clean)
             return self._anchors.get(aid)
 

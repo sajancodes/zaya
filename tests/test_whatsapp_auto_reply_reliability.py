@@ -167,16 +167,16 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
             unsub()
 
     def test_policy_safe_fallback_on_model_timeout(self):
-        """When Gemini model call returns None or times out, generate_reply returns safe friendly fallback."""
+        """Generation failure must not impersonate a successful reply."""
         msg = Message('m_to', '9779800000006@s.whatsapp.net', '9779800000006@s.whatsapp.net', 'Hello?', 5000.0, 'incoming', 'native_bridge')
         context = [{'message_id': 'm_to', 'direction': 'incoming', 'text': 'Hello?', 'pending_reply': True}]
 
         with patch('core.gemini.as_json', return_value=None):
             decision = generate_reply(msg, context)
-            self.assertTrue(decision['should_reply'])
-            self.assertFalse(decision['needs_owner'])
-            self.assertIn('Zaya here', decision['reply'])
-            self.assertIn('received your message', decision['reply'])
+            self.assertFalse(decision['should_reply'])
+            self.assertTrue(decision['needs_owner'])
+            self.assertTrue(decision['generation_failed'])
+            self.assertEqual(decision['reply'], '')
 
     def test_ordinary_message_during_provider_timeout_stays_quiet(self):
         from core.proactive_manager import ProactiveManager
@@ -188,7 +188,8 @@ class WhatsAppAutoReplyReliabilityTests(unittest.TestCase):
         try:
             with patch('core.gemini.as_json', return_value=None):
                 worker.process(message)
-            self.adapter.send.assert_called_once()
+            self.adapter.send.assert_not_called()
+            self.assertFalse(self.store.rows("SELECT handled FROM wa_messages WHERE message_id='timeout'")[0]['handled'])
             self.assertIsNone(ProactiveManager(self.store).next_relay())
         finally:
             worker.close()

@@ -432,6 +432,7 @@ class RoboticsScreenMonitorEngine:
                 if frame:
                     # 2. Compute visual delta
                     delta = _compute_frame_delta(prev_frame, frame)
+                    now = time.time()
                     time_since_last_analysis = now - self._last_analysis_time
 
                     # Trigger analysis if visual content changed (> 2% diff) or heartbeat timeout (>= 25s)

@@ -913,11 +913,18 @@ def _find_via_coordinates(description: str, screenshot_bytes: bytes, w: int, h: 
             norm_x = (xmin + xmax) / 2.0
             return to_logical_coords(norm_x, norm_y, 1000, 1000)
 
-        # 4. Fallback for raw x,y
-        match_raw = re.search(r"(\d+)\s*,\s*(\d+)", text)
+        # 4. Fallback for raw x,y — only labelled or whole-text pairs. A bare
+        # "N,M" anywhere in prose (a date, a price, "the 3rd, 2nd row") must
+        # never become a click coordinate.
+        match_raw = (
+            re.search(r"(?:point|coord(?:inate)?s?)\D{0,12}(\d+)\s*,\s*(\d+)", text, re.I)
+            or re.search(r"\bx\s*[:=]\s*(\d+)\s*,\s*y\s*[:=]\s*(\d+)", text, re.I)
+            or re.fullmatch(r"\[?\s*(\d+)\s*,\s*(\d+)\s*\]?", text.strip())
+        )
         if match_raw:
             raw_x, raw_y = int(match_raw.group(1)), int(match_raw.group(2))
-            return to_logical_coords(raw_x, raw_y, w, h)
+            if 0 < raw_x <= w and 0 < raw_y <= h:
+                return to_logical_coords(raw_x, raw_y, w, h)
 
     except Exception as e:
         logger.debug("[ComputerControl] Coordinate fallback failed: %s", e)

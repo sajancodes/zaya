@@ -620,10 +620,6 @@ class MessagingCoordinator:
                     "UPDATE msg_lifecycle SET state=?, updated_at=? WHERE platform=? AND account_id=? AND message_id=?",
                     (MessageState.SENDING.value, now, platform, account_id, message_id),
                 )
-                self._conn.execute(
-                    "INSERT INTO msg_send_log (platform, account_id, conversation_id, sent_at) VALUES (?, ?, ?, ?)",
-                    (platform, account_id, row["conversation_id"], now),
-                )
                 self._commit()
                 return True
             except Exception:
@@ -646,7 +642,7 @@ class MessagingCoordinator:
             self._begin()
             try:
                 row = self._conn.execute(
-                    "SELECT state, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
+                    "SELECT state, conversation_id, retry_count, max_retries FROM msg_lifecycle WHERE platform=? AND account_id=? AND message_id=?",
                     (platform, account_id, message_id),
                 ).fetchone()
                 if not row:
@@ -656,6 +652,10 @@ class MessagingCoordinator:
                     self._commit()
                     return MessageState(row["state"])
 
+                if outcome in {"delivered", "submitted"} and provider_message_id and row["state"] == MessageState.SENDING.value:
+                    self._conn.execute("DELETE FROM msg_send_log WHERE sent_at <= ?", (now - 60,))
+                    self._conn.execute("INSERT INTO msg_send_log (platform,account_id,conversation_id,sent_at) VALUES(?,?,?,?)",
+                                       (platform, account_id, row["conversation_id"], now))
                 if outcome == "delivered" and provider_message_id:
                     new_state = MessageState.DELIVERED
                     next_retry = None
@@ -854,10 +854,10 @@ class MessagingCoordinator:
             recent = self._conn.execute(
                 """
                 SELECT sent_at FROM msg_send_log
-                WHERE platform=? AND account_id=? AND sent_at > ?
+                WHERE platform=? AND account_id=? AND conversation_id=? AND sent_at > ?
                 ORDER BY sent_at DESC
                 """,
-                (platform, account_id, now - 60.0),
+                (platform, account_id, conversation_id, now - 60.0),
             ).fetchall()
             if len(recent) >= policy.max_sends_per_minute:
                 return False

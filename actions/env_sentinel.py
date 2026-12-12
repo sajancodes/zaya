@@ -10,6 +10,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +18,8 @@ from typing import Any, Dict, List, Optional, Set
 
 from core.execution_policy import require_owner
 
-_REDACTED_PATTERNS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH", "PASS")
+_REDACTED_PATTERNS = ("KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH", "PASS",
+                      "URL", "URI", "DSN", "DB", "CONN", "ENDPOINT", "PRIVATE", "COOKIE")
 
 _COMMON_DEV_TOOLS = (
     "git",
@@ -148,6 +150,10 @@ def _inspect_variable(var_name: str) -> Dict[str, Any]:
     val = os.environ.get(var_name)
     if val is None:
         return {"name": var_name, "exists": False}
+
+    # A non-secret-named variable can still embed credentials (connection
+    # strings put the password in the value, not the name). Mask those.
+    val = re.sub(r"(://[^/\s:@]+:)[^/\s@]+(@)", r"\1[REDACTED]\2", val)
 
     is_path = os.path.sep in val or "/" in val
     exists_on_disk = os.path.exists(val) if is_path else None

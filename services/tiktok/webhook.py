@@ -103,6 +103,9 @@ class TikTokWebhookHandler(BaseHTTPRequestHandler):
         )
         # A configured client secret makes the signature mandatory: an absent
         # header must be rejected just like a bad HMAC.
+        if not (client_secret or "").strip():
+            self.send_error(403)
+            return
         if client_secret:
             if not sig_header:
                 logger.warning("Missing TikTok signature header; incoming webhook rejected.")
@@ -230,7 +233,7 @@ class TikTokWebhookServer:
     def start(self) -> None:
         if self._running:
             return
-        addr = ("0.0.0.0", self.config.webhook_port)
+        addr = ("127.0.0.1", self.config.webhook_port)
         self.server = ThreadingHTTPServer(addr, TikTokWebhookHandler)
         self.server.config = self.config  # type: ignore
         self.server.message_callback = self.message_callback  # type: ignore

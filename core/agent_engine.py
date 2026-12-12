@@ -569,7 +569,7 @@ class AgentEngine:
             if plan_id in self._active_plans:
                 return self._active_plans[plan_id]
         # Attempt recovery from durable TaskRuntime
-        for task in self.task_runtime.list(limit=100):
+        for task in self.task_runtime.list(limit=None):
             if task.plan and task.plan.get('plan_id') == plan_id:
                 recovered = Plan.from_dict(task.plan)
                 recovered.metadata['runtime_task_id'] = task.id
@@ -643,6 +643,10 @@ class AgentEngine:
 
             # Skip all dependent steps
             self._skip_dependents(plan, target_step.id, f"Prerequisite step '{target_step.id}' was rejected.")
+            if all(s.status in TERMINAL_STEP_STATUSES for s in plan.steps):
+                plan.status = "CANCELLED"
+            elif not any(s.status == StepStatus.WAITING_FOR_APPROVAL for s in plan.steps):
+                plan.status = "PAUSED"
             self._persist_plan(plan)
 
         bus.publish('agent.step_rejected', plan_id=plan_id, step_id=step_id, reason=reason)
@@ -766,7 +770,7 @@ class AgentEngine:
                     return plan
 
                 # Execute step with retry loop
-                self._execute_single_step(step, completed_map, cancel_event)
+                self._execute_single_step(step, completed_map, cancel_event, plan.deadline)
 
                 if step.status == StepStatus.FAILED:
                     # Halt dependent steps
@@ -784,6 +788,7 @@ class AgentEngine:
         step: PlanStep,
         completed_map: dict[str, PlanStep],
         cancel_event: threading.Event,
+        deadline: float | None = None,
     ) -> None:
         """Executes a single step with argument interpolation, bounded retries, and backoff."""
         step.status = StepStatus.RUNNING
@@ -800,9 +805,13 @@ class AgentEngine:
 
         # 2. Bounded Retry Loop
         attempt = 0
-        max_attempts = max(1, step.max_retries + 1)
+        max_attempts = max(1, min(6, step.max_retries + 1))
 
         while attempt < max_attempts:
+            remaining = deadline - time.time() if deadline is not None else float("inf")
+            if remaining <= 0:
+                step.error = "Plan deadline expired."
+                break
             if cancel_event.is_set():
                 step.status = StepStatus.CANCELLED
                 step.error = "Cancelled during execution."
@@ -815,7 +824,7 @@ class AgentEngine:
             result = self.tool_layer.execute_tool(
                 tool_name=step.tool,
                 arguments=resolved_args,
-                timeout=step.timeout,
+                timeout=min(step.timeout, remaining),
                 is_consequential=step.consequential,
             )
 
@@ -836,8 +845,10 @@ class AgentEngine:
 
             if step.retryable and attempt < max_attempts:
                 # Exponential backoff: 0.1s, 0.2s, 0.4s
-                backoff_delay = 0.1 * (2 ** (attempt - 1))
-                time.sleep(backoff_delay)
+                delay = min(2.0, 0.1 * (2 ** (attempt - 1)))
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - time.time()))
+                cancel_event.wait(delay)
             else:
                 break
 
@@ -849,7 +860,7 @@ class AgentEngine:
         Guarantees that uncertain or in-flight consequential operations are NEVER re-executed blindly.
         """
         recovered_plans: list[Plan] = []
-        for task in self.task_runtime.list(limit=200):
+        for task in self.task_runtime.list(limit=None):
             if task.plan and task.state in {'planning', 'executing', 'waiting_confirmation', 'paused'}:
                 try:
                     plan = Plan.from_dict(task.plan)

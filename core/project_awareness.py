@@ -291,8 +291,8 @@ class ProjectAwarenessService:
             try:
                 from core.background_sentinel import get_sentinel
                 sentinel = get_sentinel()
-                with sentinel._lock:
-                    for alert in sentinel._alerts:
+                if True:
+                    for alert in sentinel.pending_alerts():
                         a_dict = alert.to_dict()
                         sentinel_alerts.append(a_dict)
                         # Extract any project or file context from alert

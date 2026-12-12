@@ -65,7 +65,7 @@ class OfflineEdgeEngine:
         )
         self.register(
             r"^(?:what\s+is\s+my\s+|check\s+)?battery(?:\s+status|\s+level|\s+percentage)?$",
-            "capability_registry",
+            "energy_kinetics",
             lambda m: {"action": "status"},
         )
 

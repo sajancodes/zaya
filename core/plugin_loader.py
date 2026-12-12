@@ -260,8 +260,10 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
                 other = valid[rec.name].file
                 rec = PluginRecord(name=rec.name, file=path.name,
                                     error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.")
-
+            if not rec.valid:
+                sys.modules.pop(module_name, None)
         except Exception as e:
+            sys.modules.pop(module_name, None)
             rec = PluginRecord(name=path.stem, file=path.name,
                                 error=_load_error(path, plugins_dir, e))
             traceback.print_exc()

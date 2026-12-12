@@ -73,12 +73,13 @@ def _gather_calendar(cal_path: Path, today_str: str) -> list[dict[str, str]]:
         start = str(item.get("start") or "")
         if not start.startswith(today_str):
             continue
+        end = str(item.get("end") or "")
         events.append({
-            "time": start[11:16] if len(start) >= 16 else start,
-            "end": str(item.get("end") or "")[11:16],
+            "time": start[11:16] if len(start) >= 16 else "All day",
+            "end": end[11:16] if len(end) >= 16 else "",
             "title": str(item.get("title") or "Untitled event").strip(),
         })
-    events.sort(key=lambda e: e["time"])
+    events.sort(key=lambda e: (e["time"] != "All day", e["time"]))
     return events
 
 

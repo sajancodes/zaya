@@ -720,7 +720,10 @@ class TaskCoordinator(
             is AndroidAction.ComposeSms -> action.confirmed
             is AndroidAction.ReplyToNotification -> action.confirmed
             is AndroidAction.TapScreen -> action.confirmed
-            else -> true
+            is AndroidAction.SendWhatsAppMessage -> action.confirmed
+            is AndroidAction.ExecutePcCommand -> action.confirmed
+            is AndroidAction.WriteFile -> action.confirmed
+            else -> !action.requiresConfirmation
         }
     }
 

@@ -172,9 +172,9 @@ class ProactiveManager:
         return None
 
     def delivered(self, item: dict, *, instagram_store=None) -> None:
-        self.last_spoken = self.clock()
         if item.get('platform') == 'instagram' and instagram_store is not None:
             instagram_store.mark_alerts_delivered(item['ids'])
+            self.last_spoken = self.clock()
             return
         if item['kind'] == 'inbox':
             with self.store.lock, self.store.db:
@@ -187,3 +187,4 @@ class ProactiveManager:
             with self.store.lock, self.store.db:
                 self.store.db.executemany('UPDATE wa_alerts SET delivered_at=? WHERE alert_id=?', [(self.clock(), alert_id) for alert_id in item['ids']])
                 self.store.db.executemany('UPDATE wa_messages SET notified_at=? WHERE message_id=(SELECT message_id FROM wa_alerts WHERE alert_id=?)', [(self.clock(), alert_id) for alert_id in item['ids']])
+        self.last_spoken = self.clock()

@@ -122,7 +122,8 @@ class KeyPool:
                 if self.blocked.get((key, resource), 0) <= self.clock():
                     self.active[resource] = key
                     return key
-            raise KeysCooling(min(self.blocked.get((key, resource), self.clock()) for key in keys) - self.clock())
+            blocked_until = [v for (k, r), v in self.blocked.items() if k in keys and r == resource]
+            raise KeysCooling((min(blocked_until) if blocked_until else self.clock()) - self.clock())
 
     def limited(self, key, error, resource='live'):
         with self.lock:

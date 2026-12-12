@@ -105,7 +105,9 @@ class SelectionManager:
                     if current_hwnd is None:
                         current_hwnd = info.get("hwnd")
                 except Exception:
-                    pass
+                    return None
+                if not current_pid or not current_hwnd:
+                    return None
 
             if self._current.is_valid(ttl_seconds=ttl_seconds, current_pid=current_pid, current_hwnd=current_hwnd):
                 return self._current

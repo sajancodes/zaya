@@ -42,6 +42,7 @@ jobs:
       version_code: ${{ steps.ver.outputs.version_code }}
       version_name: ${{ steps.ver.outputs.version_name }}
       release_tag: ${{ steps.ver.outputs.release_tag }}
+      channel: ${{ steps.ver.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
       - name: Read canonical version and verify immutable release tag
@@ -61,6 +62,7 @@ jobs:
               f.write(f"version_code={code}\n")
               f.write(f"version_name={name}\n")
               f.write(f"release_tag={tag}\n")
+              f.write(f"channel={CHANNEL}\n")
 
   build_windows:
     name: Build Windows Application
@@ -109,14 +111,14 @@ jobs:
       - name: Generate version.json for build
         shell: powershell
         run: |
-          python -c "from core.version import write_version_file; write_version_file('version.json', '${{ needs.version.outputs.version_name }}', int('${{ needs.version.outputs.version_code }}'), '${{ github.event.inputs.channel || 'stable' }}')"
+          python -c "from core.version import write_version_file; write_version_file('version.json', '${{ needs.version.outputs.version_name }}', int('${{ needs.version.outputs.version_code }}'), '${{ needs.version.outputs.channel }}')"
 
       - name: Package Zaya desktop application with PyInstaller
         shell: powershell
         env:
           ZAYA_VERSION: ${{ needs.version.outputs.version_name }}
           ZAYA_BUILD: ${{ needs.version.outputs.version_code }}
-          ZAYA_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
+          ZAYA_CHANNEL: ${{ needs.version.outputs.channel }}
         run: |
           python -m venv .venv-hands
           .venv-hands\Scripts\python.exe -m pip install -r requirements-hands.txt pyinstaller
@@ -134,7 +136,7 @@ jobs:
             --output dist/windows `
             --version ${{ needs.version.outputs.version_name }} `
             --build ${{ needs.version.outputs.version_code }} `
-            --channel ${{ github.event.inputs.channel || 'stable' }} `
+            --channel ${{ needs.version.outputs.channel }} `
             --tag ${{ needs.version.outputs.release_tag }}
 
       - name: Scan with Windows Defender
@@ -338,7 +340,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ZAYA_RELEASE_TOKEN }}
         run: |
           tag="${{ needs.version.outputs.release_tag }}"
-          channel="${{ github.event.inputs.channel || 'stable' }}"
+          channel="${{ needs.version.outputs.channel }}"
           echo "Publishing release $tag to sajancodes/zaya-companion-releases (channel: $channel)..."
           cd dist/release
           assets=()

@@ -39,9 +39,8 @@ def load_instagram_config(path: Path = CONFIG_PATH) -> InstagramConfig:
 
 def save_instagram_config(config: InstagramConfig, path: Path = CONFIG_PATH) -> None:
     resolved = mutable_path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    with open(resolved, "w", encoding="utf-8") as f:
-        json.dump(config.to_dict(), f, indent=4)
+    from memory.config_manager import _update_config
+    _update_config(lambda data: data.update(config.to_dict()), path=resolved, fallback_allowed=False)
 
 
 class InstagramService:
@@ -215,7 +214,6 @@ class InstagramService:
 
             # Fetch the latest message from this updated thread
             latest = self.client.fetch_thread_latest_message(thread_id)
-            self._poller_last_seen[thread_id] = updated_time
 
             if not latest:
                 continue
@@ -247,6 +245,7 @@ class InstagramService:
                 )
                 logger.info(f"Poller detected new Instagram message from {sender.get('username') or sender_id}: {text}")
                 self.on_incoming_message(msg)
+            self._poller_last_seen[thread_id] = updated_time
 
     def on_incoming_message(self, message: InstagramMessage) -> None:
         """Called by webhook receiver when a new message arrives from Meta."""

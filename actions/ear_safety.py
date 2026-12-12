@@ -15,10 +15,11 @@ import tempfile
 from typing import Any, Dict, Optional
 
 from core.execution_policy import require_owner
+from core.runtime_paths import mutable_path
 
 logger = logging.getLogger(__name__)
 
-_CONFIG_PATH = Path("memory") / "ear_safety.json"
+_CONFIG_PATH = mutable_path(Path(__file__).resolve().parent.parent / "memory" / "ear_safety.json")
 _DEFAULT_CEILING = 75  # 75% max safety ceiling by default
 _WHISPER_CEILING = 15  # Whisper/Night mode locks both volume and ceiling here
 
@@ -64,6 +65,10 @@ def _save_safety_config(config: Dict[str, Any]) -> None:
         raise
 
 
+from core.audio_com import com_audio
+
+
+@com_audio
 def _get_master_volume() -> Optional[int]:
     """Retrieve current Windows master volume percentage via pycaw."""
     if os.name != "nt":
@@ -79,6 +84,7 @@ def _get_master_volume() -> Optional[int]:
     return None
 
 
+@com_audio
 def _set_master_volume(percent: int) -> bool:
     """Set Windows master volume percentage via pycaw."""
     if os.name != "nt":

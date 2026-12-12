@@ -17,7 +17,7 @@ def label(event: dict) -> str | None:
         return 'Online · ready'
     if event['event'].startswith('task.'):
         task = event.get('task', {})
-        name = task.get('active_step') or task.get('goal', 'Task')
+        name = str(task.get('active_step') or task.get('goal') or 'Task')
         return f"{TOOLS.get(name, name.replace('_', ' ').capitalize())} · {STATES.get(task.get('state'), task.get('state', 'working'))}"
     if event['event'] == 'whatsapp.mode.changed':
         mode = event.get('mode', 'observe')

@@ -53,7 +53,9 @@ class TaskRuntime:
         rows = self.db.execute('SELECT id,payload FROM runtime_tasks').fetchall()
         for task in (self._load_task(*row) for row in rows):
             if task.state not in TERMINAL:
-                self.transition(task.id, 'paused', error='Application restarted; inspect evidence before resuming.')
+                task.state = "paused"
+                task.error = "Application restarted; inspect evidence before resuming."
+                self._save(task, event=None)
 
     def create(self, goal: str, **kwargs) -> Task:
         task = Task(id=uuid.uuid4().hex, goal=goal, **kwargs)
@@ -102,9 +104,10 @@ class TaskRuntime:
             values['state'] = 'paused'
         return Task(**values)
 
-    def list(self, limit: int = 200) -> list[Task]:
+    def list(self, limit: int | None = 200) -> list[Task]:
         with self._lock:
-            rows = self.db.execute('SELECT id, payload FROM runtime_tasks ORDER BY rowid DESC LIMIT ?', (min(limit, 1000),)).fetchall()
+            rows = self.db.execute('SELECT id, payload FROM runtime_tasks ORDER BY rowid DESC LIMIT ?',
+                                   (-1 if limit is None else max(0, min(limit, 1000)),)).fetchall()
         return [self._load_task(*row) for row in rows]
 
     def transition(self, task_id: str, state: str, **updates) -> Task:

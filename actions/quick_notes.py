@@ -197,7 +197,10 @@ def quick_notes(parameters: dict, **_kwargs) -> str:
 
     # 2. List Notes
     if action in ("list", "all", "recent"):
-        limit = max(1, min(50, int(parameters.get("limit", 10))))
+        try:
+            limit = max(1, min(50, int(parameters.get("limit") or 10)))
+        except (TypeError, ValueError):
+            limit = 10
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(

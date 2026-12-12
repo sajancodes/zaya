@@ -17,6 +17,8 @@ _launched_process = None
 
 
 def python_windowless():
+    if getattr(sys, "frozen", False):
+        return sys.executable
     candidate = Path(sys.executable).with_name('pythonw.exe')
     return str(candidate if os.name == 'nt' and candidate.exists() else Path(sys.executable))
 
@@ -54,13 +56,14 @@ def launch_desktop():
             return 'already_running'
         if _launched_process is not None and _launched_process.poll() is None:
             return 'starting'
-        _launched_process = spawn_fixed([str(ROOT / 'main.py')])
+        _launched_process = spawn_fixed([] if getattr(sys, "frozen", False) else [str(ROOT / "main.py")])
         return 'starting'
 
 
 def schedule_restart():
     """The helper waits for this exact process to EXIT before spawning Zaya."""
-    return spawn_fixed(['-m', 'core.desktop_lifecycle', '--wait-pid', str(os.getpid()),
+    args = ["--restart-after-exit"] if getattr(sys, "frozen", False) else ["-m", "core.desktop_lifecycle"]
+    return spawn_fixed([*args, '--wait-pid', str(os.getpid()),
                         '--created', str(psutil.Process().create_time())])
 
 

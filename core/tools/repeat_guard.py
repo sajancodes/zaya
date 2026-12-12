@@ -51,6 +51,11 @@ def repetition_policy(tool: str, arguments: Mapping[str, Any] | None = None) -> 
         return "repeatable"
     if name in {"scroll", "press_key", "type_text"}:
         return "repeatable"
+    if name == "terminal_exec":
+        # Declared repeatable: exact re-runs are normal shell use. The generic
+        # branch below can never fire for it (shell commands are not in
+        # _REPEATABLE_ACTIONS), which silently cached stale output for 15 min.
+        return "repeatable"
     if name in _REPEATABLE_TOOLS and action in _REPEATABLE_ACTIONS:
         return "repeatable"
     return "once"

@@ -93,13 +93,16 @@ class PairingManager:
         bus.publish('whatsapp.connection.changed', paired=True)
 
     def _watch(self) -> None:
+        process = self.process
         try:
-            for line in self.process.stdout:
+            for line in process.stdout:
                 try:
                     event = json.loads(line)
                 except ValueError:
                     continue
                 with self.lock:
+                    if self.process is not process:
+                        return
                     if event.get('event') == 'qr':
                         import qrcode
                         self.qr_path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,8 +122,8 @@ class PairingManager:
             self.state = 'failed'
             self.error = 'Pairing could not be persisted; inspect local connection diagnostics.'
         finally:
-            if self.process.stdout:
-                self.process.stdout.close()
+            if process.stdout:
+                process.stdout.close()
 
     def cancel(self) -> None:
         with self.lock:

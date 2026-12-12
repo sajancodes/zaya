@@ -379,6 +379,29 @@ class ExecutiveBrain:
                         "Stopped waiting. Any work already dispatched may still be completing.",
                         status, error,
                     )
+                    if not future.done():
+                        # The worker may still finish its side effects. Attach a
+                        # finisher so the idempotency claim ends up reflecting the
+                        # real outcome instead of this provisional failure — a
+                        # same-id retry then sees the truth, not a stale failure.
+                        def _settle(done_future, _key=idem_key, _t0=t0):
+                            try:
+                                settled = done_future.result()
+                            except Exception:
+                                return
+                            if settled is None:
+                                return
+                            tier_s, outcome_s = settled
+                            try:
+                                self._update_claim(_key, ExecutiveResult(
+                                    req.request_id, tier_s, outcome_s.status, outcome_s.response,
+                                    outcome_s.verified, outcome_s.evidence,
+                                    outcome_s.evidence if outcome_s.status not in {"completed", "running"} else None,
+                                    (time.perf_counter() - _t0) * 1000.0,
+                                ))
+                            except Exception:
+                                pass
+                        future.add_done_callback(_settle)
                     break
                 try:
                     completed = future.result(timeout=min(remaining, 0.05))

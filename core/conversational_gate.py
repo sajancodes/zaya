@@ -149,8 +149,8 @@ class ConversationalGate:
             self._last_addressed_at = 0.0
             self._cooldown_until = ts + self.cooldown_s
             self._dismissed_until = ts + max(0.0, dismissal_cooldown_s)
-            if prev != GateState.IDLE:
-                bus.publish("voice.gate.state", prev=prev.value, state=GateState.IDLE.value, ts=ts)
+        if prev != GateState.IDLE:
+            bus.publish("voice.gate.state", prev=prev.value, state=GateState.IDLE.value, ts=ts)
 
     @property
     def state(self) -> GateState:
@@ -168,9 +168,9 @@ class ConversationalGate:
             if new_state == GateState.IDLE:
                 self._active_speaker_id = None
             self._state = new_state
-            if prev != new_state:
-                bus.publish("voice.gate.state", prev=prev.value, state=new_state.value, ts=ts)
-            return new_state
+        if prev != new_state:
+            bus.publish("voice.gate.state", prev=prev.value, state=new_state.value, ts=ts)
+        return new_state
 
     def evaluate(
         self,

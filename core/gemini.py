@@ -542,7 +542,7 @@ def _live_call(contents, config, timeout_ms: int, key: str):
     if not parts:
         return None
 
-    if not _LIVE_SLOTS.acquire(timeout=_LIVE_SLOT_WAIT):
+    if not _LIVE_SLOTS.acquire(blocking=False):
         # Every slot is busy. Do not wait it out: falling to REST costs less
         # than holding a session the user's conversation might want.
         raise RuntimeError("no free Live slot — leaving them for the conversation")

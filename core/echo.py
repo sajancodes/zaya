@@ -116,6 +116,15 @@ def band_energies(pcm, sr: int) -> np.ndarray:
     return out
 
 
+def _synchronized(method):
+    from functools import wraps
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class EchoGuard:
     """Classifies microphone blocks while the assistant is speaking.
 
@@ -125,6 +134,8 @@ class EchoGuard:
     """
 
     def __init__(self) -> None:
+        import threading
+        self._lock = threading.RLock()
         self._hist: list[tuple[float, np.ndarray, float]] = []   # (t, bands, level)
         self._gain = 0.6          # mic level per unit of output level; learned
         self._seen = 0            # how many echo blocks the estimate has seen
@@ -176,6 +187,7 @@ class EchoGuard:
         """1.0 = fully explained by our own output, 0.0 = nothing to do with it."""
         return self._last_sim
 
+    @_synchronized
     def reset(self) -> None:
         """Playback stopped — drop the history, keep what was learned."""
         self._hist.clear()
@@ -183,6 +195,7 @@ class EchoGuard:
 
     # ── the two entry points ────────────────────────────────────────────────
 
+    @_synchronized
     def note_output(self, pcm, sr: int, level: float, when: float | None = None) -> None:
         """Record a slice of what is being played, for later comparison."""
         try:
@@ -194,6 +207,7 @@ class EchoGuard:
         except Exception:
             pass          # never let bookkeeping disturb playback
 
+    @_synchronized
     def is_user_speech(self, pcm, sr: int, level: float,
                        when: float | None = None) -> bool:
         """True if this microphone block is a different voice, not our echo."""
@@ -309,7 +323,7 @@ class BargeInGate:
         """Return buffered audio only after both detectors confirm speech."""
         now = time.monotonic() if when is None else when
         if self._last_echo is not None and now - self._last_echo > self._PAUSE_GRACE:
-            self.reset()
+            self._clear_evidence()
 
         speech = self.speech_detector.feed(pcm)
         if speech:
@@ -322,7 +336,7 @@ class BargeInGate:
             if self._rejected_since is None:
                 self._rejected_since = now
             elif now - self._rejected_since > self._PAUSE_GRACE:
-                self.reset()
+                self._clear_evidence()
                 self._rejected_since = now
             return None
 
@@ -341,6 +355,9 @@ class BargeInGate:
 
     def reset(self) -> None:
         self.speech_detector.reset()
+        self._clear_evidence()
+
+    def _clear_evidence(self):
         self._audio.clear()
         self._last_echo = None
         self._last_speech = None

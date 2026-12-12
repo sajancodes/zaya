@@ -73,17 +73,31 @@ def get_config_dir() -> Path:
     return get_user_data_dir() / "config"
 
 
+def _dir_writable(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(directory, os.W_OK)
+
+
 def mutable_path(legacy_path: Path) -> Path:
-    """Keep legacy locations except in root-owned frozen Linux installations."""
+    """Keep legacy locations except in frozen installs that cannot write there.
+
+    Redirects on Linux as before, and on any platform when the legacy parent
+    directory is not writable (e.g. a root-owned frozen Windows install
+    under Program Files) — mutable state must never live in the install tree.
+    """
     path = Path(legacy_path)
-    if is_frozen() and sys.platform == 'linux':
+    if is_frozen():
         for root in (get_resource_dir(), get_app_root()):
             try:
-                relative = path.relative_to(root)
+                relative = path.resolve().relative_to(Path(root).resolve())
             except ValueError:
                 continue
             if relative.parts and relative.parts[0] in {'memory', 'config', 'logs', 'models'}:
-                return get_user_data_dir() / relative
+                if sys.platform == 'linux' or not _dir_writable(path.parent):
+                    return get_user_data_dir() / relative
     return path
 
 

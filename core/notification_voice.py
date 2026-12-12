@@ -35,7 +35,8 @@ async def _synthesize_once(text: str, *, verbatim: bool, key: str, coding: bool 
             prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name='Nika'))))
     async def receive():
         audio, transcript = bytearray(), []
-        async with client.aio.live.connect(model='models/gemini-3.8-live', config=config) as session:
+        async with asyncio.timeout(10) as deadline, client.aio.live.connect(model='models/gemini-4-live', config=config) as session:
+            deadline.reschedule(asyncio.get_running_loop().time() + 25)
             await session.send_client_content(turns={'role': 'user', 'parts': [{'text': text}]}, turn_complete=True)
             async for response in session.receive():
                 if response.data:
@@ -49,6 +50,6 @@ async def _synthesize_once(text: str, *, verbatim: bool, key: str, coding: bool 
             raise RuntimeError('Notification voice returned no audio.')
         return bytes(audio), ''.join(transcript)
     try:
-        return await asyncio.wait_for(receive(), timeout=25)
+        return await receive()
     finally:
         await client.aio.aclose()

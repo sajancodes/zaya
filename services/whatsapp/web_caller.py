@@ -252,7 +252,7 @@ class WhatsAppWebCaller:
 
                 search_target = (contact_name or clean_phone).strip()
                 target_lower = search_target.lower()
-                already_on_chat = target_lower in current_header or clean_phone in current_header
+                already_on_chat = bool(clean_phone and clean_phone in current_header)
 
                 # 3. If not already on chat, use WhatsApp Web search box + Enter to switch immediately
                 if not already_on_chat:
@@ -267,20 +267,20 @@ class WhatsAppWebCaller:
 
                     # Clear existing search text (Ctrl+A, Backspace)
                     await ws.send(json.dumps({"id": 4, "method": "Input.dispatchKeyEvent", "params": {"type": "keyDown", "modifiers": 2, "windowsVirtualKeyCode": 65}}))
-                    await ws.recv()
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
                     await ws.send(json.dumps({"id": 5, "method": "Input.dispatchKeyEvent", "params": {"type": "keyDown", "windowsVirtualKeyCode": 8}}))
-                    await ws.recv()
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
 
                     # Insert target text (name preferred, or phone)
                     await ws.send(json.dumps({"id": 6, "method": "Input.insertText", "params": {"text": search_target}}))
-                    await ws.recv()
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
                     await asyncio.sleep(0.35)
 
                     # Press Enter to select top match
                     await ws.send(json.dumps({"id": 7, "method": "Input.dispatchKeyEvent", "params": {"type": "keyDown", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"}}))
-                    await ws.recv()
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
                     await ws.send(json.dumps({"id": 8, "method": "Input.dispatchKeyEvent", "params": {"type": "keyUp", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"}}))
-                    await ws.recv()
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
                     await asyncio.sleep(0.4)
 
                 # 4. Locate and click Voice/Video call button inside #main header
@@ -288,6 +288,9 @@ class WhatsAppWebCaller:
                     const isVideo = {"true" if is_video else "false"};
                     const header = document.querySelector('#main header');
                     if (!header) return null;
+                    const phone = {json.dumps(clean_phone)};
+                    const displayed = header.innerText.split('\\n')[0].trim();
+                    if (!phone || displayed.replace(/[^0-9]/g, '') !== phone) return null;
 
                     const btns = Array.from(header.querySelectorAll('button, [role="button"]'));
                     const targetBtn = btns.find(b => {{
@@ -300,12 +303,8 @@ class WhatsAppWebCaller:
                     }});
 
                     if (!targetBtn) return null;
-                    const r = targetBtn.getBoundingClientRect();
-                    return {{
-                        x: r.x + r.width / 2,
-                        y: r.y + r.height / 2,
-                        label: targetBtn.getAttribute('aria-label')
-                    }};
+                    targetBtn.click();
+                    return true;
                 }})()"""
 
                 # Poll up to 4s for header button to appear
@@ -318,32 +317,7 @@ class WhatsAppWebCaller:
                         break
                     await asyncio.sleep(0.2)
 
-                if button_info and "x" in button_info:
-                    bx, by = button_info["x"], button_info["y"]
-                    # Dispatch trusted CDP mouse click (movement + press + release)
-                    await ws.send(json.dumps({"id": 10, "method": "Input.dispatchMouseEvent", "params": {"type": "mouseMoved", "x": bx, "y": by}}))
-                    await ws.recv()
-                    await ws.send(json.dumps({"id": 11, "method": "Input.dispatchMouseEvent", "params": {"type": "mousePressed", "x": bx, "y": by, "button": "left", "clickCount": 1}}))
-                    await ws.recv()
-                    await ws.send(json.dumps({"id": 12, "method": "Input.dispatchMouseEvent", "params": {"type": "mouseReleased", "x": bx, "y": by, "button": "left", "clickCount": 1}}))
-                    await ws.recv()
-
-                    # Check for call confirmation modal
-                    await asyncio.sleep(0.3)
-                    confirm_dialog_js = """(() => {
-                        const dialogBtns = Array.from(document.querySelectorAll('div[role="dialog"] button'));
-                        for (const db of dialogBtns) {
-                            const txt = (db.innerText || db.getAttribute('aria-label') || '').toLowerCase();
-                            if (txt.includes('call') || txt.includes('ok') || txt.includes('start')) {
-                                db.click();
-                                return true;
-                            }
-                        }
-                        return false;
-                    })()"""
-                    await ws.send(json.dumps({"id": 13, "method": "Runtime.evaluate", "params": {"expression": confirm_dialog_js, "returnByValue": True}}))
-                    await asyncio.wait_for(ws.recv(), timeout=1.0)
-
+                if button_info is True:
                     elapsed_total = int((time.monotonic() - start_t) * 1000)
                     return {
                         "status": "success",
@@ -360,7 +334,7 @@ class WhatsAppWebCaller:
                         "delivery": "whatsapp_web_navigated",
                         "contact": contact_name or clean_phone,
                         "phone": clean_phone,
-                        "summary": f"Switched to {contact_name or clean_phone} in WhatsApp Web. Call icon ready in header."
+                        "summary": "Could not verify the active phone number and call button. No call placed."
                     }
 
         except Exception as e:

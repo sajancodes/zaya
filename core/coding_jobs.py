@@ -358,7 +358,7 @@ class CodingJobs:
                 if review.get('decision') == 'complete' and expected_formats:
                     missing = verify_artifacts(job.project, expected_formats, job.created_at)
                     if missing:
-                        review = {'decision': 'continue', 'requirements': [
+                        review = {'original_review': review, 'decision': 'continue', 'requirements': [
                             artifact_requirements[expected_formats.index(ext)] for ext in missing], 'checks': []}
                 if self._stop.is_set():
                     break
@@ -436,13 +436,22 @@ class CodingJobs:
             for reader in readers:
                 reader.start()
             closed, last_save = 0, 0.0
+            last_line_at = time.monotonic()
             while closed < 2:
                 if self._stop.is_set():
                     terminate_tree(process)
+                # A grandchild inheriting the pipes keeps them open after the
+                # CLI exits: EOF never arrives and this loop would hang
+                # forever, wedging the worker. Once the process is gone and
+                # nothing new has arrived for a few seconds, stop draining.
+                if (process.poll() is not None
+                        and time.monotonic() - last_line_at > 5.0):
+                    break
                 try:
                     kind, line = messages.get(timeout=.2)
                 except queue.Empty:
                     continue
+                last_line_at = time.monotonic()
                 if line is None:
                     closed += 1
                     continue

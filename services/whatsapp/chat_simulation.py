@@ -165,8 +165,8 @@ class ChatSimulator:
 
         contact = dict(rows[0])
         # Auto-infer if kinship is empty but title has clues
-        if not contact.get('kinship'):
-            inferred = infer_kinship_from_text(contact.get('display_name') or title)
+        if contact.get('name_verified') and not contact.get('kinship'):
+            inferred = infer_kinship_from_text(contact.get('saved_name') or '')
             if inferred:
                 contact['kinship'] = inferred['kinship']
                 contact['relationship'] = contact.get('relationship') or inferred['relationship']

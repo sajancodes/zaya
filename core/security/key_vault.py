@@ -176,36 +176,35 @@ def store_provider_key(provider: str, key: str) -> None:
         raise ValueError("Provider name cannot be empty")
 
     path = _config_file_path()
-    data: Dict = {}
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-
+    from memory.config_manager import _update_config
     enc = encrypt_secret(key.strip())
 
-    if "encrypted_keys" not in data or not isinstance(data["encrypted_keys"], dict):
-        data["encrypted_keys"] = {}
+    def save(data):
+        prior = data.get("gemini_api_keys") or []
+        if "encrypted_keys" not in data or not isinstance(data["encrypted_keys"], dict):
+            data["encrypted_keys"] = {}
 
-    data["encrypted_keys"][provider] = enc
+        data["encrypted_keys"][provider] = enc
 
-    # Purge any legacy plaintext copies so secrets are never stored unencrypted
-    for legacy_k in (f"{provider}_api_key", f"{provider}_key"):
-        if legacy_k in data:
-            del data[legacy_k]
-    if provider == "custom" and "custom_api_key" in data:
-        del data["custom_api_key"]
-    if data.get("local_llm_provider") == provider and "local_llm_api_key" in data:
-        del data["local_llm_api_key"]
+        # Purge any legacy plaintext copies so secrets are never stored unencrypted
+        for legacy_k in (f"{provider}_api_key", f"{provider}_key", f"{provider}_api_keys"):
+            if legacy_k in data:
+                del data[legacy_k]
+        if provider == "custom" and "custom_api_key" in data:
+            del data["custom_api_key"]
+        if data.get("local_llm_provider") == provider and "local_llm_api_key" in data:
+            del data["local_llm_api_key"]
 
-    if provider == "gemini":
-        data["gemini_api_key"] = enc
-        data["gemini_api_keys"] = [enc]
-    elif provider == "openai":
-        data["openai_api_key"] = enc
-
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if provider == "gemini":
+            data["gemini_api_key"] = enc
+            data["gemini_api_keys"] = [enc]
+            if isinstance(prior, list):
+                for value in prior[1:]:
+                    if isinstance(value, str) and value and decrypt_secret(value) != key.strip():
+                        data["gemini_api_keys"].append(encrypt_secret(decrypt_secret(value)))
+        elif provider == "openai":
+            data["openai_api_key"] = enc
+    _update_config(save, path=path, fallback_allowed=False)
 
 
 def load_provider_key(provider: str) -> str:
@@ -270,39 +269,35 @@ def delete_provider_key(provider: str) -> bool:
     if not path.is_file():
         return False
 
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-
+    from memory.config_manager import _update_config
     modified = False
-    if "encrypted_keys" in data and isinstance(data["encrypted_keys"], dict):
-        if provider in data["encrypted_keys"]:
-            del data["encrypted_keys"][provider]
-            modified = True
+    def remove(data):
+        nonlocal modified
+        if "encrypted_keys" in data and isinstance(data["encrypted_keys"], dict):
+            if provider in data["encrypted_keys"]:
+                del data["encrypted_keys"][provider]
+                modified = True
 
-    if provider == "gemini":
-        if "gemini_api_key" in data:
-            del data["gemini_api_key"]
-            modified = True
-        if "gemini_api_keys" in data:
-            del data["gemini_api_keys"]
-            modified = True
-    elif provider == "openai":
-        if "openai_api_key" in data:
-            del data["openai_api_key"]
-            modified = True
+        if provider == "gemini":
+            if "gemini_api_key" in data:
+                del data["gemini_api_key"]
+                modified = True
+            if "gemini_api_keys" in data:
+                del data["gemini_api_keys"]
+                modified = True
+        elif provider == "openai":
+            if "openai_api_key" in data:
+                del data["openai_api_key"]
+                modified = True
 
-    for legacy_k in (f"{provider}_api_key", f"{provider}_key", "custom_api_key" if provider == "custom" else None):
-        if legacy_k and legacy_k in data:
-            del data[legacy_k]
+        for legacy_k in (f"{provider}_api_key", f"{provider}_key", f"{provider}_api_keys", "custom_api_key" if provider == "custom" else None):
+            if legacy_k and legacy_k in data:
+                del data[legacy_k]
+                modified = True
+        if data.get("local_llm_provider") == provider and "local_llm_api_key" in data:
+            del data["local_llm_api_key"]
             modified = True
-    if data.get("local_llm_provider") == provider and "local_llm_api_key" in data:
-        del data["local_llm_api_key"]
-        modified = True
-
-    if modified:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _update_config(remove, path=path, fallback_allowed=False)
 
     return modified
 

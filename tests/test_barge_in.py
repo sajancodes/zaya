@@ -96,8 +96,15 @@ def test_barge_in_rejects_noise_and_speech_without_echo_confirmation():
 
 
 def test_barge_in_resets_after_a_long_rejected_gap():
-    speech = SpeechSequence([False] * 10)
+    # After a long echo gap only the barge-in evidence is cleared; the speech
+    # detector's continuity must survive (resetting it forced required_blocks
+    # to re-accumulate from zero after every transient rejection).
+    speech = SpeechSequence([False, False, True, True, True])
     gate = BargeInGate(speech)
     gate.feed(b'first', True, 3, when=0.00)
     gate.feed(b'pause', False, 3, when=0.30)
-    assert speech.reset_count == 1
+    assert speech.reset_count == 0
+    assert list(gate._audio) == []
+    assert gate.feed(b'a', True, 3, when=0.36) is None
+    assert gate.feed(b'b', True, 3, when=0.42) is None
+    assert gate.feed(b'c', True, 3, when=0.48) == [b'a', b'b', b'c']

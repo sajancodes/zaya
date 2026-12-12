@@ -91,7 +91,11 @@ class ScreenIntelligenceEngine:
     def sanitize_text(self, text: str) -> str:
         """Redacts credentials, private keys, payment numbers, and disarms prompt injection."""
         # Redact credit card numbers
-        text = re.sub(r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', '[REDACTED]', text)
+        def redact_card(match):
+            digits = [int(ch) for ch in match[0] if ch.isdecimal()]
+            total = sum(n if i % 2 else (2*n - 9 if n > 4 else 2*n) for i, n in enumerate(digits))
+            return "[REDACTED]" if total % 10 == 0 or match[1] else match[0]
+        text = re.sub(r'\b\d{4}([- ]?)\d{4}\1\d{4}\1\d{4}\b', redact_card, text)
         # Redact PIN codes
         text = re.sub(r'(?i)\b(pin|cvv|cvc)\s*(?:code)?\s*[:=]?\s*\d+\b', r'\1: [REDACTED]', text)
         # Redact API keys with spaces or underscores, e.g. "API key: ..."

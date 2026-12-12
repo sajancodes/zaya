@@ -104,17 +104,13 @@ class TikTokClient:
 
     def _save_token_to_config(self) -> None:
         try:
-            cfg_path = get_app_root() / "config" / "tiktok.json"
-            if cfg_path.exists():
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                data["access_token"] = self.config.access_token
-                data["refresh_token"] = self.config.refresh_token
-                if self.config.open_id:
-                    data["open_id"] = self.config.open_id
-                with open(cfg_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                logger.info("Persisted refreshed TikTok tokens into config/tiktok.json.")
+            from memory.config_manager import _update_config
+            from .service import CONFIG_PATH, mutable_path
+            tokens = {"access_token": self.config.access_token, "refresh_token": self.config.refresh_token}
+            if self.config.open_id:
+                tokens["open_id"] = self.config.open_id
+            _update_config(lambda data: data.update(tokens), path=mutable_path(CONFIG_PATH), fallback_allowed=False)
+            logger.info("Persisted refreshed TikTok tokens into config/tiktok.json.")
         except Exception as e:
             logger.warning(f"Could not persist TikTok tokens to config: {e}")
 

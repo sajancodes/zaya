@@ -171,8 +171,8 @@ class WhatsAppChatSimulationTests(unittest.TestCase):
         self.assertEqual(self.service.resolve_chat('Binita Didi'), binita_jid)
         self.assertEqual(self.service.resolve_chat('Arpana Didi'), arpana_jid)
 
-        # Generic 'didi' resolves to the most recently active one (Binita with ts=2000)
-        self.assertEqual(self.service.resolve_chat('didi'), binita_jid)
+        with self.assertRaisesRegex(ValueError, "Ambiguous contact"):
+            self.service.resolve_chat("didi")
 
     def test_simulate_all_chats(self):
         chat1 = 'c1@s.whatsapp.net'

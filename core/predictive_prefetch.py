@@ -35,6 +35,7 @@ class PredictiveWorkspacePrefetcher:
     def __init__(self, default_ttl: float = 30.0) -> None:
         self._cache: Dict[str, CacheEntry] = {}
         self._fetchers: Dict[str, Callable[[], Any]] = {}
+        self._ttls: Dict[str, float] = {}
         self._lock = threading.RLock()
         self._default_ttl = default_ttl
         self._refreshing: set[str] = set()
@@ -43,8 +44,10 @@ class PredictiveWorkspacePrefetcher:
         """Register an async-safe data fetcher for a given key."""
         with self._lock:
             self._fetchers[key] = fetcher
-            if ttl is not None and key in self._cache:
-                self._cache[key].ttl_seconds = ttl
+            if ttl is not None:
+                self._ttls[key] = ttl
+                if key in self._cache:
+                    self._cache[key].ttl_seconds = ttl
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get cached value. If expired and fetcher is registered, triggers background refresh and returns stale value."""
@@ -68,7 +71,7 @@ class PredictiveWorkspacePrefetcher:
                 key=key,
                 data=value,
                 created_at=time.monotonic(),
-                ttl_seconds=ttl if ttl is not None else self._default_ttl,
+                ttl_seconds=ttl if ttl is not None else self._ttls.get(key, self._default_ttl),
                 tag=tag,
             )
 

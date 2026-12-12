@@ -40,16 +40,7 @@ def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict
     elif kinship == 'dada':
         reply_body = "Namaste Dada! Sajan ahile available xaina. Kasto xa? K kaam thiyo bhannu na, ma bhani dinxu."
     else:
-        act_text = ""
-        try:
-            from core.session_activity import activity
-            snap = activity.snapshot()
-            if snap and isinstance(snap, list) and snap[0].get('summary'):
-                summary = snap[0]['summary']
-                act_text = f" ({summary})"
-        except Exception:
-            act_text = ""
-        reply_body = f"Hello! Zaya here, Sajan's AI assistant. Sajan is currently away from his desk{act_text}, but I'm keeping an eye on his messages. Feel free to leave a note or chat with me!"
+        reply_body = "Hello! Zaya here, Sajan's AI assistant. Feel free to leave a note."
 
     return {
         'reply': reply_body,
@@ -108,13 +99,7 @@ class ReplyWorker:
     def _is_auto_mode(self, chat_row: dict) -> bool:
         if not isinstance(chat_row, dict):
             return False
-        mode = chat_row.get('mode', 'observe')
-        if mode == 'auto':
-            return True
-        if chat_row.get('chat_type') == 'dm' and mode not in {'paused', 'observe', 'draft'}:
-            if hasattr(self.store, 'global_mode') and self.store.global_mode() == 'auto':
-                return True
-        return False
+        return chat_row.get('mode') == 'auto'
 
     def _effective_quiet_delay(self, chat_id: str) -> float:
         try:
@@ -159,7 +144,10 @@ class ReplyWorker:
                     # A new message arrived during generation. Reconsider the
                     # whole burst instead of sending an already stale answer.
                     if not fresh and not self.closed:
-                        pending['messages'] = {**{m.message_id: m for m in messages}, **pending['messages']}
+                        pending['retries'] = pending.get('retries', 0) + 1 if not pending['messages'] else 0
+                        if pending['retries'] <= 3:
+                            pending['messages'] = {**{m.message_id: m for m in messages}, **pending['messages']}
+                            self._condition.wait(timeout=0.5 * pending['retries'])
                     pending['in_flight'] = 0
                     if not pending['messages'] or self.closed:
                         self._pending.pop(chat_id, None)
@@ -335,7 +323,8 @@ class ReplyWorker:
                 bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=70,
                             title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
                             category='important', reason=alert_reason, needs_owner=True, notify_owner=False)
-            # Silence is a deliberate conversational outcome, not a failure.
+            if generated.get("generation_failed"):
+                return True
             if generated.get('should_reply') is False or not reply:
                 for incoming in eligible:
                     self.store.claim_message(incoming.message_id)
@@ -364,7 +353,7 @@ class ReplyWorker:
                 return False
             tok = self.coordinator.acquire_lease("whatsapp", "default", message.chat_id, self._lease_owner, ttl_seconds=30.0)
             if tok is None:
-                return True
+                return False
             try:
                 self.coordinator.set_mode("whatsapp", "default", message.chat_id, "auto")
                 ident = PlatformIdentity("whatsapp", "default", message.chat_id, message.sender_id or message.chat_id, message.message_id)
@@ -372,7 +361,7 @@ class ReplyWorker:
                 self.coordinator.begin_generation("whatsapp", "default", message.message_id, c_rev, lease_owner=self._lease_owner, fence_token=tok)
                 self.coordinator.record_decision("whatsapp", "default", message.message_id, expected_revision=c_rev, lease_owner=self._lease_owner, fence_token=tok, should_reply=True, reply_text=reply)
                 if not self.coordinator.begin_send("whatsapp", "default", message.message_id, expected_revision=c_rev, lease_owner=self._lease_owner, fence_token=tok):
-                    return True
+                    return False
                 result = self.adapter.send(message.chat_id, reply, 'reply-' + message.message_id, reply_to)
                 prov_id = (result.data or {}).get('message_id') if isinstance(result.data, dict) else None
                 if result.status == 'success':

@@ -117,7 +117,8 @@ def _classify_window_activity(proc_name: str, title: str) -> dict | None:
 
     # 3. Video / movie players
     if pname in _VIDEO_PROCESSES:
-        clean = re.sub(r'\s*-\s*(?:VLC media player|mpv|PotPlayer).*$', '', raw_title, flags=re.IGNORECASE).strip()
+        _player_names = '|'.join(re.escape(v) for v in sorted(set(_VIDEO_PROCESSES.values()), key=len, reverse=True))
+        clean = re.sub(r'\s*-\s*(?:' + _player_names + r').*$', '', raw_title, flags=re.IGNORECASE).strip()
         clean = re.sub(r'\.(?:mp4|mkv|avi|mov|webm|mp3|flac|wav)$', '', clean, flags=re.IGNORECASE).strip()
         clean = _safe_activity_text(clean)
         if clean and clean.lower() not in {'vlc media player', 'mpv', 'stremio', 'potplayer'}:

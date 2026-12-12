@@ -8,6 +8,8 @@ import platform
 import shutil
 import subprocess
 import threading
+import urllib.parse
+
 import webbrowser
 from pathlib import Path
 from typing import Optional
@@ -1112,7 +1114,7 @@ def browser_control(
         if action == "search":
             base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
                                           _SEARCH_ENGINES["google"])
-            nav_url = base + params.get("query", "").replace(" ", "+")
+            nav_url = base + urllib.parse.quote_plus(str(params.get("query") or ""))
         else:
             nav_url = params.get("url", "").strip()
 

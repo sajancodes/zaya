@@ -46,7 +46,8 @@ class CueManager:
         ack_phrase: str = "Standing by, sir. Ready on your mark.",
         timeout_seconds: float = 300.0,
     ) -> Cue:
-        """Arms a new dynamic cue, disarming older single-shot cues."""
+        if trigger_phrase.strip().lower() in {"cancel", "stop", "abort", "nevermind", "forget it"}:
+            raise ValueError("Choose a trigger phrase other than a cancellation command.")
         self._purge_expired()
         if single_shot:
             # Cancel prior active single shot cues
@@ -114,7 +115,26 @@ class CueManager:
         self._purge_expired()
         clean_text = (text or "").strip().lower()
 
-        # Check for explicit cancellation first
+        # Phrase cues first: an armed cue whose trigger IS "stop" must fire,
+        # not be eaten by the cancellation check below.
+        for cue in self._cues:
+            if cue.status != "armed" or cue.trigger_type != "phrase":
+                continue
+            matched = False
+            if cue.trigger_phrase and cue.trigger_phrase in clean_text:
+                matched = True
+            elif cue.trigger_phrase:
+                cue_tokens = set(re.findall(r"\w+", cue.trigger_phrase))
+                inp_tokens = set(re.findall(r"\w+", clean_text))
+                if cue_tokens and len(cue_tokens & inp_tokens) / len(cue_tokens) >= 0.7:
+                    matched = True
+            if matched:
+                cue.status = "fired"
+                if cue.single_shot:
+                    self._notify_state()
+                return cue, dict(cue.parameters)
+
+        # Explicit cancellation (before catch-all any_input/sound triggers)
         if clean_text in {"cancel", "stop", "abort", "nevermind", "forget it"}:
             self.cancel_cues()
             return None, None

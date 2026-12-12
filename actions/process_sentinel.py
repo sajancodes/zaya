@@ -23,18 +23,45 @@ _CRITICAL_SYSTEM_PROCESSES: Set[str] = {
 }
 
 
+def _cpu_percent_map(interval: float = 0.3) -> Dict[int, float]:
+    """Per-process CPU% measured over a short interval on stable Process objects.
+
+    psutil returns a meaningless 0.0 on the first cpu_percent() call for each
+    Process instance, and process_iter creates fresh instances — so a single
+    pass reports 0.0% for every process. Prime each instance, wait, then
+    re-read the same instances.
+    """
+    import time as _time
+
+    procs = []
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            p.cpu_percent()
+            procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    _time.sleep(interval)
+    out: Dict[int, float] = {}
+    for p in procs:
+        try:
+            out[p.pid] = round(p.cpu_percent() or 0.0, 1)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return out
+
+
 def _get_top_cpu(limit: int = 5) -> List[Dict[str, Any]]:
     """Return top processes ranked by CPU usage."""
-    # First pass primes the cpu_percent counters in psutil
+    cpu_map = _cpu_percent_map()
     procs = []
-    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
+    for p in psutil.process_iter(["pid", "name", "memory_percent"]):
         try:
             info = p.info
-            if info["name"] and info["name"].lower() not in ("system idle process",):
+            if info["pid"] in cpu_map and info["name"] and info["name"].lower() not in ("system idle process",):
                 procs.append({
                     "pid": info["pid"],
                     "name": info["name"],
-                    "cpu_percent": round(info["cpu_percent"] or 0.0, 1),
+                    "cpu_percent": cpu_map[info["pid"]],
                     "memory_percent": round(info["memory_percent"] or 0.0, 1),
                 })
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -110,15 +137,16 @@ def _detect_hung_windows() -> List[Dict[str, Any]]:
 
 def _find_anomalies(cpu_threshold: float = 70.0, mem_mb_threshold: float = 2048.0) -> List[Dict[str, Any]]:
     """Identify processes consuming unusually excessive resources."""
+    cpu_map = _cpu_percent_map()
     anomalies = []
-    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info", "num_threads"]):
+    for p in psutil.process_iter(["pid", "name", "memory_info", "num_threads"]):
         try:
             info = p.info
             name = (info.get("name") or "").lower()
             if name in ("system idle process",):
                 continue
 
-            cpu = info.get("cpu_percent") or 0.0
+            cpu = cpu_map.get(info.get("pid"), 0.0)
             mem_info = info.get("memory_info")
             rss_mb = round(mem_info.rss / (1024 * 1024), 1) if mem_info else 0.0
             threads = info.get("num_threads") or 0

@@ -29,7 +29,10 @@ def autonomous_task(parameters: dict[str, Any], **_kwargs) -> ToolResult:
 
         steps = parameters.get("steps")
         project_context = str(parameters.get("project_context", "")).strip()
-        max_steps = int(parameters.get("max_steps", 12))
+        try:
+            max_steps = max(1, min(int(parameters.get("max_steps") or 12), 50))
+        except (TypeError, ValueError):
+            max_steps = 12
 
         return runner.run_goal(
             goal=goal,

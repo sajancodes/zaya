@@ -234,7 +234,12 @@ def instagram(parameters: Dict[str, Any], player=None, **_kwargs) -> ToolResult:
                     evidence=[{"chat_id": chat_id, "unread_count": 0}],
                     side_effect=True,
                 )
-            # Mark ALL chats as seen
+            if not chat_target:
+                return ToolResult(
+                    "failed",
+                    "Specify which chat to mark as seen, or pass chat='all' to mark every chat seen.",
+                )
+            # Mark ALL chats as seen (explicit mass token only)
             updated_count = service.store.mark_all_read()
             return ToolResult(
                 "success",

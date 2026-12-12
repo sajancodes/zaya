@@ -452,6 +452,7 @@ class MissionSupervisor:
             "You are Zaya, Sajan Rai's autonomous system operator. "
             "Decompose the given user goal into a concise, ordered execution plan. "
             f"You may ONLY choose tools from this exact allowed list: {allowed_tool_list}. "
+            f"Authorized operation classes: {sorted(allowed_scopes)}. Do not plan actions outside these classes. "
             f"Provide at most {MAX_STEPS} concrete steps and at most {MAX_CHECKS} verification checks. "
             "Use only observable checks in these forms: file exists: <path>, file nonempty: <path>, "
             "directory exists: <path>, process <name> running. Return an empty checks list when none apply. "
@@ -517,6 +518,15 @@ class MissionSupervisor:
         steps, checks = self.plan_mission(clean_goal)
         if not steps:
             raise ValueError("Planner failed to produce valid executable steps.")
+        # Fail fast at plan time: the planner is offered tools by union of
+        # their operation classes, but execution validates the *per-action*
+        # class — an out-of-scope action must be rejected here, not midway
+        # through a running mission.
+        allowed_scopes = classify_goal_scope(clean_goal)
+        for step in steps:
+            err = validate_step(step.get("tool", ""), step.get("parameters", {}), allowed_scopes)
+            if err:
+                raise ValueError(f"Planner produced an unauthorized step: {err}")
 
         mission_id = f"m-{uuid.uuid4().hex[:8]}"
 
@@ -840,7 +850,7 @@ class MissionSupervisor:
 
         for check in checks:
             c_lower = check.lower()
-            if c_lower == "health readings collected" and mission.goal.casefold().strip(" .!?") == "check system health":
+            if c_lower == "health readings collected" and [s.get("tool") for s in mission.steps] == ["system_diagnostics", "runtime_status"]:
                 readings = [step.get("result", "") for step in mission.steps]
                 if len(readings) == 2 and all(readings):
                     verifications.append(" ".join(readings))
@@ -1143,6 +1153,9 @@ class MissionSupervisor:
             event = self._cancel_events.get(mission_id)
             if event:
                 event.set()
+            for step in mission.steps:
+                if step.get("status") == "running":
+                    step["status"] = "interrupted"
             task_id = (mission.pending_confirmation or {}).get('runtime_task_id')
             if task_id:
                 from core import confirm

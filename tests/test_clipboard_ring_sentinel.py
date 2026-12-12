@@ -8,7 +8,6 @@ import pytest
 from actions.clipboard_ring_sentinel import (
     clipboard_ring_sentinel,
     get_clipboard_history_status,
-    set_clipboard_history,
     toggle_clipboard_history,
     TOOL,
 )
@@ -56,8 +55,9 @@ def test_get_clipboard_history_status_mocked():
 
 
 def test_set_and_toggle_clipboard_history():
+    import actions.clipboard_ring_sentinel as crs
     with patch("actions.clipboard_ring_sentinel.set_clipboard_history", return_value={"status": "success", "enabled": True}):
-        res_on = set_clipboard_history(True)
+        res_on = crs.set_clipboard_history(True)
         assert res_on["status"] == "success"
         assert res_on["enabled"] is True
 

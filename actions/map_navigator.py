@@ -96,7 +96,7 @@ def map_navigator(parameters: dict, **_kwargs) -> str:
 
         summary = (
             f"You are currently in {loc['city']}, {loc['country']} "
-            f"({loc['timezone']} timezone, coordinates {loc['latitude']:.2f}°, {loc['longitude']:.2f}°)."
+            f"({loc['timezone']} timezone, coordinates {(loc['latitude'] or 0.0):.2f}°, {(loc['longitude'] or 0.0):.2f}°)."
         )
 
         if open_browser and parameters.get("open_map"):

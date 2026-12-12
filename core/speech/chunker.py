@@ -84,6 +84,8 @@ class SemanticChunker:
                 # whitespace or end of the current buffer.
                 continue
             if index + 1 >= len(text):
+                if char == "." and index and text[index-1].isdecimal():
+                    continue
                 return (index + 1, index + 1)
             consume = index + 1
             while consume < len(text) and text[consume].isspace():
@@ -95,6 +97,8 @@ class SemanticChunker:
         best = None
         for index, char in enumerate(text):
             if char in _CLAUSE:
+                if index and text[index-1].isdecimal() and (index+1 == len(text) or text[index+1].isdecimal()):
+                    continue
                 if char == "." and self._inside_url(text, index):
                     continue
                 best = index

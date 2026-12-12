@@ -9,7 +9,7 @@ import sqlite3
 def whatsapp(parameters: dict, player=None, **_kwargs) -> ToolResult:
     require_owner()
     service = get_service()
-    action = parameters.get('action', 'status')
+    action = str(parameters.get('action') or 'status').strip().lower()
     try:
         if action in {'connect', 'pairing_status'}:
             from services.whatsapp.pairing import get_pairing

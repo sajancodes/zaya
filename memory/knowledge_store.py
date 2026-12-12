@@ -125,15 +125,40 @@ class KnowledgeStore:
 
     def _handle_corruption(self, err: Exception) -> None:
         """Recover from SQLite database corruption by backing up corrupt file, recreating schema, and resyncing from JSON."""
-        logger.warning("Attempting SQLite corruption recovery for %s due to: %s", self.path, err)
+        code = getattr(err, "sqlite_errorcode", 0) or 0
+        if (code & 255) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB) and str(err).lower() not in {
+                "database disk image is malformed", "file is not a database"}:
+            logger.error("SQLite operation failed without evidence of corruption: %s", err)
+            return
         with self._lock:
+            if getattr(self, "_recovering", False):
+                raise err
+            self._recovering = True
             try:
-                corrupt_backup = self.path.with_suffix(".corrupt")
+                corrupt_backup = self.path.with_suffix(f".corrupt-{time.time_ns()}")
+                salvage = {}
+                for table in ("aliases", "entity_relations"):
+                    try:
+                        source = self._connect()
+                        try:
+                            salvage[table] = source.execute(f"SELECT * FROM {table}").fetchall()
+                        finally:
+                            source.close()
+                    except sqlite3.DatabaseError:
+                        logger.warning("Cannot recover %s from damaged database", table)
                 if self.path.exists():
                     self.path.replace(corrupt_backup)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = Path(str(self.path) + suffix)
+                    if sidecar.exists():
+                        sidecar.replace(str(corrupt_backup) + suffix)
                 con = self._connect()
                 try:
                     con.executescript(_SCHEMA)
+                    for table, rows in salvage.items():
+                        if rows:
+                            placeholders = ",".join("?" for _ in rows[0])
+                            con.executemany(f"INSERT OR IGNORE INTO {table} VALUES ({placeholders})", rows)
                     con.commit()
                 finally:
                     con.close()
@@ -147,6 +172,8 @@ class KnowledgeStore:
                 logger.info("Corruption recovery successful: rebuilt %s from JSON store", self.path)
             except Exception as rec_err:
                 logger.error("Corruption recovery failed: %s", rec_err)
+            finally:
+                self._recovering = False
 
     def put_fact(
         self,
@@ -336,7 +363,7 @@ class KnowledgeStore:
     def search_hybrid(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         """Hybrid search combining FTS5 BM25 ranking, expiration filtering, alias resolution, 1-hop entity boosting, and last_used_at update."""
         clean_q = re.sub(r"[^\w\s]", " ", (query or "")).strip()
-        tokens = [t for t in clean_q.split() if len(t) > 1]
+        tokens = list(dict.fromkeys(t for t in clean_q.split() if len(t) > 1))[:128]
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))
 
         # Expand query tokens with aliases and 1-hop related entity targets
@@ -359,7 +386,7 @@ class KnowledgeStore:
             try:
                 cur = con.cursor()
                 # 1. Try FTS5 BM25 match excluding expired facts
-                search_terms = list(tokens) + list(expanded_keys)
+                search_terms = (tokens + sorted(expanded_keys))[:256]
                 if search_terms:
                     fts_query = " OR ".join(f'"{t}"*' for t in search_terms)
                     try:
@@ -440,6 +467,7 @@ class KnowledgeStore:
 
                 return final_results
             except sqlite3.DatabaseError as e:
+                con.close()
                 self._handle_corruption(e)
                 return []
             finally:

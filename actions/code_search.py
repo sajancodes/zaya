@@ -132,8 +132,16 @@ def search_code_in_directory(
         except Exception:
             pass  # Fallback to pure Python search
 
-    # Python native search fallback
+    # Python native search fallback — bounded: without a deadline this walk
+    # (e.g. path="C:\\") blocks a worker thread for minutes when rg is absent
+    # and the query matches nothing.
+    import time as _time
+    deadline = _time.monotonic() + 10.0
+    dirs_seen = 0
     for root, dirs, files in os.walk(root_dir):
+        dirs_seen += 1
+        if dirs_seen > 2000 or _time.monotonic() > deadline:
+            break
         # Prune ignored directories
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
 

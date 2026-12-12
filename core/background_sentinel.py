@@ -280,6 +280,13 @@ class BackgroundSentinel:
 
         return detected_alerts
 
+    def pending_alerts(self) -> list[SentinelAlert]:
+        """Snapshot copy of current alerts (public API for other subsystems)."""
+        import copy
+
+        with self._lock:
+            return [copy.deepcopy(alert) for alert in self._alerts]
+
     def next_alert(self) -> dict[str, Any] | None:
         """Returns the oldest unconsumed alert."""
         with self._lock:
@@ -305,29 +312,36 @@ class BackgroundSentinel:
             self._save_delivered()
 
     async def _loop_worker(self):
-        while self._running:
+        while self._running and self._task is asyncio.current_task():
             try:
-                self.check_ports()
-                self.check_battery()
-                self.check_git_conflicts()
+                for check in (self.check_ports, self.check_battery, self.check_git_conflicts):
+                    if self._task is not asyncio.current_task():
+                        return
+                    await asyncio.to_thread(check)
             except Exception:
                 pass
             await asyncio.sleep(self.check_interval)
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None):
         """Starts background monitoring."""
-        if self._running:
-            return
-        self._running = True
         current_loop = loop or asyncio.get_event_loop()
-        self._task = current_loop.create_task(self._loop_worker())
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            def launch():
+                with self._lock:
+                    if self._running and (self._task is None or self._task.done()):
+                        self._task = current_loop.create_task(self._loop_worker())
+            current_loop.call_soon_threadsafe(launch)
 
     def stop(self):
         """Stops background monitoring."""
-        self._running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            self._task = None
+        with self._lock:
+            self._running = False
+            task, self._task = self._task, None
+        if task and not task.done() and not task.get_loop().is_closed():
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 # Global singleton instance

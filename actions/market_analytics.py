@@ -264,10 +264,11 @@ def market_analytics(parameters: dict, **_kwargs) -> str:
             "message": f"Unable to fetch market quote for symbol '{sym}'."
         }, indent=2)
 
-    sign = "+" if q["change"] >= 0 else ""
+    direction = "up" if q["change"] >= 0 else "down"
+    sign = "+" if q["change"] >= 0 else "-"
     summary_text = (
         f"{q['name']} ({q['symbol']}) is currently trading at {q['currency']} {q['price']:.2f}, "
-        f"up {sign}{q['change_percent']:.2f}% ({sign}{q['change']:.2f}) today. "
+        f"{direction} {sign}{abs(q['change_percent']):.2f}% ({sign}{abs(q['change']):.2f}) today. "
         f"Day range: {q['day_low']:.2f} - {q['day_high']:.2f}."
     )
 

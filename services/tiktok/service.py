@@ -37,9 +37,8 @@ def load_tiktok_config(path: Path = CONFIG_PATH) -> TikTokConfig:
 
 def save_tiktok_config(config: TikTokConfig, path: Path = CONFIG_PATH) -> None:
     resolved = mutable_path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    with open(resolved, "w", encoding="utf-8") as f:
-        json.dump(config.to_dict(), f, indent=2)
+    from memory.config_manager import _update_config
+    _update_config(lambda data: data.update(config.to_dict()), path=resolved, fallback_allowed=False)
 
 
 class TikTokService:

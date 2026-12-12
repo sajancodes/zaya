@@ -73,12 +73,16 @@ def make_app(session,token):
                 else:
                     queue.put_nowait(packet)
             loop.call_soon_threadsafe(push)
+        await ws.accept()
         with session.lock:
-            if len(session.listeners)>=2:
-                await ws.close(code=1013);return
-            await ws.accept()
-            session.listeners.add(enqueue);session.renderer_connected=True
-            session.publish('scene.create',session.snapshot())
+            full = len(session.listeners) >= 2
+            if not full:
+                session.listeners.add(enqueue)
+                session.renderer_connected = True
+        if full:
+            await ws.close(code=1013)
+            return
+        session.publish('scene.create', session.snapshot())
         protocol=ClientProtocol(session.session_id)
         async def send():
             while True:

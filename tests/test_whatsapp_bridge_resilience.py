@@ -58,8 +58,8 @@ class NativeBridgeResilienceTests(unittest.TestCase):
         self.assertEqual(len(events_delivered), 2)
         self.assertEqual(events_delivered[0].message_id, 'ev1')
         self.assertEqual(events_delivered[1].message_id, 'ev2')
-        # Error from the first callback was captured and preserved
-        self.assertIn('database is locked', str(bridge.error))
+        # A subsequent clean poll clears stale diagnostics.
+        self.assertIsNone(bridge.error)
         # Thread finished cleanly and reset ready
         self.assertFalse(bridge.ready)
 

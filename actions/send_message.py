@@ -260,6 +260,9 @@ def send_message(
             return srv.send(receiver, message_text)
         except Exception as e:
             return ToolResult("failed", f"WhatsApp delivery failed: {e}")
+    if file_path:
+        return (f"File delivery is only supported on WhatsApp; nothing was sent via {platform}. "
+                f"Ask for WhatsApp delivery of {file_path} instead.")
     if not _PYAUTOGUI:
         return "PyAutoGUI is not installed — cannot control the desktop."
 

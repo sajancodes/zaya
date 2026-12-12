@@ -86,6 +86,9 @@ def get_or_create_installation_info() -> Dict[str, Any]:
                 return data
         except Exception as e:
             logger.debug(f"Could not load existing installation.json: {e}")
+        # Never overwrite a damaged or temporarily inaccessible installation.
+        return {"installation_id": "", "telemetry_enabled": False, "install_reported": False,
+                "current_version": VERSION, "last_heartbeat": 0}
 
     # Generate fresh cryptographically random UUIDv4
     random_id = str(uuid.uuid4())

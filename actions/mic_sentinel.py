@@ -158,7 +158,7 @@ def mic_sentinel(parameters: Optional[Dict[str, Any]] = None, **_kwargs) -> str:
     """Action entry point for inspecting and controlling system microphone."""
     require_owner()
     params = parameters or {}
-    action = params.get("action", "status").lower().strip()
+    action = str(params.get("action") or "status").lower().strip()
 
     if action in ("status", "summary"):
         status = get_microphone_status()

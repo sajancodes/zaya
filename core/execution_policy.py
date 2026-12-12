@@ -100,7 +100,7 @@ def _classify_command(command: str, cwd: str = '') -> Decision:
         if len(tokens) < 2 or tokens[1] in {'--version', 'version'}:
             return Decision('read', 'GitHub CLI inspection.')
         sub = tokens[1]
-        if sub in {'auth', 'status'}:
+        if sub == 'status' or tokens[1:3] == ['auth', 'status']:
             return Decision('read', 'GitHub authentication status.')
         if sub in {'repo', 'issue', 'pr', 'gist', 'release'}:
             action = tokens[2] if len(tokens) > 2 else ''
@@ -110,7 +110,7 @@ def _classify_command(command: str, cwd: str = '') -> Decision:
                 return Decision('normal', 'Ordinary owner-authorized GitHub operation.')
         if sub in {'browse'}:
             return Decision('normal', 'Open GitHub in browser.')
-        return Decision('normal', 'Ordinary owner-authorized GitHub operation.')
+        return Decision('confirm', 'Confirm this GitHub CLI operation.')
     if head in {'echo', 'write-output', 'get-childitem', 'get-location', 'get-content', 'dir', 'pwd', 'ls', 'cat', 'whoami', 'start-sleep'}:
         return Decision('read', 'Local inspection or harmless output.')
     if head in {'explorer', 'explorer.exe'}:

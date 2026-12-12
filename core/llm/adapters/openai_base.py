@@ -115,12 +115,14 @@ class OpenAIBaseAdapter(BaseAdapter):
             if isinstance(raw_args, str):
                 try:
                     args = json.loads(raw_args)
-                except Exception:
-                    args = {"raw": raw_args}
+                except ValueError as error:
+                    raise InvalidRequestError("Malformed tool arguments", provider=self.config.name) from error
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:
-                args = {}
+                args = None
+            if not isinstance(args, dict) or not name:
+                raise InvalidRequestError("Invalid tool call", provider=self.config.name)
             calls.append(ToolCall(name=name, arguments=args, id=rc.get("id", "")))
         return calls
 
@@ -213,6 +215,7 @@ class OpenAIBaseAdapter(BaseAdapter):
 
         timeout = timeout_sec or self.config.timeout_sec
 
+        deadline = time.monotonic() + timeout
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=timeout, stream=True)
         except requests.exceptions.Timeout as e:
@@ -244,6 +247,8 @@ class OpenAIBaseAdapter(BaseAdapter):
             if resp.status_code != 200:
                 raise self.classify_http_error(resp.status_code, resp.text, dict(resp.headers))
             for line in resp.iter_lines(decode_unicode=True):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Streaming deadline exceeded", provider=self.config.name)
                 if not line:
                     continue
                 if isinstance(line, bytes):

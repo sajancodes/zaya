@@ -94,7 +94,7 @@ def hand_controls(parameters, **kwargs):
                 hands.toggle_keyboard(False)
             else:
                 hands.stop()
-        elif action not in ('status', 'configure'):
+        elif action not in ('status', 'configure', 'settings'):
             raise ValueError('Use start, stop, pause, resume, show, set_mode, settings, read_text, or status.')
 
         state = hands.status()

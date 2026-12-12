@@ -222,8 +222,11 @@ class HandTracker:
                 from .hand_model import Point
                 hands=[]
                 for item in data.get('hands',[])[:2]:
-                    hand=normalize(item['id'],[Point(*p) for p in item['landmarks']],
-                        [Point(*p) for p in item['world']],item['confidence'],item['timestamp'],previous.get(item['id']))
+                    try:
+                        hand=normalize(item['id'],[Point(*p) for p in item['landmarks']],
+                            [Point(*p) for p in item['world']],item['confidence'],item['timestamp'],previous.get(item['id']))
+                    except (TypeError, KeyError, ValueError, IndexError):
+                        continue
                     hands.append(hand)
                 previous={h.hand_id:h for h in hands}
                 self.callback(tuple(hands))

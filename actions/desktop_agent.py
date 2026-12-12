@@ -305,7 +305,8 @@ def desktop_find(
     if window_id:
         args.extend(["--window-id", window_id])
     res = _run_cli(args)
-    if not res.get("ok") or not res.get("data", {}).get("matches"):
+    _data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    if not res.get("ok") or not _data.get("matches"):
         # Check in cached in-process snapshot refs
         matches = []
         for ref_id, item in _LAST_SNAPSHOT_REFS.items():

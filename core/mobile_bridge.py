@@ -186,9 +186,12 @@ class MobileBridge:
         req_id = 'act_' + uuid.uuid4().hex
         event, slot = threading.Event(), {}
         with self._lock:
+            send = getattr(self, "_phone_send", None)
+            if not callable(send):
+                return {"status": "failed", "error": "Phone transport is unavailable."}
             self._pending_requests[req_id] = (event, slot, device_id)
         try:
-            self._phone_send(protocol.envelope('action.invoke', {
+            send(protocol.envelope('action.invoke', {
                 'request_id': req_id, 'action_id': action, 'arguments': params or {},
                 'device_id': device_id, 'expires_at': time.time() + min(timeout_sec, 120.0),
             }), device_id)

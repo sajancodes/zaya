@@ -79,7 +79,7 @@ class WhatsAppStore:
                         saved_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE wa_contacts.saved_name END,
                         push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE wa_contacts.push_name END,
                         display_name = CASE WHEN excluded.saved_name != '' THEN excluded.saved_name ELSE wa_contacts.display_name END,
-                        aliases_json = excluded.aliases_json,
+                        aliases_json = CASE WHEN wa_contacts.aliases_json IS NULL OR wa_contacts.aliases_json='[]' THEN excluded.aliases_json ELSE wa_contacts.aliases_json END,
                         name_verified = 1,
                         relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE wa_contacts.relationship END,
                         kinship = CASE WHEN excluded.kinship != '' THEN excluded.kinship ELSE wa_contacts.kinship END,
@@ -87,12 +87,7 @@ class WhatsAppStore:
                 ''', (jid, disp_n, saved_n, push_n, json.dumps(aliases), rel, kin, tone))
                 if saved_n:
                     self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (saved_n, jid))
-            # Seed known kinship terms for contacts where title clearly identifies them
-            self.db.execute("UPDATE wa_contacts SET kinship='didi', relationship='elder sister', emotional_tone='warm, familial, loving sibling kinship' WHERE (display_name LIKE '%Arpana%' OR display_name LIKE '%Didi%') AND (kinship IS NULL OR kinship='')")
-            self.db.execute("UPDATE wa_contacts SET kinship='dada', relationship='elder brother', emotional_tone='warm, respectful brotherhood' WHERE (display_name LIKE '%Dada%' OR display_name LIKE '%Dai%') AND display_name NOT LIKE '%dairy%' AND (kinship IS NULL OR kinship='')")
-            self.db.execute("UPDATE wa_contacts SET kinship='', relationship='', emotional_tone='' WHERE display_name LIKE '%dairy%'")
-            if self.global_mode() == 'auto':
-                self.db.execute("UPDATE wa_chats SET mode='auto', ai_active=1 WHERE chat_type='dm' AND mode='manual'")
+            self.db.execute("UPDATE wa_chats SET chat_type='group', mode='observe', ai_active=0 WHERE chat_id LIKE '%@g.us' AND chat_type!='group'")
 
     def canonical_chat(self, chat_id: str) -> str:
         validate_chat_id(chat_id)
@@ -240,10 +235,12 @@ class WhatsAppStore:
             group = message.chat_id.endswith('@g.us')
             mode = 'auto' if not group and self.global_mode() == 'auto' else 'observe'
             self.db.execute('INSERT OR IGNORE INTO wa_chats(chat_id,title,chat_type,mode,ai_active) VALUES(?,?,?,?,?)',
-                            (message.chat_id, (message.display_name if message.direction == 'incoming' else '') or message.chat_id,
+                            (message.chat_id, (message.chat_name if group else message.display_name if message.direction == 'incoming' else '') or message.chat_id,
                              'group' if group else 'dm', mode, int(mode == 'auto')))
+            if group and message.chat_name:
+                self.db.execute('UPDATE wa_chats SET title=? WHERE chat_id=?', (message.chat_name, message.chat_id))
             if message.direction == 'incoming' and message.display_name:
-                contact = self.db.execute('SELECT display_name,name_verified,saved_name,aliases_json FROM wa_contacts WHERE contact_id=?', (message.chat_id,)).fetchone()
+                contact = self.db.execute('SELECT display_name,name_verified,saved_name,aliases_json FROM wa_contacts WHERE contact_id=?', (message.sender_id,)).fetchone()
                 saved_name = contact['saved_name'] if contact and contact['saved_name'] else ''
                 title = saved_name or (contact['display_name'] if contact and contact['name_verified'] else message.display_name)
                 if not message.chat_id.endswith('@g.us'):
@@ -318,7 +315,7 @@ class WhatsAppStore:
         with self.lock, self.db:
             self.db.execute('INSERT OR REPLACE INTO wa_settings VALUES(?,?)', ('default_dm_mode', mode))
             if mode == 'auto':
-                changed = self.db.execute("UPDATE wa_chats SET mode='auto',ai_active=1,started_at=? WHERE chat_type='dm' AND mode NOT IN ('paused', 'draft')", (time.time(),)).rowcount
+                changed = self.db.execute("UPDATE wa_chats SET mode='auto',ai_active=1,started_at=? WHERE chat_type='dm' AND mode IN ('observe','auto')", (time.time(),)).rowcount
                 # Auto mode starts with the next incoming message. Old pending
                 # previews must not all be read aloud when auto is later stopped.
                 self.db.execute("UPDATE wa_messages SET notified_at=? WHERE notified_at IS NULL AND chat_id IN (SELECT chat_id FROM wa_chats WHERE chat_type='dm' AND mode='auto')", (time.time(),))
@@ -369,7 +366,7 @@ class WhatsAppStore:
         self.chat(chat_id)
         with self.lock, self.db:
             if through is None:
-                through = max(time.time(), self.chat(chat_id)['last_message_at'] or 0)
+                through = min(time.time(), self.chat(chat_id)['last_message_at'] or time.time())
             self._mark_read_through(chat_id, through)
 
     def sync_read_state(self, event: dict) -> None:
@@ -386,7 +383,10 @@ class WhatsAppStore:
 
         evt_type = event.get('event')
         with self.lock, self.db:
-            self.db.execute('INSERT OR IGNORE INTO wa_chats(chat_id,title) VALUES(?,?)', (chat_id, chat_id))
+            timestamp = min(timestamp, time.time())
+            self.db.execute('INSERT OR IGNORE INTO wa_chats(chat_id,title,chat_type,mode) VALUES(?,?,?,?)',
+                            (chat_id, chat_id, 'group' if chat_id.endswith('@g.us') else 'dm',
+                             'observe' if chat_id.endswith('@g.us') else self.global_mode()))
 
             # 1. Per-message read receipts
             if evt_type == 'message.read_state' or 'messageId' in event or 'messageIds' in event:
@@ -394,10 +394,10 @@ class WhatsAppStore:
                 for mid in mids:
                     if not mid:
                         continue
-                    row = self.db.execute('SELECT timestamp FROM wa_messages WHERE message_id=?', (mid,)).fetchone()
-                    msg_ts = row['timestamp'] if row else timestamp
-                    self.db.execute('UPDATE wa_messages SET seen_at=COALESCE(seen_at,?) WHERE message_id=?', (timestamp, mid))
-                    self._mark_read_through(chat_id, msg_ts)
+                    row = self.db.execute("SELECT timestamp FROM wa_messages WHERE chat_id=? AND message_id=? AND direction='incoming'", (chat_id, mid)).fetchone()
+                    if row:
+                        self.db.execute("UPDATE wa_messages SET seen_at=COALESCE(seen_at,?) WHERE chat_id=? AND message_id=?", (timestamp, chat_id, mid))
+                        self._mark_read_through(chat_id, min(row['timestamp'], timestamp))
                 return
 
             # 2. Chat-level unread count updates
@@ -407,12 +407,18 @@ class WhatsAppStore:
                     self._mark_read_through(chat_id, min(timestamp, time.time()))
                 else:
                     rows = self.db.execute(
-                        "SELECT message_id, timestamp FROM wa_messages WHERE chat_id=? AND direction='incoming' AND (seen_at IS NULL AND timestamp>read_through) ORDER BY timestamp DESC",
-                        (chat_id,)
+                        "SELECT message_id, timestamp FROM wa_messages WHERE chat_id=? AND direction='incoming' AND seen_at IS NULL "
+                        "AND timestamp>(SELECT COALESCE(read_through,0) FROM wa_chats WHERE chat_id=?) ORDER BY timestamp DESC, rowid DESC",
+                        (chat_id, chat_id)
                     ).fetchall()
                     if len(rows) > count:
-                        oldest_seen = rows[count]
-                        self._mark_read_through(chat_id, oldest_seen['timestamp'])
+                        cutoff = min(timestamp, rows[count]['timestamp'])
+                        if cutoff < rows[count-1]['timestamp']:
+                            self._mark_read_through(chat_id, cutoff)
+                        else:
+                            self.db.executemany("UPDATE wa_messages SET seen_at=? WHERE chat_id=? AND message_id=?",
+                                                [(timestamp, chat_id, r['message_id']) for r in rows[count:] if r['timestamp'] <= timestamp])
+                            self._mark_read_through(chat_id, math.nextafter(cutoff, -math.inf))
 
     def claim_message(self, message_id: str) -> bool:
         with self.lock, self.db:
