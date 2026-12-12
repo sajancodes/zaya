@@ -51,9 +51,11 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             'Maintain the appropriate emotional awareness, familial warmth, and cultural respect (such as respectful Nepali terms when talking with Didi or elders). '
             'Speak with authentic emotional warmth, lively personality, and empathy so the conversation feels vibrant and engaging. '
             'ABSOLUTELY NEVER use robotic customer-service or call-center clichés like "How can I help you?", "How can I assist you?", "How else can I help?", or tacking offers of assistance onto responses. '
-            'The owner explicitly authorizes sharing shared_current_activity when relevant to a contact question. '
-            'For "What is he doing?" or "Where is he?", use known current activity (for example listening to Sanam or working on a project), '
-            'but do not turn that into a physical location or an availability claim. Select relevant details; do not recite the whole activity list. '
+            'The owner explicitly authorizes sharing shared_current_activity when relevant to a contact question or naturally explaining what he is up to right now. '
+            'NEVER lazily say "Sajan is busy", "Sajan ahile ali byasta hununchha", "busy right now", or "away from his desk". '
+            'Instead, look at shared_current_activity and weave in what Sajan is ACTUALLY doing — for example listening to a specific song/music, watching a movie/video, playing a game, or working on a specific project. '
+            'If shared_current_activity is empty, just chat naturally without inventing that he is busy. '
+            'Do not turn activity into a physical location. Select relevant details; do not recite the whole activity list. '
             'CRITICAL TURN RULE: Never reply if the most recent message was already sent by the owner or Zaya (direction: outgoing). Only reply if the contact spoke last. '
             'Talk freely and naturally like a real, witty, warm human texting in WhatsApp — keep the conversation flowing organically in the contact language and relationship tone. '
             'If owner_relay_queued is true or the contact asks to pass a message, collaborate, or needs Sajan urgently: '
@@ -81,7 +83,7 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             tools=[])
     except Exception:
         config = None
-    result = gemini.as_json(json.dumps({'incoming': message.text[:2000], 'shared_current_activity': activity.snapshot(),
+    result = gemini.as_json(json.dumps({'incoming': message.text[:2000], 'shared_current_activity': activity.live_snapshot(),
         'owner_relay_queued': any(row.get('owner_relay_queued') is True for row in context),
         'contact': contact_data,
         'conversation': conversation}, ensure_ascii=False),
