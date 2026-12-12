@@ -127,6 +127,7 @@ class ExecutiveBrain:
         self._sem = threading.BoundedSemaphore(max(1, max_concurrent))
         self._cancelled_keys: dict[tuple[str, str], float] = {}
         self._active_requests: dict[tuple[str, str], threading.Event] = {}
+        self._closed = False
         self._sessions: dict[str, AuthenticatedPrincipal] = {}
 
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
@@ -162,6 +163,9 @@ class ExecutiveBrain:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
+            for event in self._active_requests.values():
+                event.set()
             self._conn.close()
 
     def register_session(self, token: str, principal: AuthenticatedPrincipal) -> None:
@@ -333,10 +337,13 @@ class ExecutiveBrain:
                 raise
 
         if not self._sem.acquire(blocking=False):
-            return self._update_claim(idem_key, ExecutiveResult(
+            # Never executed: release the claim so a retry can run it, instead
+            # of terminally recording a transient busy failure.
+            self._release_claim(idem_key)
+            return ExecutiveResult(
                 req.request_id, IntelligenceTier.SYSTEM_1, "failed",
                 "Execution capacity is currently busy.", error="concurrency_timeout",
-            ))
+            )
 
         cancelled = threading.Event()
         with self._lock:
@@ -369,6 +376,7 @@ class ExecutiveBrain:
 
         try:
             tier = IntelligenceTier.SYSTEM_2
+            provisional = False
             while True:
                 remaining = deadline - time.perf_counter()
                 if cancelled.is_set() or remaining <= 0:
@@ -379,29 +387,39 @@ class ExecutiveBrain:
                         "Stopped waiting. Any work already dispatched may still be completing.",
                         status, error,
                     )
-                    if not future.done():
-                        # The worker may still finish its side effects. Attach a
-                        # finisher so the idempotency claim ends up reflecting the
-                        # real outcome instead of this provisional failure — a
-                        # same-id retry then sees the truth, not a stale failure.
-                        def _settle(done_future, _key=idem_key, _t0=t0):
-                            try:
-                                settled = done_future.result()
-                            except Exception:
-                                return
-                            if settled is None:
-                                return
-                            tier_s, outcome_s = settled
-                            try:
-                                self._update_claim(_key, ExecutiveResult(
-                                    req.request_id, tier_s, outcome_s.status, outcome_s.response,
-                                    outcome_s.verified, outcome_s.evidence,
-                                    outcome_s.evidence if outcome_s.status not in {"completed", "running"} else None,
-                                    (time.perf_counter() - _t0) * 1000.0,
-                                ))
-                            except Exception:
-                                pass
-                        future.add_done_callback(_settle)
+                    # Attach the finisher unconditionally: it fires immediately
+                    # for an already-done future, so a just-completed outcome is
+                    # never discarded by poll alignment. The provisional update
+                    # below is CAS-guarded (IN_FLIGHT only) so it cannot
+                    # overwrite the settled truth. The finisher itself only
+                    # settles a *verified* late completion, and never after an
+                    # explicit cancel (an unverified or cancelled late result
+                    # leaves the provisional outcome standing).
+                    provisional = True
+                    _explicit_cancel = status == "cancelled"
+
+                    def _settle(done_future, _key=idem_key, _t0=t0, _explicit=_explicit_cancel):
+                        if _explicit:
+                            return
+                        try:
+                            settled = done_future.result()
+                        except Exception:
+                            return
+                        if settled is None:
+                            return
+                        tier_s, outcome_s = settled
+                        if outcome_s.status != "completed" or not outcome_s.verified:
+                            return
+                        try:
+                            self._update_claim(_key, ExecutiveResult(
+                                req.request_id, tier_s, outcome_s.status, outcome_s.response,
+                                outcome_s.verified, outcome_s.evidence,
+                                outcome_s.evidence if outcome_s.status not in {"completed", "running"} else None,
+                                (time.perf_counter() - _t0) * 1000.0,
+                            ))
+                        except Exception:
+                            pass
+                    future.add_done_callback(_settle)
                     break
                 try:
                     completed = future.result(timeout=min(remaining, 0.05))
@@ -416,7 +434,7 @@ class ExecutiveBrain:
                 req.request_id, tier, outcome.status, outcome.response, outcome.verified,
                 outcome.evidence, outcome.evidence if outcome.status not in {"completed", "running"} else None,
                 elapsed,
-            ))
+            ), only_inflight=provisional)
         finally:
             with self._lock:
                 self._active_requests.pop(request_key, None)
@@ -442,8 +460,9 @@ class ExecutiveBrain:
             if cancelled.is_set() or time.perf_counter() >= deadline:
                 return None
             output = backend(req.text, context)
-        if cancelled.is_set() or time.perf_counter() >= deadline:
-            return None
+        # NOTE: no post-backend cancellation check here. If the backend
+        # produced an outcome, it must be returned so the deadline finisher
+        # can settle the claim with the truth; timing policy lives in handle().
 
         if isinstance(output, ExecutiveOutcome):
             outcome = output
@@ -468,16 +487,37 @@ class ExecutiveBrain:
             context["memory_context"] = self.memory_service.retrieve(req.text, limit=5).get("context", "")
         return context
 
-    def _update_claim(self, idem_key: tuple[str, str, str], result: ExecutiveResult) -> ExecutiveResult:
-        now = time.time()
+    def _release_claim(self, idem_key: tuple[str, str, str]) -> None:
+        """Delete a still-IN_FLIGHT claim so the request can execute on retry."""
+        if getattr(self, "_closed", False):
+            return
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
-                    """
+                    "DELETE FROM exec_idempotency WHERE principal_id=? AND request_id=? AND payload_hash=? AND status='IN_FLIGHT'",
+                    idem_key)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _update_claim(self, idem_key: tuple[str, str, str], result: ExecutiveResult,
+                      *, only_inflight: bool = False) -> ExecutiveResult:
+        if getattr(self, "_closed", False):
+            return result
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                where = "WHERE principal_id=? AND request_id=? AND payload_hash=?"
+                if only_inflight:
+                    where += " AND status='IN_FLIGHT'"
+                cur = self._conn.execute(
+                    f"""
                     UPDATE exec_idempotency
                     SET tier=?, status=?, response=?, verified=?, verification_evidence=?, error=?, updated_at=?
-                    WHERE principal_id=? AND request_id=? AND payload_hash=?
+                    {where}
                     """,
                     (
                         result.tier.value,
@@ -492,10 +532,27 @@ class ExecutiveBrain:
                         idem_key[2],
                     ),
                 )
+                changed = cur.rowcount
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+            if only_inflight and not changed:
+                # The finisher already settled this claim; return the truth.
+                row = self._conn.execute(
+                    "SELECT * FROM exec_idempotency WHERE principal_id=? AND request_id=? AND payload_hash=?",
+                    idem_key).fetchone()
+                if row is not None:
+                    return ExecutiveResult(
+                        request_id=row["request_id"],
+                        tier=IntelligenceTier(row["tier"]),
+                        status=row["status"],
+                        response=row["response"],
+                        verified=bool(row["verified"]),
+                        verification_evidence=row["verification_evidence"],
+                        error=row["error"],
+                        elapsed_ms=0.0,
+                    )
         bus.publish(
             "executive.request.completed",
             request_id=result.request_id,

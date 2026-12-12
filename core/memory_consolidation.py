@@ -67,15 +67,22 @@ class MemoryConsolidationEngine:
             # 1. Ephemeral Fact Pruning (remove transient facts or expired context)
             retained_memories: Dict[str, MemoryItem] = {}
 
+            def _has_wordboundary(phrase: str, text: str) -> bool:
+                return re.search(r"\b" + re.escape(phrase) + r"\b", text) is not None
+
             for item in memories:
                 val = item.value.lower()
                 key = item.key.lower()
 
-                # Flag ephemeral patterns
-                is_ephemeral = any(
-                    w in val or w in key
-                    for w in ("for now", "temporarily", "temp code", "verification code", "transient", "right now it is")
-                ) or item.retention_policy == "session"
+                # Ephemeral pruning on structured grounds only: session
+                # retention, or a whole-phrase marker — never prose substrings
+                # ("temporarily" in a job description is not ephemeral), and
+                # never identity-category facts.
+                is_ephemeral = item.retention_policy == "session" or (
+                    item.category != "identity" and any(
+                        _has_wordboundary(w, val) or _has_wordboundary(w, key)
+                        for w in ("for now", "temporarily", "temp code", "verification code", "transient", "right now it is")
+                    ))
 
                 if is_ephemeral:
                     pruned_count += 1
@@ -84,18 +91,21 @@ class MemoryConsolidationEngine:
 
                 retained_memories[item.id] = item
 
-            # 2. Contradiction Resolution
-            # Group by semantic topic or attribute
+            # 2. Contradiction Resolution — group by the fact's own attribute
+            # KEY tokens only (value mentions are prose, not attributes), and
+            # only among ACTIVE facts: a stopped fact must never win and
+            # delete the active one.
             topic_groups: Dict[str, List[MemoryItem]] = {}
             for item in retained_memories.values():
-                val = item.value.lower()
-                key = item.key.lower()
+                if not item.is_active:
+                    continue
+                key_tokens = set(re.findall(r"[^\W_]+", item.key.lower()))
                 topic = None
-                if any(w in val or w in key for w in ("theme", "dark mode", "light mode")):
+                if key_tokens & {"theme"} or "dark_mode" in item.key.lower() or "dark mode" in item.key.lower():
                     topic = "theme"
-                elif any(w in val or w in key for w in ("browser", "brave", "chrome", "firefox", "edge")):
+                elif key_tokens & {"browser", "brave", "chrome", "firefox", "edge"}:
                     topic = "browser"
-                elif any(w in val or w in key for w in ("ide", "editor", "vscode", "pycharm")):
+                elif key_tokens & {"ide", "editor", "vscode", "pycharm"}:
                     topic = "editor"
 
                 if topic:
@@ -118,7 +128,9 @@ class MemoryConsolidationEngine:
 
             # 3. Macro Insight Synthesis
             all_content = " ".join(f"{m.key} {m.value}".lower() for m in retained_memories.values())
-            has_dev_context = any(w in all_content for w in ("python", "code", "git", "repo", "terminal", "powershell"))
+            has_dev_context = any(
+                re.search(r"\b" + w + r"\b", all_content)
+                for w in ("python", "code", "git", "repo", "terminal", "powershell"))
 
             if has_dev_context:
                 existing_macro = any(m.key == "profile:primary_domain" for m in retained_memories.values())

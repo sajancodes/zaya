@@ -101,11 +101,16 @@ def _classify_window_activity(proc_name: str, title: str) -> dict | None:
     pname = (proc_name or '').strip().lower()
     raw_title = (title or '').strip()
     low_title = raw_title.lower()
-    if any(marker in low_title for marker in _PRIVATE_TITLE_MARKERS):
+    # Dedicated media players are exempt from the private-title blanket: a
+    # movie literally titled "Saving Private Ryan" in VLC is media activity,
+    # and _safe_activity_text still redacts anything sensitive from it.
+    _is_media_player = pname in _MUSIC_PROCESSES or pname in _VIDEO_PROCESSES
+    if not _is_media_player and any(marker in low_title for marker in _PRIVATE_TITLE_MARKERS):
         return None
 
-    # 1. Games
-    if pname in _GAME_PROCESSES:
+    # 1. Games (javaw.exe is every Java app — only call it Minecraft when the
+    # title actually says Minecraft)
+    if pname in _GAME_PROCESSES and not (pname == 'javaw.exe' and 'minecraft' not in low_title):
         return {'kind': 'game', 'summary': f'Sajan is playing {_GAME_PROCESSES[pname]} right now.', 'age_seconds': 0}
 
     # 2. Dedicated music players
@@ -133,9 +138,13 @@ def _classify_window_activity(proc_name: str, title: str) -> dict | None:
             return {'kind': 'media', 'summary': f'Sajan is listening to {clean} on YouTube Music.', 'age_seconds': 0}
         return {'kind': 'media', 'summary': 'Sajan is listening to music on YouTube Music.', 'age_seconds': 0}
     for service in ('netflix', 'prime video', 'disney+', 'hotstar'):
-        if service in low_title:
+        # Watch-page shape only: the service must be a trailing " - Service"
+        # segment, not a mere mention in an article/report title.
+        segments = [p.strip().lower() for p in raw_title.split(' - ')]
+        if len(segments) > 1 and any(service in seg for seg in segments[1:]):
             return {'kind': 'media', 'summary': f'Sajan is watching a movie/show on {service.title()}.', 'age_seconds': 0}
-    if 'youtube' in low_title:
+    if 'youtube' in low_title and any('youtube' in seg.strip().lower()
+                                      for seg in raw_title.split(' - ')[1:]):
         clean = re.sub(r'\s*[-–—|]\s*YouTube.*$', '', raw_title, flags=re.IGNORECASE).strip()
         clean = re.sub(r'\s*[-–—]\s*(?:Google Chrome|Brave|Microsoft Edge|Mozilla Firefox).*$', '', clean, flags=re.IGNORECASE).strip()
         clean = _safe_activity_text(clean)
@@ -143,13 +152,18 @@ def _classify_window_activity(proc_name: str, title: str) -> dict | None:
             return {'kind': 'media', 'summary': f'Sajan is watching "{clean}" on YouTube.', 'age_seconds': 0}
         return {'kind': 'media', 'summary': 'Sajan is watching YouTube right now.', 'age_seconds': 0}
 
-    # 5. Projects / IDEs / creative apps
+    # 5. Projects / IDEs / creative apps. Word-boundary matching: substring
+    # hits ("zed" in "amazed", "unity" in "community") fabricate activity.
     for suffix in _PROJECT_APP_SUFFIXES:
-        if suffix in low_title or suffix.replace(' ', '') in pname:
+        title_hit = re.search(r'\b' + re.escape(suffix) + r'\b', low_title)
+        if title_hit or suffix.replace(' ', '') in pname:
             parts = [p.strip() for p in re.split(r'\s+[-–—]\s+', raw_title) if p.strip()]
-            filtered = [p for p in parts if not any(s in p.lower() for s in _PROJECT_APP_SUFFIXES)]
+            filtered = [p for p in parts
+                        if not any(re.search(r'\b' + re.escape(s) + r'\b', p.lower()) for s in _PROJECT_APP_SUFFIXES)]
             project = _safe_activity_text(filtered[-1] if filtered else '', limit=60)
-            if project and re.search(r'[A-Za-z0-9]{2,}', project) and project.lower() not in {'welcome', 'new tab', 'untitled', 'visual studio'}:
+            _BROWSER_NAMES = {'welcome', 'new tab', 'untitled', 'visual studio', 'google chrome',
+                              'chrome', 'brave', 'microsoft edge', 'mozilla firefox', 'firefox'}
+            if project and re.search(r'[A-Za-z0-9]{2,}', project) and project.lower() not in _BROWSER_NAMES:
                 return {'kind': 'project', 'summary': f'Sajan is working on the {project} project right now.', 'age_seconds': 0}
             return {'kind': 'project', 'summary': f'Sajan is working in {suffix.title()} right now.', 'age_seconds': 0}
 

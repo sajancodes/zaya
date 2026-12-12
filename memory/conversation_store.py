@@ -41,6 +41,9 @@ class ConversationStore:
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
+        # SQLite lower() is ASCII-only; register a Unicode casefold so search
+        # matches non-ASCII text ("über" finds "Über").
+        db.create_function("casefold", 1, lambda s: "" if s is None else str(s).casefold())
         db.execute('PRAGMA journal_mode=WAL')
         db.execute('PRAGMA busy_timeout=5000')
         db.execute('PRAGMA synchronous=NORMAL')
@@ -97,8 +100,12 @@ class ConversationStore:
             return self.append(role, text)
         if role not in {'user', 'model'} or not isinstance(text, str):
             raise ValueError('Conversation turns must contain user/model text.')
+        if not text.strip():
+            raise ValueError('Conversation turns must contain user/model text.')
         with self.connect() as db:
-            db.execute('UPDATE messages SET text=? WHERE id=? AND role=?', (text.strip(), ident, role))
+            cur = db.execute('UPDATE messages SET text=? WHERE id=? AND role=?', (text.strip(), ident, role))
+            if cur.rowcount != 1:
+                raise KeyError(f'No {role} message with id={ident} to record.')
         return ident
 
     def recent(self, limit=40, max_chars=32000):
@@ -122,20 +129,19 @@ class ConversationStore:
             result.append({'id': ident, 'role': role, 'text': kept, 'created': created})
         return list(reversed(result))
 
-    def search(self, query, limit=12):
+    def search(self, query, limit=5):
         needle = str(query)
-        pattern = needle.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         with self.connect() as db:
             rows = db.execute(
-                "SELECT id,role,substr(text,max(1,instr(lower(text),lower(?))-500),2000),created "
-                "FROM messages WHERE text LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
-                (needle, '%' + pattern + '%', max(1, min(int(limit), 40))),
+                "SELECT id,role,substr(text,max(1,instr(casefold(text),casefold(?))-500),2000),created "
+                "FROM messages WHERE instr(casefold(text), casefold(?)) > 0 ORDER BY id DESC LIMIT ?",
+                (needle, needle, max(0, min(int(limit), 5))),
             ).fetchall()
         return [{'id': ident, 'role': role, 'text': text, 'created': created}
                 for ident, role, text, created in reversed(rows)]
 
     def restore_content(self):
-        history = self.recent()
+        history = self.recent(limit=5)
         if not history:
             return None
         # Data context, not a newly submitted command or a tool-call replay.

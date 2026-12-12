@@ -199,26 +199,49 @@ _QUERY_STOP = frozenset(
 )
 
 
+def _stem(token: str) -> str:
+    """Light plural normalization so "cats" matches "cat"."""
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _synonyms_for(term: str) -> tuple[str, ...]:
+    """Synonym lookup tolerant of stemming: "hobbie" (stemmed) must still
+    find the "hobbies" entry, as must "hobby" variants."""
+    vals = _SEMANTIC_SYNONYMS.get(term)
+    if vals:
+        return vals
+    plural = term + "s"
+    if plural in _SEMANTIC_SYNONYMS:
+        return _SEMANTIC_SYNONYMS[plural]
+    return _SEMANTIC_SYNONYMS.get(_stem(term), ())
+
+
 def _search_terms(text: str) -> set[str]:
     # Keep Devanagari combining marks attached to their base characters.
-    return set(re.findall(r"[\u0900-\u097F]+|[^\W_]+", (text or "").casefold())) - _QUERY_STOP
+    return {_stem(t) for t in re.findall(r"[\u0900-\u097F]+|[^\W_]+", (text or "").casefold())} - _QUERY_STOP
 
 
 def _compute_embedding(text: str, dim: int = 96) -> list[float]:
     """Deterministic semantic + subword embedding (L2-normalized) with synonym expansion."""
     vec = [0.0] * dim
     tokens = re.findall(r"[a-z0-9\u0900-\u097F]+", (text or "").lower())
-    for tok in tokens:
+    for raw_tok in tokens:
+        tok = _stem(raw_tok)
         features = [tok]
         for syn in _SEMANTIC_SYNONYMS.get(tok, ()):
             features.append(syn)
+        for syn in _SEMANTIC_SYNONYMS.get(raw_tok, ()):
+            if syn not in features:
+                features.append(syn)
         if len(tok) >= 4:
             features.extend(tok[i : i + 3] for i in range(len(tok) - 2))
         for feat in features:
             h = int.from_bytes(hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest(), "little")
             idx = h % dim
             sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
-            weight = 1.0 if feat == tok else (0.65 if feat in _SEMANTIC_SYNONYMS.get(tok, ()) else 0.35)
+            weight = 1.0 if feat == tok else (0.65 if feat in _synonyms_for(tok) or feat in _SEMANTIC_SYNONYMS.get(raw_tok, ()) else 0.35)
             vec[idx] += sign * weight
     norm = math.sqrt(sum(v * v for v in vec))
     if norm > 0.0:
@@ -445,6 +468,27 @@ class UnifiedMemoryService:
                 "(SELECT memory_id FROM unified_memories WHERE active=0)"
             )
             self._conn.commit()
+            # Backfill migrated rows whose embedding was never computed
+            # (embedding_json='[]' parses fine, then cosine reads 0.0 forever
+            # and the semantic index never surfaces them as candidates).
+            stale = self._conn.execute(
+                "SELECT memory_id, content, embedding_json FROM unified_memories WHERE active=1").fetchall()
+            for row in stale:
+                try:
+                    emb = json.loads(row["embedding_json"] or "[]")
+                except Exception:
+                    emb = []
+                if not emb or len(emb) != 96:
+                    fresh = _compute_embedding(row["content"])
+                    self._conn.execute(
+                        "UPDATE unified_memories SET embedding_json=? WHERE memory_id=?",
+                        (json.dumps(fresh), row["memory_id"]))
+                    self._conn.execute(
+                        "DELETE FROM unified_memory_sem_idx WHERE memory_id=?", (row["memory_id"],))
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO unified_memory_sem_idx (bucket, memory_id) VALUES (?, ?)",
+                        [(b, row["memory_id"]) for b in _semantic_buckets(fresh)])
+            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -480,31 +524,34 @@ class UnifiedMemoryService:
         emb_json = json.dumps(emb)
 
         with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT memory_id, content, revision FROM unified_memories WHERE category=? AND subject_key=? AND active=1 ORDER BY revision DESC LIMIT 1",
+            existing_rows = self._conn.execute(
+                "SELECT memory_id, content, revision FROM unified_memories WHERE category=? AND subject_key=? AND active=1 ORDER BY revision DESC",
                 (cat, subject_key),
-            ).fetchone()
+            ).fetchall()
+            existing = existing_rows[0] if existing_rows else None
 
-            if existing is not None and existing["content"].strip().lower() == content.strip().lower():
-                return str(existing["memory_id"])
+            for row in existing_rows:
+                if row["content"].strip().lower() == content.strip().lower():
+                    return str(row["memory_id"])
 
             rev = 1
-            if existing is not None and supersede_existing:
-                rev = int(existing["revision"]) + 1
-                self._conn.execute(
-                    "UPDATE unified_memories SET active=0, superseded_by=?, valid_until=? WHERE memory_id=?",
-                    (mid, now, existing["memory_id"]),
-                )
-                self._conn.execute(
-                    "DELETE FROM unified_memories_fts WHERE memory_id=?",
-                    (existing["memory_id"],),
-                )
-
-            if existing is not None and supersede_existing:
-                self._conn.execute(
-                    "DELETE FROM unified_memory_sem_idx WHERE memory_id=?",
-                    (existing["memory_id"],),
-                )
+            if existing_rows and supersede_existing:
+                # Deactivate *every* active row for this key, not just the
+                # newest — duplicates otherwise co-exist after supersession.
+                rev = max(int(r["revision"]) for r in existing_rows) + 1
+                for row in existing_rows:
+                    self._conn.execute(
+                        "UPDATE unified_memories SET active=0, superseded_by=?, valid_until=? WHERE memory_id=?",
+                        (mid, now, row["memory_id"]),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM unified_memories_fts WHERE memory_id=?",
+                        (row["memory_id"],),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM unified_memory_sem_idx WHERE memory_id=?",
+                        (row["memory_id"],),
+                    )
 
             self._conn.execute(
                 """
@@ -543,19 +590,38 @@ class UnifiedMemoryService:
         for fact in facts:
             with self._lock:
                 subject, content, date = fact.subject_key, fact.content, fact.event_date
+                supersede = fact.is_correction or fact.category == UnifiedCategory.SEMANTIC
                 if fact.is_correction and fact.category == UnifiedCategory.EPISODIC:
                     match = self._correction_match(fact)
                     if match is None:
-                        continue  # Never overwrite an ambiguous event.
-                    subject, date = match["subject_key"], date or match["event_date"]
-                    if date and not fact.event_date:
-                        content = content.rstrip(".") + f" on {date}."
+                        # Ambiguous/no prior event: keep the corrected fact as
+                        # a new row instead of discarding the owner's words.
+                        supersede = False
+                    else:
+                        subject, date = match["subject_key"], date or match["event_date"]
+                        if date and not fact.event_date:
+                            content = content.rstrip(".") + f" on {date}."
+                elif fact.is_correction and subject.startswith("pref:interest:"):
+                    # Single-valued predicates (use/prefer): an explicit
+                    # correction replaces the prior value for the same verb
+                    # instead of keying by the new object (which never matches).
+                    vm = re.search(r"\b(use|prefer)\b", content, re.I)
+                    if vm:
+                        verb = vm.group(1).lower()
+                        priors = self._conn.execute(
+                            "SELECT subject_key, content FROM unified_memories "
+                            "WHERE active=1 AND category=? AND subject_key LIKE 'pref:interest:%'",
+                            (UnifiedCategory.SEMANTIC.value,)).fetchall()
+                        same_verb = [r for r in priors
+                                     if re.search(rf"\b{verb}\b", r["content"], re.I)]
+                        if len(same_verb) == 1:
+                            subject = same_verb[0]["subject_key"]
                 mid = self.store(
                     category=fact.category, subject_key=subject, content=content,
                     source="owner_interaction", trust_level=trust_level,
                     owner_consent=owner_consent, event_date=date,
                     confidence=fact.confidence, sensitivity=fact.sensitivity,
-                    supersede_existing=fact.is_correction or fact.category == UnifiedCategory.SEMANTIC,
+                    supersede_existing=supersede,
                     observed_at=(reference_dt.timestamp() if reference_dt else None),
                 )
             if mid:
@@ -565,13 +631,17 @@ class UnifiedMemoryService:
     def _correction_match(self, fact: ExtractedFact):
         rows = self._conn.execute(
             "SELECT subject_key, content, event_date FROM unified_memories "
-            "WHERE active=1 AND category=? AND (event_date=? OR ? IS NULL) "
+            "WHERE active=1 AND category=? AND (? IS NULL OR event_date IS NULL OR event_date=?) "
             "AND content LIKE ? ORDER BY observed_at DESC",
             (UnifiedCategory.EPISODIC.value, fact.event_date, fact.event_date,
              f"Owner {fact.activity_verb} %"),
         ).fetchall()
         if fact.correction_target:
             target = re.sub(r"^(?:a|an|the)\s+", "", fact.correction_target.lower()).rstrip(".?!")
+            # Drop a trailing temporal phrase ("momo yesterday", "on 2026-12-11"):
+            # stored content carries the resolved date, never the raw phrase.
+            target = re.sub(r"\s+(?:yesterday|today|tomorrow|last night|on\s+\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}|\d+\s+days?\s+ago)$",
+                            "", target).strip().rstrip(".?!")
             rows = [row for row in rows if re.search(rf"\b{re.escape(target)}\b", row["content"], re.I)]
         return rows[0] if len(rows) == 1 else None
 
@@ -627,7 +697,7 @@ class UnifiedMemoryService:
         self,
         query: str,
         *,
-        limit: int = 6,
+        limit: int = 5,
         reference_dt: Optional[datetime] = None,
         max_tokens: int = 1500,
         category: str | None = None,
@@ -643,6 +713,7 @@ class UnifiedMemoryService:
 
         if limit <= 0 or max_tokens <= 0:
             return {"abstain": True, "reason": "budget_exhausted", "items": [], "context": ""}
+        limit = min(5, limit)  # owner-recall cap: at most five memories
         date_range = resolve_date_range(query, reference_dt)
         if date_range is None and re.search(r"\b(?:\d+\s+days?\s+ago|20\d{2}-\d{2}-\d{2})\b", query or "", re.I):
             return {"abstain": True, "reason": "invalid_date", "items": [], "context": ""}
@@ -659,7 +730,7 @@ class UnifiedMemoryService:
                 for t in tokens[:10]:
                     if t not in expanded_tokens:
                         expanded_tokens.append(t)
-                    for syn in _SEMANTIC_SYNONYMS.get(t, ())[:5]:
+                    for syn in _synonyms_for(t)[:5]:
                         if syn not in expanded_tokens:
                             expanded_tokens.append(syn)
                 fts_q = " OR ".join(f'"{t}"' for t in expanded_tokens[:24])
@@ -727,21 +798,25 @@ class UnifiedMemoryService:
                 try:
                     emb = json.loads(row["embedding_json"] or "[]")
                 except Exception:
+                    emb = []
+                if not emb or len(emb) != len(q_emb):
                     emb = _compute_embedding(row["content"])
                 sim = _cosine(q_emb, emb)
                 sim_scores.append((row["memory_id"], sim))
             sim_scores.sort(key=lambda x: -x[1])
             sim_ranks = {mid: idx + 1 for idx, (mid, sim) in enumerate(sim_scores) if sim >= 0.20}
             query_terms = set(tokens)
-            expanded_query = query_terms.union(*(set(_SEMANTIC_SYNONYMS.get(term, ())) for term in query_terms))
+            expanded_query = query_terms.union(*(set(_synonyms_for(term)) for term in query_terms))
 
             by_id = {r["memory_id"]: dict(r) for r in cand_rows}
             fused: list[tuple[float, dict[str, Any]]] = []
             for mid, item in by_id.items():
                 item_terms = _search_terms(item["content"])
-                concepts = item_terms.union(*(set(_SEMANTIC_SYNONYMS.get(term, ())) for term in item_terms))
-                if tokens and not (expanded_query & item_terms or query_terms & concepts):
+                concepts = item_terms.union(*(set(_synonyms_for(term)) for term in item_terms))
+                if tokens and mid not in sim_ranks and not (expanded_query & item_terms or query_terms & concepts):
                     continue  # Hash collisions and matching dates are not evidence of relevance.
+                    # (Candidates that already cleared the cosine threshold are
+                    # relevant even without a shared lexical/synonym token.)
                 rrf = 0.0
                 if mid in fts_ranks:
                     rrf += 1.0 / (60.0 + fts_ranks[mid])

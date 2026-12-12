@@ -51,6 +51,7 @@ class SpeechDetector:
         self.vad = vad
         self.buffer = bytearray()
         self.recent = deque(maxlen=5)
+        self._prev_tone_peak = None
 
     def feed(self, pcm):
         import numpy as np
@@ -63,14 +64,54 @@ class SpeechDetector:
             del self.buffer[:640]
             samples = np.frombuffer(frame, dtype='<i2').astype(np.float32)
             audible = float(np.sqrt(np.mean(samples * samples))) >= 260
-            spectrum_changed = self._speech_spectrum_changed(samples)
-            detected = (
-                self.vad.is_speech(frame, 16000)
-                if self.vad is not None else spectrum_changed
-            )
-            self.recent.append(audible and detected and spectrum_changed)
+            if self.vad is not None:
+                # WebRTC VAD is the detector; AND-ing a spectral-change test
+                # rejects steady vowels (quasi-stationary interiors) almost
+                # every frame. Spectrum change is only the no-VAD fallback.
+                # A steady-tone veto keeps sine tones (which VAD accepts)
+                # from counting as speech while vowels (multi-band, moving
+                # peaks) and changing tones pass.
+                detected = audible and self.vad.is_speech(frame, 16000)
+                if detected and self._is_steady_tone(samples):
+                    detected = False
+                self.recent.append(detected)
+            else:
+                self.recent.append(audible and self._speech_spectrum_changed(samples))
             speech |= sum(self.recent) >= 3 and self.recent[-1]
         return speech
+
+    def _is_steady_tone(self, samples) -> bool:
+        """True when a sine tone holds the same peak bin two frames running.
+
+        A pure tone concentrates energy in one band AND one spectral peak
+        (band share >= .88, peak share >= .50); a vowel spreads harmonics
+        across bands/peaks. Requiring the same peak twice means moving
+        tones (and real speech) are never vetoed, only steady ones.
+        """
+        import numpy as np
+
+        windowed = samples * np.hanning(samples.size)
+        power = np.abs(np.fft.rfft(windowed)) ** 2
+        total = float(power.sum())
+        if total <= 0:
+            self._prev_tone_peak = None
+            return False
+        frequencies = np.fft.rfftfreq(samples.size, 1 / 16000)
+        edges = (200, 500, 900, 1500, 2500, 3800)
+        bands = np.array([
+            power[(frequencies >= low) & (frequencies < high)].sum()
+            for low, high in zip(edges, edges[1:])
+        ], dtype=np.float64)
+        band_total = float(bands.sum())
+        band_share = float(bands.max()) / band_total if band_total > 0 else 0.0
+        peak_bin = int(np.argmax(power))
+        peak_share = float(power[peak_bin]) / total
+        if band_share >= 0.88 and peak_share >= 0.50:
+            steady = self._prev_tone_peak == peak_bin
+            self._prev_tone_peak = peak_bin
+            return steady
+        self._prev_tone_peak = None
+        return False
 
     def _speech_spectrum_changed(self, samples):
         """Require changing speech-band shape to reject stationary room noise."""
@@ -103,6 +144,7 @@ class SpeechDetector:
         self.buffer.clear()
         self.recent.clear()
         self._fallback_bands = None
+        self._prev_tone_peak = None
 
 
 class WindowsSessions:

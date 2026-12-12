@@ -634,14 +634,19 @@ class MissionSupervisor:
                 params = step_to_run.get("parameters", {})
 
                 if cancel_event.is_set():
+                    self._apply_worker_cancellation(mission_id, step_to_run)
                     return
                 result, needs_confirm = self._execute_step_via_operator(
                     tool_name, params, mission.goal, caller_trust, step_to_run["request_id"])
                 if cancel_event.is_set():
+                    self._apply_worker_cancellation(mission_id, step_to_run, result.summary)
                     return
 
                 with self._lock:
-                    if mission.status != "running" or cancel_event.is_set():
+                    if mission.status != "running":
+                        return
+                    if cancel_event.is_set():
+                        self._apply_worker_cancellation(mission_id, step_to_run, result.summary)
                         return
                     self._record_step(mission, step_to_run, result, needs_confirm)
                     if single_step or mission.status != "running":
@@ -657,6 +662,29 @@ class MissionSupervisor:
                     self._emit_progress(mission, "interrupted", mission.error)
         finally:
             trust_context.reset(token)
+
+    def _apply_worker_cancellation(self, mission_id: str, step: dict[str, Any] | None = None,
+                                   result_detail: str = "") -> None:
+        """Locked terminal transition for a worker that observed cancellation.
+
+        Every worker exit caused by cancel must leave mission+step in a
+        consistent terminal state — bare returns here previously stranded
+        missions in "running" with the step stuck at "running" forever.
+        """
+        with self._lock:
+            mission = self._missions.get(mission_id)
+            if not mission or mission.status != "running":
+                return
+            if step is not None and step.get("status") == "running":
+                step["status"] = "interrupted"
+                if result_detail:
+                    step["result"] = str(result_detail)[:2000]
+            mission.status = "cancelled"
+            mission.error = "Cancelled by owner."
+            mission.updated_at = self._clock()
+            self._save()
+            self._recovering.discard(mission_id)
+            self._emit_progress(mission, "cancelled", mission.error)
 
     def _record_step(self, mission: Mission, step: dict[str, Any], result: ToolResult,
                      needs_confirm: bool) -> None:
@@ -801,6 +829,9 @@ class MissionSupervisor:
                 and mission_id not in self._recovering and "Unverifiable check" not in verif_detail
                 and all(step.get("status") == "completed" for step in mission.steps)):
             followup_steps = self._review_followup(mission, verif_detail)
+            if worker_event is not None and worker_event.is_set():
+                self._apply_worker_cancellation(mission_id)
+                return
             if followup_steps:
                 with self._lock:
                     if mission.status != "running" or self._cancel_events.get(mission_id) is not worker_event:
@@ -813,6 +844,10 @@ class MissionSupervisor:
                 cancel_event = self._cancel_events.get(mission_id, threading.Event())
                 self._spawn_worker(mission_id, cancel_event, mission.trust_level)
                 return
+
+        if worker_event is not None and worker_event.is_set():
+            self._apply_worker_cancellation(mission_id)
+            return
 
         with self._lock:
             mission = self._missions.get(mission_id)
@@ -976,6 +1011,11 @@ class MissionSupervisor:
                         mission.status, mission.error = task.state, task.error or 'The confirmed step did not complete.'
                         self._save()
                         return ToolResult('failed', mission.error)
+                    if task.state == 'waiting_external':
+                        mission.status = 'waiting_external'
+                        mission.updated_at = self._clock()
+                        self._save()
+                        return ToolResult('partial', 'The confirmed step is waiting on external completion. Continue when it finishes.')
                     return ToolResult('waiting_confirmation', 'The actual confirmation is still pending. Confirm on the interface, then continue.')
                 for step in mission.steps:
                     if step['id'] == mission.pending_confirmation['step_id']:
@@ -1010,6 +1050,20 @@ class MissionSupervisor:
                     return ToolResult("success", f"Mission {mission_id} paused while the external operation continues.",
                                       {"mission": mission.public()}, side_effect=True)
                 pending = mission.pending_confirmation or {}
+                ext_task = None
+                ext_task_id = pending.get("runtime_task_id")
+                if ext_task_id:
+                    try:
+                        from core.task_runtime import get_runtime as _gr
+                        ext_task = _gr().get(ext_task_id)
+                    except Exception:
+                        ext_task = None
+                if ext_task is not None and ext_task.state in {'cancelled', 'failed'}:
+                    mission.status, mission.error = ext_task.state, ext_task.error or 'The external step did not complete.'
+                    self._save()
+                    return ToolResult('failed', mission.error)
+                if ext_task is not None and ext_task.state != 'completed':
+                    return ToolResult('partial', 'External operation still pending. Continue when it finishes.')
                 for step in mission.steps:
                     if step["id"] == pending.get("step_id") and step.get("status") == "started":
                         step["status"] = "completed"
@@ -1075,6 +1129,14 @@ class MissionSupervisor:
                         mission.status = "running"
                         mission.updated_at = self._clock()
                         self._save()
+                    elif task is not None and task.state == "waiting_external":
+                        mission.status = "waiting_external"
+                        mission.updated_at = self._clock()
+                        self._save()
+                        return ToolResult(
+                            "partial",
+                            "The confirmed step is waiting on external completion. Continue when it finishes.",
+                        )
                     else:
                         return ToolResult(
                             "waiting_confirmation",
@@ -1171,7 +1233,7 @@ class MissionSupervisor:
         count = 0
         with self._lock:
             for mission_id, mission in list(self._missions.items()):
-                if mission.status in ("planning", "running", "waiting_confirmation", "waiting_clarification"):
+                if mission.status in ("planning", "running", "waiting_confirmation", "waiting_clarification", "waiting_external"):
                     event = self._cancel_events.get(mission_id)
                     if event:
                         event.set()

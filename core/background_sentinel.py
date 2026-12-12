@@ -143,6 +143,17 @@ class BackgroundSentinel:
             if alert.id in self._delivered:
                 alert.delivered_at = self._delivered[alert.id]
 
+            # Never silently evict an undelivered alert to make room: shed
+            # the new alert instead (a 65th conflict must not eat a queued
+            # battery/port alert). Delivered alerts may be evicted freely.
+            if self._alerts.maxlen is not None and len(self._alerts) >= self._alerts.maxlen:
+                evictable = next(
+                    (a for a in self._alerts
+                     if a.delivered_at is not None or a.id in self._delivered), None)
+                if evictable is None:
+                    return alert
+                self._alerts.remove(evictable)
+
             self._alerts.append(alert)
             return alert
 
@@ -288,12 +299,30 @@ class BackgroundSentinel:
             return [copy.deepcopy(alert) for alert in self._alerts]
 
     def next_alert(self) -> dict[str, Any] | None:
-        """Returns the oldest unconsumed alert."""
+        """Returns the oldest unconsumed alert, expiring stale ones first.
+
+        Undelivered alerts older than 6h are marked delivered (expired)
+        instead of being spoken as current facts days later. Still-true
+        conditions (e.g. git conflicts) refresh their timestamp on rescan
+        via _upsert_alert, so expiry cannot silence a live condition.
+        """
         with self._lock:
+            now = time.time()
+            expired_any = False
             for alert in self._alerts:
                 if alert.id in self._delivered:
                     alert.delivered_at = self._delivered[alert.id]
                     continue
+                if alert.delivered_at is None and alert.timestamp < now - 6 * 3600:
+                    alert.delivered_at = now
+                    self._delivered[alert.id] = now
+                    expired_any = True
+            if expired_any:
+                try:
+                    self._save_delivered()
+                except Exception:
+                    pass
+            for alert in self._alerts:
                 if alert.delivered_at is None:
                     return alert.to_dict()
             return None

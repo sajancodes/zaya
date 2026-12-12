@@ -96,32 +96,37 @@ def _gather_reminders(db_path: Path, now: datetime) -> tuple[list[dict[str, str]
         con = sqlite3.connect(str(db_path), timeout=2)
         con.row_factory = sqlite3.Row
         try:
-            rows = con.execute(
-                "SELECT message, due_at, cancelled_at, voice_queued_at, desktop_notified_at "
-                "FROM reminders WHERE cancelled_at IS NULL ORDER BY due_at ASC LIMIT 50"
-            ).fetchall()
+            # Separate bounded queries: one oldest-first LIMIT 50 let old
+            # overdues crowd out today's tasks and recent completions alike.
+            pending_rows = con.execute(
+                "SELECT message, due_at FROM reminders WHERE cancelled_at IS NULL "
+                "AND voice_queued_at IS NULL AND desktop_notified_at IS NULL AND due_at<=? "
+                "ORDER BY due_at ASC LIMIT 50", (end_of_today_ts,)).fetchall()
+            completed_rows = con.execute(
+                "SELECT message FROM reminders WHERE cancelled_at IS NULL "
+                "AND COALESCE(voice_queued_at, desktop_notified_at) >= ? "
+                "ORDER BY COALESCE(voice_queued_at, desktop_notified_at) DESC LIMIT 50",
+                (recent_cutoff_ts,)).fetchall()
         finally:
             con.close()
     except Exception:
         return [], []
 
-    for r in rows:
+    for r in pending_rows:
         msg = str(r["message"] or "").strip()
         if not msg:
             continue
         due_at = float(r["due_at"] or 0)
-        done_at = r["voice_queued_at"] or r["desktop_notified_at"]
-        if done_at is not None:
-            if float(done_at) >= recent_cutoff_ts:
-                completed_recent.append(msg)
-            continue
-        if due_at <= end_of_today_ts:
-            due_dt = datetime.fromtimestamp(due_at)
-            pending.append({
-                "due": due_dt.strftime("%Y-%m-%d %H:%M"),
-                "overdue": "yes" if due_at < now_ts else "no",
-                "message": msg,
-            })
+        due_dt = datetime.fromtimestamp(due_at)
+        pending.append({
+            "due": due_dt.strftime("%Y-%m-%d %H:%M"),
+            "overdue": "yes" if due_at < now_ts else "no",
+            "message": msg,
+        })
+    for r in completed_rows:
+        msg = str(r["message"] or "").strip()
+        if msg:
+            completed_recent.append(msg)
     return pending[:8], completed_recent[:5]
 
 

@@ -82,7 +82,8 @@ class ReminderStore:
     def next_due(self):
         with self.lock:
             row = self.db.execute('''SELECT * FROM reminders WHERE due_at<=? AND cancelled_at IS NULL
-                AND delivery='voice' AND voice_queued_at IS NULL AND voice_retry_at<=? ORDER BY due_at,created_at LIMIT 1''',
+                AND delivery='voice' AND voice_queued_at IS NULL AND desktop_notified_at IS NULL
+                AND voice_retry_at<=? ORDER BY due_at,created_at LIMIT 1''',
                                   (self.clock(), self.clock())).fetchone()
         if row is None:
             return None
@@ -143,7 +144,15 @@ class ReminderStore:
                 return None
             with self.lock:
                 current = self.db.execute(
-                    "SELECT call_requested_at FROM reminders WHERE id=?", (rid,)).fetchone()
+                    "SELECT call_requested_at, cancelled_at FROM reminders WHERE id=?", (rid,)).fetchone()
+                if current is not None and current["cancelled_at"] is not None:
+                    # Cancelled while dialling: hang up the just-placed call
+                    # and do not stamp it claimed.
+                    try:
+                        manager.end(call.call_id)
+                    except Exception:
+                        pass
+                    return None
                 if current is not None and current["call_requested_at"] is not None:
                     return self.get(rid)
                 self.update(rid, call_requested_at=self.clock(), call_id=call.call_id, error='')

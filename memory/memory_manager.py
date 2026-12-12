@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 from datetime import datetime, timezone
 from threading import RLock
 from pathlib import Path
@@ -59,24 +60,44 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
+def _sanitize_memory(data) -> dict | None:
+    """Validate top-level shape; each known category must be a dict."""
+    if not isinstance(data, dict):
+        return None
+    base = _empty_memory()
+    for key in base:
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+    if "sessions" in data and not isinstance(data["sessions"], list):
+        data["sessions"] = []
+    return data
+
+
+def _memory_bak_path() -> Path:
+    return MEMORY_PATH.with_suffix(".json.bak")
+
+
 def load_memory(*, strict=False) -> dict:
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
         try:
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                base = _empty_memory()
-                for key in base:
-                    if key not in data:
-                        data[key] = {}
-                return data
-            if strict:
+            data = _sanitize_memory(json.loads(MEMORY_PATH.read_text(encoding="utf-8")))
+            if data is None:
                 raise ValueError('Memory must be a JSON object.')
-            return _empty_memory()
+            return data
         except Exception as e:
             if strict:
                 raise
+            # Fall back to the last successfully saved backup before giving
+            # up: a torn main file must not silently erase every fact.
+            try:
+                data = _sanitize_memory(json.loads(_memory_bak_path().read_text(encoding="utf-8")))
+                if data is not None:
+                    print(f"[Memory] ⚠️ Load error ({e}); recovered from backup.")
+                    return data
+            except Exception:
+                pass
             print(f"[Memory] ⚠️ Load error: {e}")
             return _empty_memory()
 
@@ -88,6 +109,9 @@ def _all_entries(memory: dict) -> list[tuple]:
         for key, entry in items.items():
             if isinstance(entry, dict) and "value" in entry:
                 entries.append((cat, key, entry))
+            elif isinstance(entry, str) and entry:
+                # Legacy bare-string entries are trim candidates too.
+                entries.append((cat, key, {"value": entry, "updated": ""}))
     return entries
 
 
@@ -106,7 +130,7 @@ def _trim_to_limit(memory: dict) -> dict:
     if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
         return memory
     entries = _all_entries(memory)
-    entries.sort(key=lambda t: t[2].get("updated", "0000-00-00"))
+    entries.sort(key=lambda t: t[2].get("updated") or "0000-00-00")
     dropped = []
     for cat, key, _ in entries:
         if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
@@ -121,7 +145,7 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
         try:
             from core.personal_memory import get_memory_brain
-            get_memory_brain().forget_memory(key)
+            get_memory_brain().forget_memory(key, category=cat)
         except Exception:
             pass
     if dropped and _trim_notifier:
@@ -149,6 +173,10 @@ def save_memory(memory: dict) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, MEMORY_PATH)
+            try:
+                shutil.copyfile(MEMORY_PATH, _memory_bak_path())
+            except Exception:
+                pass  # backup is best-effort; the atomic replace already landed
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -289,8 +317,20 @@ def format_memory_for_prompt(memory: dict | None) -> str:
 
     core_lines: list[str] = []
 
-    # 1. Identity - always, in full
+    # 1. Identity - always first, but inside the same core budget: overflow
+    # names fall through to the recall index like everything else.
     identity = memory.get("identity", {}) or {}
+    _id_used = 0
+    identity_overflow: list[str] = []
+
+    def _add_identity(name: str, line: str) -> None:
+        nonlocal _id_used
+        if _id_used + len(line) + 1 <= PROMPT_CORE_CHARS:
+            core_lines.append(line)
+            _id_used += len(line) + 1
+        else:
+            identity_overflow.append(name)
+
     for field in _IDENTITY_FIELDS:
         val = _entry_value(identity.get(field))
         if not val:
@@ -299,17 +339,17 @@ def format_memory_for_prompt(memory: dict | None) -> str:
             # Labelled as an observation, not a setting. A bare "Language:
             # English" line written months ago reads like a standing order and
             # was one of the reasons a Turkish question came back in English.
-            core_lines.append(
+            _add_identity(field.title(),
                 f"Has spoken to you in: {val} (an observation about the past — "
                 f"always answer in the language of their CURRENT message)")
         else:
-            core_lines.append(f"{field.title()}: {val}")
+            _add_identity(field.title(), f"{field.title()}: {val}")
     for key, entry in identity.items():
         if key in _IDENTITY_FIELDS:
             continue
         val = _entry_value(entry)
         if val:
-            core_lines.append(f"{_pretty(key).title()}: {val}")
+            _add_identity(_pretty(key), f"{_pretty(key).title()}: {val}")
 
     # 2. Everything else, most recently updated first
     rest: list[tuple[str, str, str, str]] = []   # (updated, cat, key, value)
@@ -347,7 +387,7 @@ def format_memory_for_prompt(memory: dict | None) -> str:
     # twenty-four preferences before the first relationship, and the one entry
     # the index exists for — the old fact the model has no other way to know
     # about — would fall off the end.
-    indexed: list[str] = []
+    indexed: list[str] = list(identity_overflow)
     if overflow:
         cats  = [c for c in _CATEGORY_LABELS if overflow.get(c)]
         cursor = {c: 0 for c in cats}
@@ -403,84 +443,94 @@ def _score(query_words: list[str], cat: str, key: str, value: str) -> int:
     cost one model round trip, never two."""
     hay_key = _pretty(key).lower()
     hay_val = value.lower()
+    key_tokens = set(re.findall(r"[^\W_]+", hay_key))
+    val_tokens = set(re.findall(r"[^\W_]+", hay_val))
     score   = 0
     for w in query_words:
         if not w:
             continue
         if w == hay_key:
             score += 10
-        elif w in hay_key:
+        elif w in key_tokens:
             score += 6
-        if w in hay_val:
+        elif any(t.startswith(w) or w.startswith(t) for t in key_tokens):
             score += 3
-        if w in cat:
+        if w in val_tokens:
+            score += 3
+        elif any(t.startswith(w) or w.startswith(t) for t in val_tokens):
+            score += 1
+        if w == cat.lower():
             score += 1
     return score
 
 
-def search_memory(query: str, limit: int = 8) -> str:
+def search_memory(query: str, limit: int = 5) -> str:
+    limit = max(0, min(5, int(limit)))  # owner-recall cap: at most five
     with _lock:
         return _search_memory_locked(query, limit)
 
 
-def _search_memory_locked(query: str, limit: int = 8) -> str:
+def _search_memory_locked(query: str, limit: int = 5) -> str:
     """Find stored facts matching `query`. Backs the recall_memory tool.
 
-    Uses SQLite FTS5 BM25 hybrid ranking when available, falling back gracefully
-    to memory JSON scanning.
+    KnowledgeStore (FTS5 BM25) hits are merged with a JSON scan; long_term.json
+    is authoritative — index-only "ghost" facts (deleted from JSON) are dropped,
+    mirrored facts take the JSON value, and JSON-only facts are never hidden
+    behind an index hit.
     """
-    # Attempt hybrid search through KnowledgeStore first
+    current = load_memory()
+    json_index: dict[tuple[str, str], object] = {}
+    for cat, items in current.items():
+        if isinstance(items, dict):
+            for k, e in items.items():
+                json_index[(str(cat).lower(), str(k).lower())] = e
+
+    merged: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     try:
         from memory.knowledge_store import get_knowledge_store
-        ks = get_knowledge_store()
-        ks_results = ks.search_hybrid(query, limit=limit)
-        current = load_memory()
-        # JSON is the authoritative value for mirrored facts if indexing was
-        # temporarily unavailable during an accepted update.
-        selected = []
+        ks_results = get_knowledge_store().search_hybrid(query, limit=limit)
         for result in ks_results:
-            entries = current.get(result['category'], {})
-            entry = entries.get(result['key']) if isinstance(entries, dict) else None
-            if entry is not None:
-                value = _entry_value(entry)
-                if not value:
-                    continue
-                result = {**result, 'value': value}
-            selected.append(result)
-        ks_results = selected
-        if ks_results:
-            lines = [f"{r['category']}/{_pretty(r['key'])}: {r['value']}" for r in ks_results]
-            head = (f"Stored facts matching '{query}':" if query else "Everything currently stored:")
-            return head + "\n" + "\n".join(lines)
+            pair = (str(result['category']).lower(), str(result['key']).lower())
+            entry = json_index.get(pair)
+            if entry is None:
+                continue  # ghost: in the index but deleted from authoritative JSON
+            value = _entry_value(entry)
+            if not value:
+                continue
+            merged.append({'category': result['category'], 'key': result['key'], 'value': value})
+            seen.add(pair)
     except Exception:
         pass
 
-    memory = load_memory()
-    words  = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
-
-    rows: list[tuple[int, str, str, str]] = []
-    for cat, items in memory.items():
+    words = [w for w in re.split(r"[^\w]+", (query or "").lower()) if len(w) > 1]
+    json_rows: list[tuple[int, str, str, str]] = []
+    for cat, items in current.items():
         if not isinstance(items, dict):
             continue                     # skip 'sessions', which is a list
         for key, entry in items.items():
+            if (str(cat).lower(), str(key).lower()) in seen:
+                continue
             val = _entry_value(entry)
             if not val:
                 continue
             s = _score(words, cat, key, val) if words else 1
             if s > 0:
-                rows.append((s, cat, key, val))
+                json_rows.append((s, cat, key, val))
+    json_rows.sort(key=lambda r: (-r[0], r[2]))
+    for _s, cat, key, val in json_rows:
+        if len(merged) >= limit:
+            break
+        merged.append({'category': cat, 'key': key, 'value': val})
 
-    if not rows:
+    if not merged:
         return (f"Nothing stored about '{query}'." if query
                 else "I have not stored anything about this person yet.")
 
-    rows.sort(key=lambda r: (-r[0], r[2]))
-    lines = [f"{cat}/{_pretty(key)}: {val}" for _s, cat, key, val in rows[:max(1, limit)]]
-    head  = (f"Stored facts matching '{query}':" if query
-             else "Everything currently stored:")
-    more  = (f"\n(+{len(rows) - len(lines)} more — search with a narrower keyword)"
-             if len(rows) > len(lines) else "")
-    return head + "\n" + "\n".join(lines) + more
+    lines = [f"{r['category']}/{_pretty(r['key'])}: {r['value']}" for r in merged[:limit]]
+    head = (f"Stored facts matching '{query}':" if query
+            else "Everything currently stored:")
+    return head + "\n" + "\n".join(lines)
 
 
 def all_entries_for_ui() -> list[dict]:
@@ -518,24 +568,27 @@ def remember(key: str, value: str, category: str = "notes") -> str:
 
 
 def forget(key: str, category: str = "notes") -> str:
-    from core.personal_memory import get_memory_brain
-    get_memory_brain().forget_memory(key)
+    # Durable JSON delete FIRST: if the save fails, nothing else has been
+    # touched and the fact is not half-forgotten (previously the indexes were
+    # deleted first and a failed JSON save resurrected the fact on search).
     with _lock:
         memory = load_memory(strict=True)
         cat = memory.get(category, {})
-        from memory.knowledge_store import get_knowledge_store
-        store = get_knowledge_store()
-        sql_exists = store.get_fact(category, key) is not None
-        store.delete_fact(category, key)
-        if store.get_fact(category, key) is not None:
-            raise RuntimeError('Memory search index could not forget this fact; nothing was reported forgotten.')
-        if key in cat:
+        in_json = key in cat
+        if in_json:
             del cat[key]
             memory[category] = cat
             save_memory(memory)
-            return f"Forgotten: {category}/{key}"
-        if sql_exists:
-            return f"Forgotten: {category}/{key}"
+    from core.personal_memory import get_memory_brain
+    get_memory_brain().forget_memory(key, category=category)
+    from memory.knowledge_store import get_knowledge_store
+    store = get_knowledge_store()
+    sql_exists = store.get_fact(category, key) is not None
+    store.delete_fact(category, key)
+    if store.get_fact(category, key) is not None:
+        raise RuntimeError('Memory search index could not forget this fact.')
+    if in_json or sql_exists:
+        return f"Forgotten: {category}/{key}"
     return f"Not found: {category}/{key}"
 
 

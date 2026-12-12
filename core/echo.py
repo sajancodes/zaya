@@ -102,7 +102,12 @@ def band_energies(pcm, sr: int) -> np.ndarray:
     """
     # PortAudio callbacks supply (frames, 1); playback supplies flat PCM. Both
     # must use the same 1-D spectrum, rather than broadcasting into a matrix.
-    x = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    # The microphone path passes raw int16 BYTES: np.asarray(bytes, float32)
+    # parses the repr and raises, silently disabling echo rejection entirely.
+    if isinstance(pcm, (bytes, bytearray, memoryview)):
+        x = np.frombuffer(bytes(pcm)[:len(pcm) & ~1], dtype="<i2").astype(np.float32)
+    else:
+        x = np.asarray(pcm, dtype=np.float32).reshape(-1)
     if x.size < 64:
         return np.zeros(len(_BAND_EDGES) - 1, dtype=np.float32)
     x = x - x.mean()
@@ -192,6 +197,7 @@ class EchoGuard:
         """Playback stopped — drop the history, keep what was learned."""
         self._hist.clear()
         self._last_sim = 0.0
+        self._run = 0
 
     # ── the two entry points ────────────────────────────────────────────────
 
@@ -285,12 +291,16 @@ class EchoGuard:
                 return True
 
             self._run = 0
-            self._residuals.append(best_res)
+            # Never learn from blocks that are certainly not echo (residual
+            # > 0.5): during warmup those are the user's own voice, and
+            # learning them lifts the threshold over the user permanently.
+            if best_res <= 0.5:
+                self._residuals.append(best_res)
             if len(self._residuals) > _FLOOR_WINDOW:
                 del self._residuals[:-_FLOOR_WINDOW]
             if len(self._residuals) >= _WARMUP:
                 self._floor = float(np.percentile(self._residuals, _FLOOR_Q))
-                self._head = float(np.percentile(self._residuals, _HEAD_Q))
+                self._head = min(float(np.percentile(self._residuals, _HEAD_Q)), 0.40)
             if warming:
                 return False
 

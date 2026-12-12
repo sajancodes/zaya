@@ -31,8 +31,8 @@ def test_speech_detector_handles_pcm_across_callback_sized_blocks():
         for frequency in (300, 600, 1100, 300, 600, 1100)
     ]
     pcm = np.concatenate((*frames, np.zeros(128, dtype='<i2'))).tobytes()
-    assert detector.feed(pcm[:2048]) is False
-    assert detector.feed(pcm[2048:]) is True
+    assert detector.feed(pcm[:1024]) is False   # <3 sustained frames buffered
+    assert detector.feed(pcm[1024:]) is True
     assert detector.buffer == bytearray(pcm[-256:])
 
 

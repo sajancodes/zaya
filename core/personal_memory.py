@@ -29,13 +29,25 @@ def _current_time_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _safe_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _parse_iso(timestamp_str: Optional[str]) -> Optional[datetime]:
     if not timestamp_str:
         return None
     try:
-        return datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
     except Exception:
         return None
+    # Naive timestamps are UTC by convention in this store; comparing them
+    # with aware UTC now raises TypeError and breaks every retrieval.
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 class MemoryCategory(str, Enum):
@@ -87,7 +99,10 @@ class MemoryCategory(str, Enum):
             "notes": cls.NOTES.value,
             "note": cls.NOTES.value,
         }
-        return mapping.get(clean, cls.PREFERENCE.value)
+        # Preserve unknown categories verbatim so round-trips through
+        # from_dict are lossless (defaulting silently rewrote e.g. "profile"
+        # to "preferences" and broke consolidation's change detection).
+        return mapping.get(clean, clean)
 
 
 @dataclass
@@ -119,8 +134,8 @@ class MemoryItem:
             created_at=data.get("created_at") or _current_time_iso(),
             updated_at=data.get("updated_at") or _current_time_iso(),
             source=data.get("source") or "user_direct",
-            importance=float(data.get("importance", 0.5)),
-            confidence=float(data.get("confidence", 1.0)),
+            importance=_safe_float(data.get("importance", 0.5), 0.5),
+            confidence=_safe_float(data.get("confidence", 1.0), 1.0),
             retention_policy=data.get("retention_policy") or "permanent",
             expires_at=data.get("expires_at"),
             is_active=bool(data.get("is_active", True)),
@@ -446,7 +461,8 @@ class PersonalMemoryBrain:
             self._save_to_disk()
             return {"status": "saved", "message": f"Remembered {norm_cat}: '{clean_key}' = '{clean_val}'.", "memory": new_item.to_dict()}
 
-    def update_memory(self, key_or_id: str, new_value: str, source: str = "user_update") -> Dict[str, Any]:
+    def update_memory(self, key_or_id: str, new_value: str, source: str = "user_update",
+                      category: Optional[str] = None) -> Dict[str, Any]:
         """Update an existing memory with sensitive data check and provenance retention."""
         clean_val = (new_value or "").strip()[:self.MAX_VALUE_LENGTH]
         if not clean_val:
@@ -461,10 +477,13 @@ class PersonalMemoryBrain:
             if key_or_id in self._memories:
                 target = self._memories[key_or_id]
             else:
-                for item in self._memories.values():
-                    if item.key.lower() == key_or_id.lower().strip():
-                        target = item
-                        break
+                matches = [item for item in self._memories.values()
+                           if item.key.lower() == key_or_id.lower().strip()
+                           and (category is None or item.category == MemoryCategory.normalize(category))]
+                if len(matches) > 1 and category is None:
+                    return {"status": "ambiguous",
+                            "reason": f"Key '{key_or_id}' exists in multiple categories; specify one."}
+                target = matches[0] if matches else None
 
             if not target:
                 return {"status": "not_found", "reason": f"No memory found matching '{key_or_id}'."}
@@ -482,18 +501,26 @@ class PersonalMemoryBrain:
             self._save_to_disk()
             return {"status": "updated", "message": f"Updated memory: '{target.key}'.", "memory": target.to_dict()}
 
-    def forget_memory(self, key_or_id: str) -> bool:
-        """Permanently delete a memory by key or ID."""
+    def forget_memory(self, key_or_id: str, category: Optional[str] = None) -> bool:
+        """Permanently delete a memory by key or ID.
+
+        With category=None and the key present in multiple categories the
+        delete is refused (returns False) rather than silently wiping all.
+        """
         with self._lock:
-            if key_or_id in self._memories:
+            if key_or_id in self._memories and category is None:
                 del self._memories[key_or_id]
                 self._save_to_disk()
                 return True
 
+            norm_cat = MemoryCategory.normalize(category) if category else None
             matching_keys = [
                 m_id for m_id, item in self._memories.items()
                 if item.key.lower() == key_or_id.lower().strip()
+                and (norm_cat is None or item.category == norm_cat)
             ]
+            if norm_cat is None and len({self._memories[m].category for m in matching_keys}) > 1:
+                return False  # ambiguous across categories: refuse
             if matching_keys:
                 for m_id in matching_keys:
                     del self._memories[m_id]
@@ -501,17 +528,20 @@ class PersonalMemoryBrain:
                 return True
             return False
 
-    def stop_using(self, key_or_id: str) -> bool:
+    def stop_using(self, key_or_id: str, category: Optional[str] = None) -> bool:
         """Deactivate a memory so it is excluded from all future retrievals without immediate destruction."""
         with self._lock:
             target: Optional[MemoryItem] = None
-            if key_or_id in self._memories:
+            if key_or_id in self._memories and category is None:
                 target = self._memories[key_or_id]
             else:
-                for item in self._memories.values():
-                    if item.key.lower() == key_or_id.lower().strip():
-                        target = item
-                        break
+                norm_cat = MemoryCategory.normalize(category) if category else None
+                matches = [item for item in self._memories.values()
+                           if item.key.lower() == key_or_id.lower().strip()
+                           and (norm_cat is None or item.category == norm_cat)]
+                if norm_cat is None and len({i.category for i in matches}) > 1:
+                    return False  # ambiguous across categories: refuse
+                target = matches[0] if matches else None
 
             if target:
                 target.is_active = False
@@ -585,22 +615,30 @@ class PersonalMemoryBrain:
             for item in self._memories.values():
                 if not item.is_active:
                     continue
+                if item.confidence < 0.7:
+                    continue  # below the shared active-confidence policy floor
                 if norm_cat and item.category != norm_cat:
                     continue
 
                 hay_key = item.key.lower()
                 hay_val = item.value.lower()
                 hay_cat = item.category.lower()
+                key_tokens = set(re.findall(r"[^\W_]+", hay_key))
+                val_tokens = set(re.findall(r"[^\W_]+", hay_val))
 
                 score = 0.0
                 for token in tokens:
                     if token == hay_key:
                         score += 10.0
-                    elif token in hay_key:
+                    elif token in key_tokens:
                         score += 6.0
-                    if token in hay_val:
+                    elif any(t.startswith(token) or token.startswith(t) for t in key_tokens):
                         score += 3.0
-                    if token in hay_cat:
+                    if token in val_tokens:
+                        score += 3.0
+                    elif any(t.startswith(token) or token.startswith(t) for t in val_tokens):
+                        score += 1.0
+                    if token == hay_cat:
                         score += 1.5
 
                 if score >= min_score:
@@ -616,7 +654,7 @@ class PersonalMemoryBrain:
                     scored.append((score, item))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [pair[1].to_dict() for pair in scored[:limit]]
+        return [pair[1].to_dict() for pair in scored[:max(0, min(5, int(limit)))]]
 
     def assemble_context(self, query: str, max_chars: int = 1200, limit: int = 5) -> str:
         """Assemble bounded context block with explicit provenance and safety boundary."""

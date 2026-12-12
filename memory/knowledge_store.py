@@ -123,13 +123,17 @@ class KnowledgeStore:
                 logger.error("Failed to initialize KnowledgeStore database at %s: %s", self.path, e)
                 self._handle_corruption(e)
 
-    def _handle_corruption(self, err: Exception) -> None:
-        """Recover from SQLite database corruption by backing up corrupt file, recreating schema, and resyncing from JSON."""
+    def _handle_corruption(self, err: Exception) -> bool:
+        """Recover from SQLite database corruption by backing up corrupt file, recreating schema, and resyncing from JSON.
+
+        Returns True when recovery actually ran (callers may retry their
+        write once); False when the error shows no evidence of corruption.
+        """
         code = getattr(err, "sqlite_errorcode", 0) or 0
         if (code & 255) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB) and str(err).lower() not in {
                 "database disk image is malformed", "file is not a database"}:
             logger.error("SQLite operation failed without evidence of corruption: %s", err)
-            return
+            return False
         with self._lock:
             if getattr(self, "_recovering", False):
                 raise err
@@ -170,8 +174,10 @@ class KnowledgeStore:
                 data = json.loads(MEMORY_PATH.read_text(encoding='utf-8')) if MEMORY_PATH.exists() else {}
                 self.sync_from_json(data)
                 logger.info("Corruption recovery successful: rebuilt %s from JSON store", self.path)
+                return True
             except Exception as rec_err:
                 logger.error("Corruption recovery failed: %s", rec_err)
+                return False
             finally:
                 self._recovering = False
 
@@ -202,30 +208,35 @@ class KnowledgeStore:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self._clock()))
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
 
+        def _insert_once() -> None:
+            con = self._connect()
+            try:
+                con.execute(
+                    """
+                    INSERT INTO facts (category, key, value, created_at, updated_at, expires_at, confidence, source, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(category, key) DO UPDATE SET
+                        value=excluded.value,
+                        updated_at=excluded.updated_at,
+                        expires_at=excluded.expires_at,
+                        confidence=excluded.confidence,
+                        source=excluded.source,
+                        metadata_json=excluded.metadata_json
+                    """,
+                    (cat, k, val, now, now, expires_at, float(confidence), str(source), meta_json),
+                )
+                con.commit()
+            finally:
+                con.close()
+
         with self._lock:
             try:
-                con = self._connect()
-                try:
-                    cur = con.cursor()
-                    cur.execute(
-                        """
-                        INSERT INTO facts (category, key, value, created_at, updated_at, expires_at, confidence, source, metadata_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(category, key) DO UPDATE SET
-                            value=excluded.value,
-                            updated_at=excluded.updated_at,
-                            expires_at=excluded.expires_at,
-                            confidence=excluded.confidence,
-                            source=excluded.source,
-                            metadata_json=excluded.metadata_json
-                        """,
-                        (cat, k, val, now, now, expires_at, float(confidence), str(source), meta_json),
-                    )
-                    con.commit()
-                finally:
-                    con.close()
+                _insert_once()
             except sqlite3.DatabaseError as e:
-                self._handle_corruption(e)
+                if self._handle_corruption(e):
+                    _insert_once()  # retry the recovered write once
+                else:
+                    raise
 
     def get_fact(self, category: str, key: str) -> dict[str, Any] | None:
         with self._lock:
@@ -360,7 +371,10 @@ class KnowledgeStore:
             finally:
                 con.close()
 
-    def search_hybrid(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+    def search_hybrid(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        limit = max(0, min(5, int(limit)))  # owner-recall cap: at most five
+        if limit <= 0:
+            return []
         """Hybrid search combining FTS5 BM25 ranking, expiration filtering, alias resolution, 1-hop entity boosting, and last_used_at update."""
         clean_q = re.sub(r"[^\w\s]", " ", (query or "")).strip()
         tokens = list(dict.fromkeys(t for t in clean_q.split() if len(t) > 1))[:128]
@@ -372,12 +386,12 @@ class KnowledgeStore:
             canon = self.resolve_alias(t)
             if canon:
                 expanded_keys.add(canon)
-            # 1-hop relation lookup
+            # 1-hop relation lookup (both directions)
             rels = self.get_relations(t)
             for r in rels:
-                tgt = r.get("target_entity")
-                if tgt:
-                    expanded_keys.add(tgt)
+                for endpoint in (r.get("source_entity"), r.get("target_entity")):
+                    if endpoint and endpoint != t:
+                        expanded_keys.add(endpoint)
 
         results: list[dict[str, Any]] = []
 
@@ -401,7 +415,10 @@ class KnowledgeStore:
                             ORDER BY score ASC
                             LIMIT ?
                             """,
-                            (fts_query, now_iso, limit),
+                            # Fetch a wider candidate window so the alias/
+                            # relation boost below can promote facts that
+                            # raw BM25 ranked below the cut.
+                            (fts_query, now_iso, max(limit * 10, 50)),
                         ).fetchall()
                         for r in rows:
                             # Apply 1-hop entity relation boosting

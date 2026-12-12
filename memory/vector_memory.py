@@ -70,7 +70,9 @@ def compute_embedding(text: str, dim: int = DEFAULT_VECTOR_DIM) -> List[float]:
     """Compute normalized subword and token hashing vector representation."""
     vec = [0.0] * dim
     clean = re.sub(r"[^\w\s]", " ", text.lower()).strip()
-    words = [w for w in clean.split() if w]
+    # Light stemming: "cats" and "cat" are the same concept.
+    words = [(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+             for w in clean.split() if w]
     if not words:
         return vec
 
@@ -178,9 +180,10 @@ class SemanticVectorMemory:
         if not clean_text:
             raise ValueError("Document text cannot be empty.")
 
+        cat = category.strip().lower()
         if not doc_id:
-            # Deterministic ID based on category and text
-            doc_id = hashlib.sha256(f"{category}:{clean_text}".encode("utf-8")).hexdigest()[:16]
+            # Deterministic ID based on normalized category and text
+            doc_id = hashlib.sha256(f"{cat}:{clean_text}".encode("utf-8")).hexdigest()[:16]
 
         vec = compute_embedding(clean_text, self.dim)
         blob = _pack_vector(vec)
@@ -202,7 +205,7 @@ class SemanticVectorMemory:
                         metadata_json=excluded.metadata_json,
                         updated_at=excluded.updated_at
                     """,
-                    (doc_id, category.strip().lower(), clean_text, self.dim, blob, meta_json, now, now),
+                    (doc_id, cat, clean_text, self.dim, blob, meta_json, now, now),
                 )
                 con.commit()
                 # Auto-link associative neighbors with cosine similarity >= edge_min_sim
@@ -215,10 +218,14 @@ class SemanticVectorMemory:
 
     def _update_associative_edges(self, con: sqlite3.Connection, doc_id: str, vec: List[float], min_sim: float = 0.50) -> None:
         """Compute associative edges between the new doc and existing items."""
+        # An updated document must not keep edges earned by its old text.
+        con.execute("DELETE FROM vector_edges WHERE source_id=? OR target_id=?", (doc_id, doc_id))
         rows = con.execute("SELECT id, dim, embedding FROM vectors WHERE id != ?", (doc_id,)).fetchall()
         now = time.time()
         for r in rows:
             other_id = r["id"]
+            if int(r["dim"]) != len(vec):
+                continue  # mixed-dimension row: never compare across widths
             try:
                 other_vec = _unpack_vector(r["embedding"], r["dim"])
             except (struct.error, TypeError) as exc:
@@ -248,10 +255,20 @@ class SemanticVectorMemory:
                 )
 
     def _cosine_similarity(self, v1: List[float], v2: List[float]) -> float:
-        """Cosine similarity for normalized vectors is their dot product."""
+        """True cosine similarity (safe for non-unit legacy/corrupt blobs)."""
+        if len(v1) != len(v2) or not v1:
+            return 0.0
         if _HAS_NUMPY:
-            return float(np.dot(v1, v2))
-        return sum(a * b for a, b in zip(v1, v2))
+            dot = float(np.dot(v1, v2))
+            n1 = float(np.linalg.norm(v1))
+            n2 = float(np.linalg.norm(v2))
+        else:
+            dot = sum(a * b for a, b in zip(v1, v2))
+            n1 = math.sqrt(sum(a * a for a in v1))
+            n2 = math.sqrt(sum(b * b for b in v2))
+        if n1 <= 0.0 or n2 <= 0.0:
+            return 0.0
+        return dot / (n1 * n2)
 
     def search(
         self,
@@ -264,6 +281,7 @@ class SemanticVectorMemory:
         clean_q = query.strip()
         if not clean_q:
             return []
+        top_k = max(0, min(5, int(top_k)))  # owner-recall cap: at most five
 
         # A query vector must match the width of the row it is compared with.
         # Normally all rows have self.dim, but a database written by an older
@@ -293,12 +311,21 @@ class SemanticVectorMemory:
 
                 scored: List[Tuple[float, sqlite3.Row]] = []
                 dims = {int(r["dim"]) for r in rows}
-                if _HAS_NUMPY and len(rows) > 32 and len(dims) == 1:
-                    # Vectorized batch cosine similarity (one common width)
+                # Batch path only when every blob is readable at this width;
+                # one truncated row must fall back to the per-row path, not
+                # crash the whole search.
+                batchable = (len(dims) == 1 and all(
+                    r["embedding"] is not None and len(r["embedding"]) == next(iter(dims)) * 4
+                    for r in rows))
+                if _HAS_NUMPY and len(rows) > 32 and batchable:
+                    # Vectorized batch cosine similarity (one common width),
+                    # norm-divided so scaled legacy blobs cannot exceed 1.0.
                     dim = next(iter(dims))
                     matrix = np.array([_unpack_vector(r["embedding"], dim) for r in rows], dtype=np.float32)
                     q_arr = np.array(query_vector(dim), dtype=np.float32)
-                    sims = np.dot(matrix, q_arr)
+                    row_norms = np.linalg.norm(matrix, axis=1)
+                    q_norm = float(np.linalg.norm(q_arr))
+                    sims = np.dot(matrix, q_arr) / np.maximum(row_norms * q_norm, 1e-12)
                     for sim, row in zip(sims, rows):
                         if sim >= min_score:
                             scored.append((float(sim), row))

@@ -24,9 +24,12 @@ from services.whatsapp.policy import generate_reply, may_reply
 logger = logging.getLogger('zaya.whatsapp.handler')
 
 _GREETING_REGEX = re.compile(
-    r'^(hi+|hello+|hey+|hlo+|namaste+|namaskar+|oi+|yo+|hola+|zaya|k\s*xa|ke\s*xa|k\s*cha|ke\s*cha|sanchai\s*xau|sanchai\s*chau|who\s*is\s*this|who\s*are\s*you|subha\s*bihani|good\s*morning|good\s*afternoon|good\s*evening)[!?.\s]*$',
+    r'^(hi+|hello+|hey+|hlo+|namaste+|namaskar+|oi+|yo+|hola+|zaya|k\s*xa|ke\s*xa|k\s*cha|ke\s*cha|sanchai\s*xau|sanchai\s*chau|who\s*is\s*this|who\s*are\s*you|subha\s*bihani|shubha\s*bihani|good\s*morning|good\s*afternoon|good\s*evening|नमस्ते|नमस्कार|शुभ\s*बिहानी|शुभ\s*प्रभात)'
+    r'(?:\s+(?:dai|didi|dada|bhai|bahini|baini|zaya))?'
+    r'[!?.\s,]*[^\w\s]{0,2}$',
     re.IGNORECASE
 )
+_NEPALI_GREETING_RE = re.compile(r"namaste|namaskar|k\s*xa|ke\s*xa|k\s*cha|ke\s*cha|sanchai|subha|shubha|नमस्ते|नमस्कार|शुभ", re.IGNORECASE)
 
 
 def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict | None:
@@ -35,10 +38,16 @@ def fast_greeting_reflex(text: str, contact_profile: dict | None = None) -> dict
         return None
     contact = contact_profile or {}
     kinship = (contact.get('kinship') or '').strip().lower()
-    if kinship == 'didi':
-        reply_body = "Namaste Didi! Sajan ahile available xaina. Hajur lai kasto xa? K kaam thiyo ma bhani rakhum?"
-    elif kinship == 'dada':
-        reply_body = "Namaste Dada! Sajan ahile available xaina. Kasto xa? K kaam thiyo bhannu na, ma bhani dinxu."
+    relationship = (contact.get('relationship') or '').strip().lower()
+    nepali_greeting = bool(_NEPALI_GREETING_RE.search(text or ''))
+    # No branch asserts availability: the reflex cannot know it, and the
+    # policy forbids claiming busy/away states.
+    if kinship == 'didi' or 'elder sister' in relationship:
+        reply_body = "Namaste Didi! Ma Zaya, Sajan ko AI assistant. Hajur kasto hunuhunchha? K sandesh chhodna chahanuhunchha?"
+    elif kinship in ('dada', 'dai') or 'elder brother' in relationship:
+        reply_body = "Namaste Dada! Ma Zaya, Sajan ko AI assistant. Hajur kasto hunuhunchha? K sandesh chhodna chahanuhunchha?"
+    elif nepali_greeting:
+        reply_body = "Namaste! Ma Zaya, Sajan ko AI assistant. Hajur kasto hunuhunchha? K sandesh chhodna chahanuhunchha?"
     else:
         reply_body = "Hello! Zaya here, Sajan's AI assistant. Feel free to leave a note."
 
@@ -257,6 +266,7 @@ class ReplyWorker:
                 }
                 eligible = list(messages)
                 relay = False
+                alerted_ids = set()
                 held_ids = set()
                 generated = fast_reply
             else:
@@ -267,6 +277,7 @@ class ReplyWorker:
                     pass
 
                 eligible, relay = [], False
+                alerted_ids = set()
                 for incoming in messages:
                     try:
                         importance = self.classifier(incoming, history, contact_profile)
@@ -278,6 +289,7 @@ class ReplyWorker:
                     notify = importance.get('notify_owner') is True
                     if incoming_score >= 40 or importance.get('needs_owner') or notify:
                         if self.store.alert(incoming, incoming_score, str(importance.get('category', 'normal')), str(importance.get('reason', 'Owner review needed.'))[:300], notify_owner=notify):
+                            alerted_ids.add(incoming.message_id)
                             # Alert details travel with the event so the phone can
                             # show who wrote and why it mattered — without the phone
                             # ever classifying anything itself.
@@ -317,12 +329,15 @@ class ReplyWorker:
                 return False
             reply = str(generated.get('reply', '')).strip()
             needs_owner = generated.get('needs_owner') is True or (generated.get('needs_owner') is not False and not reply)
-            if needs_owner:
+            if needs_owner and message.message_id not in alerted_ids:
                 alert_reason = str(generated.get('owner_alert_reason') or 'Reply requires owner judgment or unavailable facts.')
-                self.store.alert(message, 70, 'important', alert_reason)
-                bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=70,
-                            title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
-                            category='important', reason=alert_reason, needs_owner=True, notify_owner=False)
+                if self.store.alert(message, 70, 'important', alert_reason):
+                    alert_rows = self.store.rows(
+                        'SELECT alert_id FROM wa_alerts WHERE message_id=?', (message.message_id,))
+                    bus.publish('whatsapp.alert.created', chat_id=message.chat_id, message_id=message.message_id, score=70,
+                                alert_id=(alert_rows[0]['alert_id'] if alert_rows else message.message_id),
+                                title=self.store.chat(message.chat_id).get('title') or 'WhatsApp',
+                                category='important', reason=alert_reason, needs_owner=True, notify_owner=False)
             if generated.get("generation_failed"):
                 return True
             if generated.get('should_reply') is False or not reply:

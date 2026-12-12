@@ -557,7 +557,7 @@ class ZayaLive:
         self._barge_speaking       = False
         self._barge_input_blocked  = False
         self._idle_vad             = SpeechDetector(aggressiveness=1)
-        self._idle_prefix          = deque(maxlen=6)
+        self._idle_prefix          = deque(maxlen=16)
         self._idle_speech_until    = 0.0
         self._idle_last_level      = 0.0
         self._standby_entered_at   = 0.0
@@ -1981,6 +1981,28 @@ class ZayaLive:
         self.ui.set_state('LISTENING')
         self.ui.write_log('SYS: No spoken answer received yet. I am still listening in the same session; your task will not be restarted.')
 
+    def _fetch_notice_item(self, manager, ig_store, busy, busy_sleep):
+        """Pick the next notice across reminders → relays → coding → sentinel."""
+        from core.coding_jobs import get_jobs
+        from core.reminders import get_reminders
+        item = get_reminders().next_due() if not busy_sleep else None
+        reminder_notice = item is not None
+        if not item and not busy_sleep:
+            item = manager.next_relay(instagram_store=ig_store)
+        relay_notice = item is not None and item.get('kind') == 'relay'
+        if not item and not busy:
+            item = manager.next(busy=busy)
+        coding = False
+        if not item and not busy:
+            item = get_jobs().next_notice()
+            coding = item is not None
+        sentinel_notice = False
+        if not item and not busy:
+            from core.background_sentinel import get_sentinel
+            item = get_sentinel().next_alert()
+            sentinel_notice = item is not None
+        return item, reminder_notice, relay_notice, coding, sentinel_notice
+
     async def _operator_notifications(self):
         from services.whatsapp.service import get_service
         from core.proactive_manager import ProactiveManager
@@ -2029,9 +2051,16 @@ class ZayaLive:
                 # Timed phone calls must not become laptop reminder speech or
                 # wait for the desktop microphone/announcement quiet period.
                 from core.mobile_calls import get_call_manager
-                await asyncio.to_thread(get_reminders().deliver_due_call, get_call_manager())
+                try:
+                    await asyncio.to_thread(get_reminders().deliver_due_call, get_call_manager())
+                except Exception as call_error:
+                    print(f"[Zaya:Notification] Scheduled-call dispatch failed: {call_error}")
                 if not self.session or self.ui.muted:
-                    pending_relay = manager.next_relay(busy=False, instagram_store=ig_store)
+                    try:
+                        pending_relay = manager.next_relay(busy=False, instagram_store=ig_store)
+                    except Exception as relay_error:
+                        print(f"[Zaya:Notification] Relay fetch failed: {relay_error}")
+                        pending_relay = None
                     if pending_relay and self._dashboard:
                         new_ids = [aid for aid in pending_relay.get('ids', []) if aid not in phone_notified_alerts]
                         if new_ids:
@@ -2050,22 +2079,15 @@ class ZayaLive:
                 busy = self._notifications_busy()
                 busy_sleep = self._notifications_busy(allow_sleep=True)
                 reminders = get_reminders()
-                item = reminders.next_due() if not busy_sleep else None
-                reminder_notice = item is not None
-                if not item and not busy_sleep:
-                    item = manager.next_relay(instagram_store=ig_store)
-                relay_notice = item is not None and item.get('kind') == 'relay'
-                if not item and not busy:
-                    item = manager.next(busy=busy)
-                coding = False
-                if not item and not busy:
-                    item = get_jobs().next_notice()
-                    coding = item is not None
-                sentinel_notice = False
-                if not item and not busy:
-                    from core.background_sentinel import get_sentinel
-                    item = get_sentinel().next_alert()
-                    sentinel_notice = item is not None
+                try:
+                    item, reminder_notice, relay_notice, coding, sentinel_notice = \
+                        self._fetch_notice_item(manager, ig_store, busy, busy_sleep)
+                except Exception as fetch_error:
+                    # A transient DB/parse failure must never kill the loop:
+                    # this task is fire-and-forget, so an exception here would
+                    # silently end all notices for the life of the process.
+                    print(f"[Zaya:Notification] Fetch failed, retrying next cycle: {fetch_error}")
+                    continue
                 if item:
                     try:
                         delivery_mode = 'reminder' if reminder_notice else ('relay' if relay_notice or (item and item.get('kind') == 'relay') else ('sentinel' if sentinel_notice else ''))
@@ -2083,9 +2105,18 @@ class ZayaLive:
                         # arrives and this loop would spin forever, wedging every
                         # later notification.
                         wait_started = time.monotonic()
+                        last_progress = wait_started
+                        last_qsize = self.audio_in_queue.qsize() if self.audio_in_queue else 0
                         playback_timed_out = False
                         while (getattr(self, '_notification_active', False) or self._is_speaking or (self.audio_in_queue and not self.audio_in_queue.empty())) and not getattr(self, '_notification_interrupted', False):
-                            if time.monotonic() - wait_started > 30.0:
+                            # Progress-based timeout: a long notice legitimately
+                            # playing (voice active / queue draining) must not be
+                            # re-queued and spoken twice at a fixed 30s wall.
+                            qsize = self.audio_in_queue.qsize() if self.audio_in_queue else 0
+                            if qsize < last_qsize or self._is_speaking:
+                                last_progress = time.monotonic()
+                            last_qsize = qsize
+                            if time.monotonic() - last_progress > 30.0:
                                 playback_timed_out = True
                                 self._notification_active = False
                                 break
@@ -2143,7 +2174,8 @@ class ZayaLive:
                 current = get_reminders().get(item["id"])
             except (ValueError, KeyError):
                 return False
-            return bool(current and current["cancelled_at"] is None and current["voice_queued_at"] is None)
+            return bool(current and current["cancelled_at"] is None and current["voice_queued_at"] is None
+                       and current.get("desktop_notified_at") is None)
 
         if mode == "reminder" and not reminder_current():
             return False
@@ -2389,7 +2421,11 @@ class ZayaLive:
                 vad = getattr(self, '_idle_vad', None)
                 prefix = getattr(self, '_idle_prefix', None)
                 speech_detected = bool(vad.feed(data)) if vad is not None else (level >= 0.008)
-                if speech_detected or level >= 0.012:
+                # Level bypass must sit at the detector's own audible floor
+                # (RMS 260 ≈ level 0.079); at 0.012 (≈RMS 91) continuous room
+                # noise re-extends the hold-open forever and floods the queue.
+                level_bypass = 0.012 if vad is None else 0.079
+                if speech_detected or level >= level_bypass:
                     self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0) * 0.7, level, 0.015)
                     if now_mono >= getattr(self, '_idle_speech_until', 0.0) and prefix:
                         packets = list(prefix) + [data]
@@ -2487,6 +2523,10 @@ class ZayaLive:
                 print("[Zaya] 🎤 Mic stream open")
                 health_written = 0.0
                 while True:
+                    # Mid-stream disconnect/shutdown: exit so the session
+                    # reconnect reopens the microphone via the candidate loop.
+                    if getattr(self, "_shutdown_requested", False) or not _mic_stream.active:
+                        break
                     await asyncio.sleep(0.1)
                     if time.monotonic() - health_written >= 2 and getattr(self, '_voice_health', None) is not None:
                         health_written = time.monotonic()
@@ -3370,6 +3410,7 @@ class ZayaLive:
                 pass
 
     async def _dashboard_command_loop(self, dashboard, get_gate):
+        from core.execution_policy import TRUST_AUTHENTICATED_REMOTE_OWNER
         while True:
             try:
                 item = await asyncio.wait_for(
@@ -3779,7 +3820,7 @@ class ZayaLive:
         # for host-API enumeration on the Qt thread.
         audio_devices.prefetch()
 
-        asyncio.create_task(self._operator_notifications())
+        self._track_task(self._operator_notifications())
 
         from core.event_bus import bus
         self._unsubscribe_missions = bus.subscribe("mission.progress", self._show_mission_progress)

@@ -28,7 +28,16 @@ _exit_callbacks: list[Callable[[str], None]] = []
 
 # Wake word pattern matching direct vocative addressing of 'Zaya' (NOT third-person mentions)
 WAKE_WORD_PATTERN = re.compile(
-    r"^(?:hey|ok|okay|hi|yo|hello|namaste|wake\s+up)?\s*zaya(?:\s+wake\s+up)?(?:[,:!\s?]|$)|,\s*zaya[?!.\s]*$",
+    r"^(?:hey|ok|okay|hi|yo|hello|namaste|wake\s+up)?[,:]?\s*zaya(?:\s+wake\s+up)?(?:[,:!\s?]|$)|,\s*zaya[?!.,\s]*$",
+    re.IGNORECASE,
+)
+# Declarative continuations after the name are mentions, not wake calls
+# ("Zaya can do anything"); commands/questions after the name are address.
+_WAKE_COMMAND_RE = re.compile(
+    r"^(?:open|close|play|pause|stop|mute|unmute|set|check|status|what|who|when|where|why|how|"
+    r"can\s+(?:you|u)|could\s+(?:you|u)|would\s+(?:you|u)|will\s+(?:you|u)|please|tell|remind|send|call|"
+    r"search|run|go|switch|turn|show|find|create|write|type|save|remember|forget|delete|read|help|"
+    r"list|lock|restart|shutdown|user|wake)\b",
     re.IGNORECASE,
 )
 _THIRD_PERSON_ZAYA_RE = re.compile(
@@ -61,6 +70,12 @@ def check_wake_word(text: str) -> bool:
         return False
     if _THIRD_PERSON_ZAYA_RE.match(clean):
         return False
+    m = WAKE_WORD_PATTERN.match(clean)
+    if m:
+        rest = clean[m.end():].strip(" ,.!?")
+        if rest and not _WAKE_COMMAND_RE.match(rest):
+            return False
+        return True
     return bool(WAKE_WORD_PATTERN.search(clean))
 
 

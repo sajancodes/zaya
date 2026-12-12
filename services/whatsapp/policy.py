@@ -1,6 +1,19 @@
 """Reply policy: explicit delegation, complete input, and no sensitive decisions."""
 import json
+import re
+
 from core import gemini
+
+# Activity-seeking intent (EN / romanized NE / Devanagari): only then is the
+# owner's live activity relevant enough to ship to the model at all.
+_ACTIVITY_INTENT_RE = re.compile(
+    r"\b(what(?:'s| is) (?:he|sajan|you) (?:doing|up to)|where is (?:he|sajan)|is (?:he|sajan) (?:free|busy|available|here|playing|watching|working)|playing|watching|working on|up to)\b"
+    r"|ke gardaichha|k gariraheko|khel.*\?|खेलेको|हेर्दै|के गर्दै|कहाँ|खेल्दै",
+    re.IGNORECASE)
+
+
+def _wants_activity(text: str) -> bool:
+    return bool(_ACTIVITY_INTENT_RE.search(text or ""))
 
 
 def may_reply(message, mode: str, importance: dict | None = None) -> bool:
@@ -83,7 +96,8 @@ def generate_reply(message, context: list[dict], contact: dict | None = None) ->
             tools=[])
     except Exception:
         config = None
-    result = gemini.as_json(json.dumps({'incoming': message.text[:2000], 'shared_current_activity': activity.live_snapshot(),
+    shared_activity = activity.live_snapshot() if _wants_activity(message.text or "") else []
+    result = gemini.as_json(json.dumps({'incoming': message.text[:2000], 'shared_current_activity': shared_activity,
         'owner_relay_queued': any(row.get('owner_relay_queued') is True for row in context),
         'contact': contact_data,
         'conversation': conversation}, ensure_ascii=False),

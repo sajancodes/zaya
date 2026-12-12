@@ -439,9 +439,16 @@ class InstagramStore:
         if "delivered_at" not in cols:
             self.db.execute("ALTER TABLE ig_alerts ADD COLUMN delivered_at REAL")
 
-    def next_pending_alerts(self, limit: int = 5) -> list[dict[str, Any]]:
+    def next_pending_alerts(self, limit: int = 5, max_age_seconds: float = 6 * 3600) -> list[dict[str, Any]]:
         with self.lock:
             self._ensure_ig_alerts_delivered_col()
+            # Expire stale alerts so ASC-ordered selection cannot starve on
+            # undeliverable backlog (mirrors the WhatsApp 6h freshness window).
+            self.db.execute(
+                "UPDATE ig_alerts SET delivered_at=? WHERE delivered_at IS NULL "
+                "AND acknowledged_at IS NULL AND created_at < ?",
+                (time.time(), time.time() - max_age_seconds))
+            self.db.commit()
             rows = self.db.execute(
                 """
                 SELECT a.alert_id, a.chat_id, a.message_id, a.reason, a.created_at,

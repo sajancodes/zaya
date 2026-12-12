@@ -59,10 +59,10 @@ class GateDecision:
 
 # Vocative wake-word patterns: only match direct addressing, NOT third-person mentions like "about Zaya"
 _VOCATIVE_START_RE = re.compile(
-    r"^(?:hey|ok|okay|hi|yo|hello|namaste|sunana|oye)?\s*(?:zaya|jarvis)(?:[,:!\s?]|$)",
+    r"^(?:hey|ok|okay|hi|yo|hello|namaste|sunana|oye)?[,:]?\s*(?:zaya|jarvis)(?:[,:!\s?]|$)",
     re.IGNORECASE,
 )
-_VOCATIVE_END_RE = re.compile(r",\s*(?:zaya|jarvis)[?!.\s]*$", re.IGNORECASE)
+_VOCATIVE_END_RE = re.compile(r",\s*(?:zaya|jarvis)[?!.,\s]*$", re.IGNORECASE)
 
 _COMMAND_PREFIX_RE = re.compile(
     r"^(open|close|play|pause|stop|mute|unmute|set|check|status|what|who|when|where|why|how|"
@@ -108,7 +108,16 @@ def is_vocative_wake(text: str) -> bool:
         return False
     if _THIRD_PERSON_FOLLOW_RE.match(clean):
         return False
-    return bool(_VOCATIVE_START_RE.match(clean) or _VOCATIVE_END_RE.search(clean))
+    m = _VOCATIVE_START_RE.match(clean)
+    if m:
+        # Name-at-start followed by ordinary words is a mention ("Zaya sings
+        # beautifully") unless what follows is a command/question form.
+        rest = clean[m.end():].strip(" ,.!?")
+        if rest and not _COMMAND_PREFIX_RE.match(rest) \
+                and not re.match(r"^(?:can|could|would|will)\s+(?:you|u)\b", rest, re.IGNORECASE):
+            return False
+        return True
+    return bool(_VOCATIVE_END_RE.search(clean))
 
 
 class ConversationalGate:
@@ -188,26 +197,34 @@ class ConversationalGate:
         text = (signals.asr_text or "").strip()
 
         with self._lock:
-            # Reject stale / out-of-order audio events
+            # Reject stale / out-of-order audio events. A single far-future
+            # timestamp (skewed device clock) must not poison the watermark
+            # forever: if real time is more than a skew bound behind it,
+            # resync instead of rejecting every subsequent event.
             if self._last_event_ts > 0.0 and now < (self._last_event_ts - 0.25):
-                return GateDecision(
-                    state=self._state,
-                    speaker_identity="unknown",
-                    is_addressed=False,
-                    action_authorized=False,
-                    should_respond=False,
-                    should_clarify=False,
-                    cancel_playback=False,
-                    addressee_confidence=0.0,
-                    reason="stale_out_of_order_timestamp",
-                )
-            self._last_event_ts = max(self._last_event_ts, now)
+                if now >= self._last_event_ts - 60.0:
+                    return GateDecision(
+                        state=self._state,
+                        speaker_identity="unknown",
+                        is_addressed=False,
+                        action_authorized=False,
+                        should_respond=False,
+                        should_clarify=False,
+                        cancel_playback=False,
+                        addressee_confidence=0.0,
+                        reason="stale_out_of_order_timestamp",
+                    )
+                self._last_event_ts = now
+            else:
+                self._last_event_ts = max(self._last_event_ts, now)
 
-            # Expire follow-up window or cooldown
+            # Expire follow-up window or cooldown (and stale addressed states)
             if self._state == GateState.COOLDOWN and now >= self._cooldown_until:
                 self._state = GateState.IDLE
                 self._active_speaker_id = None
-            elif self._state == GateState.FOLLOW_UP and (now - self._last_addressed_at) > self.follow_up_window_s:
+            elif self._state in {GateState.FOLLOW_UP, GateState.ADDRESSED, GateState.LISTENING,
+                                 GateState.CANDIDATE, GateState.INTERRUPTED} \
+                    and (now - self._last_addressed_at) > self.follow_up_window_s:
                 self._state = GateState.IDLE
                 self._active_speaker_id = None
 
@@ -301,9 +318,9 @@ class ConversationalGate:
             # 3. Conversational dismissal / closure (after SPEAKING barge-in check)
             if is_dismissal(text):
                 was_active = (
-                    self._state in {GateState.ADDRESSED, GateState.LISTENING, GateState.FOLLOW_UP}
-                    or (self._last_addressed_at > 0.0 and (now - self._last_addressed_at) <= self.follow_up_window_s)
-                )
+                    self._state in {GateState.ADDRESSED, GateState.LISTENING, GateState.FOLLOW_UP, GateState.INTERRUPTED}
+                    and (now - self._last_addressed_at) <= self.follow_up_window_s
+                ) or (self._last_addressed_at > 0.0 and (now - self._last_addressed_at) <= self.follow_up_window_s)
                 already_dismissed = now < self._dismissed_until and not has_wake
                 self._state = GateState.IDLE
                 self._active_speaker_id = None
@@ -357,7 +374,7 @@ class ConversationalGate:
                 self._active_speaker_id is not None and speaker_id == self._active_speaker_id
             )
             in_follow_up = (
-                self._state in {GateState.FOLLOW_UP, GateState.LISTENING, GateState.ADDRESSED}
+                self._state in {GateState.FOLLOW_UP, GateState.LISTENING, GateState.ADDRESSED, GateState.INTERRUPTED}
                 and (now - self._last_addressed_at) <= self.follow_up_window_s
                 and speaker_matches_followup
             )
@@ -463,7 +480,12 @@ class ConversationalGate:
     ) -> GateDecision:
         """Bridge real PCM audio + EchoGuard similarity into ConversationalGate."""
         ts = now if now is not None else time.time()
-        is_user = echo_guard.is_user_speech(pcm, sr, level, when=ts)
+        # EchoGuard history is timestamped with time.monotonic(); feeding it
+        # wall-clock times makes every entry "from the future" and disables
+        # echo suppression. When the caller supplies one clock (tests), use
+        # it for both; otherwise each side keeps its own clock.
+        guard_ts = ts if now is not None else time.monotonic()
+        is_user = echo_guard.is_user_speech(pcm, sr, level, when=guard_ts)
         sim = float(getattr(echo_guard, "last_similarity", 0.0))
         return self.evaluate(
             SpeechSignals(

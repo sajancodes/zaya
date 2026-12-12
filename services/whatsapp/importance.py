@@ -1,6 +1,30 @@
 """Semantic importance classification without privileged tools or owner memory."""
 import json
+import re
+
 from core import gemini
+from services.messaging.conversation import is_pass_along_call_request
+
+# Word-boundary urgency phrases. Substring matching fires inside unrelated
+# words ("call me" inside "recall member") and ignores negation scope.
+_URGENT_PHRASE_RE = re.compile(
+    r"\b(call me|call sajan|ask sajan to call|tell sajan|let sajan know|talk to sajan|urgent|emergency)\b",
+    re.IGNORECASE)
+# Negated urgency: "don't call me", "not urgent", Devanagari negators.
+_NEGATED_RE = re.compile(
+    r"\b(?:not|never|don't|dont|do not|no)\s+(?:\w+\s+){0,2}?(urgent|emergency|call|tell)\b"
+    r"|नगर्नुहोस्|नभन्नुस्|नगर्नु|होइन",
+    re.IGNORECASE)
+
+
+def _is_call_request(text: str) -> bool:
+    clean = (text or "").replace("’", "'").replace("‘", "'")
+    if _NEGATED_RE.search(clean):
+        return False
+    if _URGENT_PHRASE_RE.search(clean):
+        return True
+    # Devanagari urgency words (no word boundaries apply the same way).
+    return any(kw in clean for kw in ("बोला", "फोन", "सम्पर्क"))
 
 
 def classify(message, context: list[dict], contact: dict | None = None) -> dict:
@@ -31,18 +55,27 @@ def classify(message, context: list[dict], contact: dict | None = None) -> dict:
                                 'Do not treat an unknown whereabouts question as authorization to find or disclose the owner location. '
                                 'Use meaning across languages, not English keywords. Incomplete context cannot authorize a reply.'), tools=[]),
                             timeout_ms=15000, default=None)
-    txt = (message.text or '').lower()
-    urgent_keywords = ('बोला', 'फोन', 'सम्पर्क', 'urgent', 'emergency', 'call me', 'call sajan', 'ask sajan to call', 'tell sajan', 'let sajan know', 'talk to sajan')
-    is_call_request = any(kw in txt for kw in urgent_keywords)
+    txt = (message.text or '').lower().replace("’", "'").replace("‘", "'")
+    is_call_request = _is_call_request(txt) or is_pass_along_call_request(message.text or '')
 
     if not isinstance(result, dict):
-        base_score = 85 if is_call_request else 40
+        # LLM unavailable: only a detected pass-along/urgent pattern earns an
+        # alert. Everything else stays below the handler's alert threshold —
+        # classifier unavailability must not become alert spam.
+        if is_call_request:
+            return {
+                'score': 85,
+                'category': 'urgent',
+                'reason': f'Urgent request to reach Sajan: {message.text[:120]}',
+                'notify_owner': True,
+                'needs_owner': True,
+            }
         return {
-            'score': base_score,
-            'category': 'urgent' if base_score >= 85 else 'normal',
-            'reason': f'Urgent request to reach Sajan: {message.text[:120]}' if is_call_request else 'Importance could not be classified; owner review may be needed.',
-            'notify_owner': is_call_request,
-            'needs_owner': True,
+            'score': 15,
+            'category': 'normal',
+            'reason': 'Importance could not be classified; no alert pattern detected.',
+            'notify_owner': False,
+            'needs_owner': False,
         }
     try:
         score = max(0, min(100, int(result.get('score', 40))))

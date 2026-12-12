@@ -8,7 +8,7 @@ class VoiceTurns:
         self,
         detector=None,
         silence_seconds=None,
-        prefix_blocks=6,
+        prefix_blocks=16,
         min_silence_seconds=0.42,
         max_silence_seconds=0.85,
         armed_silence_seconds=0.30,
