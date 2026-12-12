@@ -517,7 +517,7 @@ class ZayaLive:
             self._owner_detector = None
         self._owner_turn_pending = False
         self._owner_request_pending = False
-        self._turn_input_enabled = self._owner_detector is not None
+        self._turn_input_enabled = self._owner_detector is not None and get_voice_filter_enabled()
         self._input_turn_active = False
         self._owner_epoch = 0
         self._notification_active = False
