@@ -2562,6 +2562,7 @@ class ZayaLive:
         turn_gate_accepted = False
         turn_gate_rejected = False
         turn_dismissed = False
+        awaiting_tool_reply = False
         canceled, seen_calls = set(), set()
 
         try:
@@ -2580,7 +2581,7 @@ class ZayaLive:
                         in_buf.clear()
                         input_scope = input_trust = input_goal = None
                         input_row = None
-                        turn_gate_accepted = turn_gate_rejected = turn_dismissed = False
+                        turn_gate_accepted = turn_gate_rejected = turn_dismissed = awaiting_tool_reply = False
                         # The server cancelled this response after owner speech.
                         # Drop queued sound immediately, then allow the next
                         # response instead of waiting for an old turn marker.
@@ -2685,7 +2686,11 @@ class ZayaLive:
                     output_allowed = (
                         not is_standby() and not turn_gate_rejected
                         and not (self._wake_enabled and not self._awake)
-                        and (turn_gate_accepted or (getattr(self, "_explicit_text_turn", False) and not in_buf))
+                        and (
+                            turn_gate_accepted
+                            or awaiting_tool_reply
+                            or (getattr(self, "_explicit_text_turn", False) and not in_buf)
+                        )
                     )
                     if response.data and output_allowed:
                         if getattr(self, '_notification_active', False):
@@ -2751,6 +2756,7 @@ class ZayaLive:
                                 turn_gate_accepted = False
                                 turn_gate_rejected = False
                                 turn_dismissed = False
+                                awaiting_tool_reply = False
                                 self._visemes.reset()
                                 continue
 
@@ -2768,6 +2774,7 @@ class ZayaLive:
                                 turn_gate_accepted = False
                                 turn_gate_rejected = False
                                 turn_dismissed = False
+                                awaiting_tool_reply = False
                                 self._visemes.reset()
                                 continue
 
@@ -2795,6 +2802,8 @@ class ZayaLive:
                             turn_gate_accepted = False
                             turn_gate_rejected = False
                             turn_dismissed = False
+                            if out_buf:
+                                awaiting_tool_reply = False
                             self._explicit_text_turn = False
 
                             full_out = " ".join(out_buf).strip()
@@ -2854,6 +2863,7 @@ class ZayaLive:
                             print(f"[Zaya] 📞 {fc.name}")
                             calls.append(fc)
                         if calls:
+                            awaiting_tool_reply = True
                             workers.create_task(self._run_tool_batch(calls, canceled, *authorization))
         except Exception as e:
             print(f"[Zaya] ❌ Recv: {e}")
