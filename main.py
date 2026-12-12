@@ -2210,7 +2210,7 @@ class ZayaLive:
             if self._wake_detector is not None:
                 self._wake_detector.feed(indata)
             return
-        if self.ui.muted or self._phone_active or not (self._ptt_enabled and self._ptt_held):
+        if self.ui.muted or self._phone_active or (self._ptt_enabled and not self._ptt_held):
             self._voice_mark('blocked', gate='mute/phone/ptt')
             self._block_barge_input(loop)
             return
@@ -2259,7 +2259,7 @@ class ZayaLive:
             self._voice_mark('blocked', gate='sleep')
             self._reset_barge_gate()
             return
-        if self.ui.muted or self._phone_active or not (self._ptt_enabled and self._ptt_held):
+        if self.ui.muted or self._phone_active or (self._ptt_enabled and not self._ptt_held):
             self._voice_mark('blocked', gate='mute/phone/ptt')
             self._reset_barge_gate()
             return
@@ -2313,14 +2313,15 @@ class ZayaLive:
                     return
         if self.ui.muted or self._phone_active or self._phone_call_active() or (self._wake_enabled and not self._awake):
             return
-        if not (self._ptt_enabled and self._ptt_held):
+        if self._ptt_enabled and not self._ptt_held:
             return
         if barge_in:
             self._reset_barge_gate()
             self.interrupt()
             self._tail_until = 0.0
             self._idle_last_level = max(getattr(self, '_idle_last_level', 0.0), level)
-        self._ptt_voice_at = time.monotonic()
+        if getattr(self, "_ptt_enabled", False) and getattr(self, "_ptt_held", False):
+            self._ptt_voice_at = time.monotonic()
         for packet in packets:
             # Realtime speech must never accumulate seconds of stale audio.
             if queue.full():
