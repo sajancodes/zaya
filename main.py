@@ -1484,7 +1484,7 @@ class ZayaLive:
         # appear to deliberate on the Live path, so pinning the field only adds a
         # way for a future release to behave differently. Set "thinking_enabled"
         # in config/api_keys.json to true to let it reason instead.
-        if get_thinking_enabled() and "gemini-3.8-live" not in LIVE_MODEL:
+        if get_thinking_enabled() and LIVE_MODEL not in _gemini.LIVE_MODELS[:2]:
             out["thinking_config"] = types.ThinkingConfig(thinking_budget=-1)
 
         return out
