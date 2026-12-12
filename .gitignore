@@ -7,6 +7,7 @@
 # ── Secrets. Committing any of these publishes them. ──────────────────────────
 # your Gemini API key, plus per-plugin credentials
 config/api_keys.json
+config/home_assistant.json
 config/instagram.json
 config/tiktok.json
 config/server_sync.json

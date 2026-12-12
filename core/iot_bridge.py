@@ -721,7 +721,14 @@ def get_iot_bridge() -> IoTBridge:
     created = False
     with _bridge_lock:
         if _bridge is None:
-            _bridge = IoTBridge()
+            ha_url = ha_token = ""
+            try:
+                from core.home_assistant import load_config as _load_ha_config
+                _ha = _load_ha_config()
+                ha_url, ha_token = _ha["base_url"], _ha["token"]
+            except Exception:
+                pass
+            _bridge = IoTBridge(ha_url=ha_url or None, ha_token=ha_token or None)
             created = True
         bridge = _bridge
 
